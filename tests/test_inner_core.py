@@ -265,6 +265,46 @@ class InnerCoreTests(unittest.TestCase):
                 np.testing.assert_allclose(np.fromfile(root/f"coarse_selected/{name}_volume.f32",dtype="<f4"),
                                            np.fromfile(root/f"coarse_full/{name}_volume.f32",dtype="<f4"),rtol=2e-5,atol=2e-6)
 
+            # Optional IC records can be declared but unwritten/corrupt.
+            # The default remains strict; an explicit skip must not read them.
+            with netcdf_file(source, "a", mmap=False) as f:
+                f.variables["icBP"][...] = 9.969209968386869e36
+                f.variables["icBT"][...] = np.nan
+            args.output=["Br"]; args.downsample_r=1; args.geometry="auto"
+            args.out=str(root/"skip_ic"); args.incremental=True
+            with self.assertRaisesRegex(ValueError, "icBP.*--skip-inner-core-data"):
+                leeds.run_leeds_conversion(args)
+            self.assertFalse((root/"skip_ic/metadata.json").exists())
+            args.skip_inner_core_data=True
+            with mock.patch.object(ic,"read_leeds_inner_core",side_effect=AssertionError("IC must not be read")):
+                leeds.run_leeds_conversion(args)
+            skipped=json.loads((root/"skip_ic/metadata.json").read_text())
+            self.assertEqual(skipped["nr"],3)
+            self.assertEqual(skipped["physical_geometry"],initial_metadata["physical_geometry"])
+            self.assertEqual(skipped["r_icb"],initial_metadata["r_icb"])
+            self.assertTrue(skipped["separate_inner_core_data"]["skipped_by_user"])
+            self.assertEqual(skipped["separate_inner_core_data"]["status"],"not_read")
+            np.testing.assert_array_equal(np.fromfile(root/"skip_ic/Br_volume.f32",dtype="<f4"),
+                                          np.full(3*3*4,.1,dtype="<f4"))
+            args.output=None; args.out=str(root/"skip_ic_full")
+            with mock.patch.object(ic,"read_leeds_inner_core",side_effect=AssertionError("IC must not be read")):
+                leeds.run_leeds_conversion(args)
+            full=json.loads((root/"skip_ic_full/metadata.json").read_text())
+            self.assertEqual(full["nr"],3)
+            self.assertTrue(full["separate_inner_core_data"]["skipped_by_user"])
+            self.assertFalse(full["full_sphere"])
+            args.output=["Br"]; args.out=str(root/"skip_ic")
+            old_meta=(root/"skip_ic/metadata.json").read_bytes()
+            with mock.patch.object(leeds,"convert_state",side_effect=AssertionError("unchanged output must be reused")):
+                leeds.run_leeds_conversion(args)
+            args.skip_inner_core_data=False
+            with self.assertRaisesRegex(ValueError,"icBP.*fill values"):
+                leeds.run_leeds_conversion(args)
+            self.assertEqual((root/"skip_ic/metadata.json").read_bytes(),old_meta)
+            args.skip_inner_core_data=True; args.inner_core_only=True
+            with self.assertRaisesRegex(ValueError,"conflicts with --inner-core-only"):
+                leeds.run_leeds_conversion(args)
+
     def test_mismatched_icb_or_changed_source_does_not_modify_existing_output(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
             root=Path(folder); source=root/"state.cdf"; state_file(source)

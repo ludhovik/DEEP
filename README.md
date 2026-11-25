@@ -1763,6 +1763,18 @@ magnetic data are used:
 - **Calypso:** native spectral magnetic data must extend below the fluid ICB,
   with matching radial and boundary controls.
 
+If a Leeds checkpoint declares separate `icBP`/`icBT` arrays but their sampled
+values are nonfinite or unwritten NetCDF fill values, conversion stops. This
+may be an unused optional record or a damaged checkpoint; it is not evidence
+of zero magnetic field. To export only the main grid, explicitly add
+`--skip-inner-core-data`. It bypasses the separate `icr/icBP/icBT` records,
+preserves the main-grid geometry and coefficients, and records the omission as
+`separate_inner_core_data.skipped_by_user=true` in `metadata.json`. Data already
+inside a combined main grid remain available. The option is forwarded to sequence
+frames, participates in incremental-cache validation, and conflicts with
+`--inner-core-only`. **Do not use `--no-inner-core` as a substitute:** that option
+selects full-sphere geometry. The original checkpoint is never modified.
+
 In the viewer, choose **Magnetic volume region → Inner core only** to restrict
 magnetic radial spheres, equatorial/meridional slices and isosurfaces to that
 region. **Whole core** displays both domains; **Fluid outer core** excludes the

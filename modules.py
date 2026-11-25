@@ -734,7 +734,8 @@ def load_state(path, fields=None):
         f.close()
 
     except:
-        f = io.netcdf_file(path)
+        # Returned arrays must remain usable after closing the file.
+        f = io.netcdf_file(path, mmap=False)
 
         data = {}
 

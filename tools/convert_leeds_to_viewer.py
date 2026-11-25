@@ -2383,6 +2383,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default="public/data", help="Output directory for viewer data.")
     p.add_argument("--modules-dir", default=None, help="Directory containing modules.py, if not in the current directory.")
     p.add_argument(
+        "--skip-inner-core-data", action="store_true",
+        help=("Do not read or append the separate icr/icBP/icBT records. "
+              "Use for unused or invalid IC records when only the main grid is needed. "
+              "Preserves the main grid and geometry detection; does not replace missing data with zeros. "
+              "Cannot be combined with --inner-core-only."),
+    )
+    p.add_argument(
         "--no-inner-core",
         "--full-sphere",
         dest="no_inner_core",
@@ -2672,6 +2679,8 @@ def run_sequence_conversion(args: argparse.Namespace) -> None:
             cmd += ["--modules-dir", str(args.modules_dir)]
         if args.no_inner_core:
             cmd += ["--no-inner-core"]
+        if getattr(args, "skip_inner_core_data", False):
+            cmd += ["--skip-inner-core-data"]
         cmd += ["--geometry", str(args.geometry)]
         if args.conducting_inner_core:
             cmd += ["--conducting-inner-core"]
@@ -2861,7 +2870,16 @@ def convert_state(args: argparse.Namespace) -> None:
         from inner_core import read_leeds_inner_core, extend_leeds_inner_core
     except ImportError:
         from tools.inner_core import read_leeds_inner_core, extend_leeds_inner_core
-    inner_core_state = read_leeds_inner_core(path)
+    skip_inner_core_data = bool(getattr(args, "skip_inner_core_data", False))
+    if skip_inner_core_data:
+        print("Skipping separate icr/icBP/icBT records (--skip-inner-core-data); "
+              "converting the main grid only.", flush=True)
+    inner_core_state = None if skip_inner_core_data else read_leeds_inner_core(path)
+    separate_inner_core_data = {
+        "skipped_by_user": skip_inner_core_data,
+        "source_variables": ["icr", "icBP", "icBT"],
+        "status": "not_read" if skip_inner_core_data else ("read" if inner_core_state is not None else "absent_or_placeholder"),
+    }
 
     uP = state["uP"]
     uT = state["uT"]
@@ -3974,6 +3992,7 @@ def convert_state(args: argparse.Namespace) -> None:
         "field_lines": field_lines_meta,
     }
 
+    metadata["separate_inner_core_data"] = separate_inner_core_data
     metadata['scalar_diagnostics'] = scalar_diagnostic_metadata(field_files)
     metadata['field_domains'].update(diagnostic_domains)
     with open(outdir / "metadata.json", "w", encoding="utf-8") as f:
@@ -3991,6 +4010,8 @@ def convert_state(args: argparse.Namespace) -> None:
 
 
 def run_leeds_conversion(args):
+    if getattr(args, "skip_inner_core_data", False) and getattr(args, "inner_core_only", False):
+        raise ValueError("--skip-inner-core-data conflicts with --inner-core-only.")
     add_modules_dir(args.modules_dir)
     user_modules = importlib.import_module("modules")
     if args.sequence_first is not None and args.sequence_last is not None:

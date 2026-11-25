@@ -502,6 +502,23 @@ class ConverterPackageTests(unittest.TestCase):
             np.testing.assert_allclose(np.sqrt(1-x*x)*legval(x,legder(full_m0)),
                                        np.sqrt(1-x*x)*legval(x,legder(small_m0)),rtol=0,atol=1e-11)
 
+    def test_classic_state_arrays_survive_close_without_mmap_warning(self):
+        import warnings
+        from scipy.io import netcdf_file
+        with tempfile.TemporaryDirectory() as folder:
+            path=pathlib.Path(folder)/"state.cdf"
+            with netcdf_file(path,"w") as f:
+                f.createDimension("n",3)
+                f.createVariable("r","d",("n",))[:]=[.5,.75,1.]
+                f.createVariable("uP","d",("n",))[:]=[1.,2.,3.]
+            with warnings.catch_warnings():
+                warnings.simplefilter("error",RuntimeWarning)
+                state=self.modules.load_state(str(path),fields=["r","uP"])
+            np.testing.assert_array_equal(state["uP"],[1.,2.,3.])
+            state["uP"][0]=99.
+            with netcdf_file(path,"r",mmap=False) as f:
+                self.assertEqual(f.variables["uP"][0],1.)
+
     def test_leeds_cutoff_sequence_forwarding(self):
         parser = self.leeds.build_arg_parser()
         with tempfile.TemporaryDirectory() as folder:
@@ -509,7 +526,7 @@ class ConverterPackageTests(unittest.TestCase):
             for n in (1, 2): (root / f'state{n:05d}.cdf.dat').touch()
             args = parser.parse_args(['--folder',str(root),'--out',str(root/'out'),
                 '--sequence-first','1','--sequence-last','2','--spectral-lmax','40',
-                '--skip-field-lines'])
+                '--skip-field-lines','--skip-inner-core-data'])
             args._parameter_sources = {}
             children = []
             def child(cmd, check):
@@ -521,6 +538,7 @@ class ConverterPackageTests(unittest.TestCase):
                 self.leeds.run_sequence_conversion(args)
             self.assertEqual(len(children),2)
             self.assertTrue(all(c.spectral_lmax == 40 for c in children))
+            self.assertTrue(all(c.skip_inner_core_data for c in children))
 
     def test_xshells_cutoff_preserves_radial_domains_ghost_data_and_boundary_conditions(self):
         layout_factory = self.spectral_layout

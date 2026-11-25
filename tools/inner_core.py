@@ -78,7 +78,10 @@ def read_leeds_inner_core(path):
             if array.ndim != 3 or array.shape[0] != 2 or array.shape[-1] != len(r):
                 raise ValueError(f"{name}: expected (2, nlm, nr_ic), got {array.shape}.")
             if not np.isfinite(array).all() or np.any(np.abs(array) > 1e30):
-                raise ValueError(f"{name}: nonfinite values or unwritten NetCDF fill values.")
+                raise ValueError(f"{name}: nonfinite values or unwritten NetCDF fill values. "
+                                 "Check the checkpoint's separate inner-core records. "
+                                 "To convert the main grid without them, use --skip-inner-core-data "
+                                 "(not --no-inner-core, which selects full-sphere geometry).")
             result[name] = array[..., order]
             attrs = attributes(variable)
             limits.append((int(np.asarray(attrs["L"]).item()) - 1,
