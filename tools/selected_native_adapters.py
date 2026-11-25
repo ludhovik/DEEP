@@ -79,6 +79,7 @@ def selected_leeds(c):
               description='Selected physical-space quantities from a Leeds spectral state.',
               state_radial_representations=representations,
               separate_inner_core_data=c["separate_inner_core_data"],
+              composition=c["composition_metadata"],
               spectral={'lmax':lmax,'mmax':mmax,'minc':1,'nlat':len(theta),'nphi':len(phi),'library':'Leeds modules.py / SHTns'},
               full_sphere_transform={'enabled':regular,'method':'modules_v2_regular_qst_in_x' if regular else 'shell_PolTor_to_spat'},
               geometry_detection={k:(v.item() if isinstance(v,np.generic) else v)

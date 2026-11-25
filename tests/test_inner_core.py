@@ -212,11 +212,12 @@ class InnerCoreTests(unittest.TestCase):
         module.shtns=backend().shtns;module.lsd_to_shtns=backend().lsd_to_shtns
         r=np.array([.5,.75,1.]);theta=np.arccos([.8,0,-.8]);phi=np.arange(4)*np.pi/2
         coefficients=np.ones((2,2,3)); base=np.ones((3,3,4))
+        composition=[coefficients*.5]
         reader=mock.Mock()
         def load_state(path):
             reader()
             return {"uP":coefficients,"uT":coefficients*.1,"BP":coefficients*.3,"BT":coefficients*.2,
-                "C":coefficients*.4,"Comp":coefficients*.5,"r":r,"lmax":1,"mmax":0,"t":1.}
+                "C":coefficients*.4,"Comp":composition[0],"r":r,"lmax":1,"mmax":0,"t":1.}
         def vector(pol,tor,radius,lmax,mmax,alpha_map=-1):
             return base*.1,base*.2,base*.3,theta,phi
         def scalar(coeff,lmax,mmax):return base*coeff[0,0,0],theta,phi
@@ -304,6 +305,45 @@ class InnerCoreTests(unittest.TestCase):
             args.skip_inner_core_data=True; args.inner_core_only=True
             with self.assertRaisesRegex(ValueError,"conflicts with --inner-core-only"):
                 leeds.run_leeds_conversion(args)
+
+            # Thermal-only checkpoints may omit Comp entirely. No transform
+            # may receive None, and unknown/nonzero RaC must not yield partial N2.
+            composition[0]=None; args.inner_core_only=False; args.output=None
+            args.incremental=False  # Synthetic backend data change without a file change.
+            for rac in (1., None, 0.):
+                with self.subTest(missing_composition_RaC=rac):
+                    args.RaC=rac; args.out=str(root/f"missing_comp_{rac}")
+                    leeds.run_leeds_conversion(args)
+                    meta=json.loads((Path(args.out)/"metadata.json").read_text())
+                    self.assertIn("T",meta["fields"]);self.assertIn("Br",meta["fields"])
+                    self.assertFalse(set(meta["fields"]) & {"C","C_nom0","C_phiavg","grad_rC","dthetaC_phiavg","advC"})
+                    self.assertFalse(meta["composition"]["available_in_state"])
+                    self.assertEqual(meta["composition_disabled_by_RaC_zero"],rac==0.)
+                    self.assertEqual("N2" in meta["fields"],rac==0.)
+                    self.assertEqual("N2" in json.loads((Path(args.out)/"profiles.json").read_text()),rac==0.)
+            args.RaC=1.;args.output=["T","Br"];args.out=str(root/"missing_comp_selected")
+            leeds.run_leeds_conversion(args)
+            meta=json.loads((Path(args.out)/"metadata.json").read_text())
+            self.assertEqual(set(meta["fields"]),{"T","Br"})
+            self.assertEqual(meta["composition"]["omission_reason"],"missing_Comp")
+            for name in ("C","advC","grad_rC","dthetaC_phiavg","N2","N2_nom0"):
+                with self.subTest(unavailable_output=name):
+                    args.output=[name];args.out=str(root/f"missing_requested_{name}")
+                    with self.assertRaisesRegex(ValueError,"no Comp|missing composition"):
+                        leeds.run_leeds_conversion(args)
+                    self.assertFalse((Path(args.out)/"metadata.json").exists())
+            args.RaC=0.;args.output=["N2"];args.out=str(root/"thermal_n2_selected")
+            leeds.run_leeds_conversion(args)
+            self.assertEqual(set(json.loads((Path(args.out)/"metadata.json").read_text())["fields"]),{"N2"})
+            # A zero entered at the prompt must also work without a CLI override.
+            args.RaC=None;args.Pm=1.;args.no_parameter_prompt=False;args.output=None
+            args.out=str(root/"prompted_zero")
+            args._parameter_prompt_answers={}
+            with mock.patch("builtins.input",return_value="0"), mock.patch.object(sys.stdin,"isatty",return_value=True):
+                leeds.run_leeds_conversion(args)
+            meta=json.loads((Path(args.out)/"metadata.json").read_text())
+            self.assertIn("N2",meta["fields"])
+            self.assertEqual(meta["composition"]["omission_reason"],"missing_Comp")
 
     def test_mismatched_icb_or_changed_source_does_not_modify_existing_output(self):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):

@@ -1763,6 +1763,17 @@ magnetic data are used:
 - **Calypso:** native spectral magnetic data must extend below the fluid ICB,
   with matching radial and boundary controls.
 
+A Leeds checkpoint may omit the native compositional scalar `Comp`. The converter
+then exports the available velocity, magnetic and thermal fields without calling
+SHTns on missing coefficients or inventing zero composition. This is recorded in
+`metadata.json` under `composition`; an explicit `--output` request for composition
+or one of its derivatives fails with a clear missing-field message. If `RaC` is
+nonzero or unknown, `N2` is omitted because its composition contribution cannot
+be evaluated (`--output N2` is rejected). If the simulation is thermal-only,
+supply its actual value `--RaC 0` to retain thermal `N2`. Entering a Rayleigh number
+does not create a missing field. Native Leeds `C` is exported as temperature `T`;
+native `Comp` is exported as composition `C`.
+
 If a Leeds checkpoint declares separate `icBP`/`icBT` arrays but their sampled
 values are nonfinite or unwritten NetCDF fill values, conversion stops. This
 may be an unused optional record or a damaged checkpoint; it is not evidence

@@ -34,9 +34,9 @@ where theta is colatitude and phi is longitude.
 from __future__ import annotations
 
 try:
-    from output_selection import OutputSelection, add_output_argument, cylindrical_gradient
+    from output_selection import OutputSelection, COMPOSITION, add_output_argument, cylindrical_gradient
 except ImportError:
-    from tools.output_selection import OutputSelection, add_output_argument, cylindrical_gradient
+    from tools.output_selection import OutputSelection, COMPOSITION, add_output_argument, cylindrical_gradient
 
 import argparse
 import glob
@@ -2886,7 +2886,31 @@ def convert_state(args: argparse.Namespace) -> None:
     BP = state["BP"]
     BT = state["BT"]
     C = state["C"]
-    Comp = state["Comp"] if composition_enabled else None
+    Comp = state.get("Comp") if composition_enabled else None
+    composition_missing = composition_enabled and Comp is None
+    composition_enabled = composition_enabled and Comp is not None
+    missing_composition_n2 = composition_missing and not (np.isfinite(RaC) and RaC == 0)
+    composition_metadata = {
+        "available_in_state": state.get("Comp") is not None,
+        "enabled": composition_enabled,
+        "disabled_by_RaC_zero": selection.composition_disabled,
+        "omission_reason": "explicit_RaC_zero" if selection.composition_disabled else ("missing_Comp" if composition_missing else None),
+        "N2_requires_missing_composition": missing_composition_n2,
+    }
+    if composition_missing:
+        print("WARNING: This checkpoint has no Comp coefficients. Composition C and its "
+              "derived outputs are omitted; no zero field is invented.", flush=True)
+        requested = set(selection.names or ())
+        unavailable = requested & COMPOSITION
+        if unavailable:
+            raise ValueError("The Leeds state has no Comp coefficients required by --output "
+                             + ", ".join(sorted(unavailable)) + ".")
+        if missing_composition_n2:
+            message = ("N2 requires the missing composition contribution because RaC is nonzero or unknown. "
+                       "For a thermal-only simulation, specify its actual parameter --RaC 0.")
+            if requested & {"N2", "N2_nom0"}:
+                raise ValueError(message)
+            print("WARNING: " + message + " N2 outputs are omitted.", flush=True)
     r = np.ascontiguousarray(np.asarray(state["r"], dtype=np.float64))
     lmax = as_scalar_int(state["lmax"], "lmax")
     mmax = as_scalar_int(state["mmax"], "mmax")
@@ -3382,7 +3406,7 @@ def convert_state(args: argparse.Namespace) -> None:
     composition_n2_available = composition_enabled and all(
         np.isfinite(value) for value in (E, Sc, RaC)
     ) and Sc > 0
-    n2_available = thermal_n2_available or composition_n2_available
+    n2_available = (thermal_n2_available or composition_n2_available) and not missing_composition_n2
     N2_full = N2_nom0 = None
     if n2_available:
         N2_full = np.zeros_like(grad_rC_3d, dtype=np.float64)
@@ -3391,7 +3415,7 @@ def convert_state(args: argparse.Namespace) -> None:
         if composition_n2_available:
             N2_full += r[:, None, None] * E**2 * grad_rComp_3d * RaC / Sc
         N2_nom0 = remove_m0_phi(N2_full)
-    else:
+    elif not missing_composition_n2:
         print("N2 omitted: no scalar has the finite parameters required by its contribution.", flush=True)
 
     if has_inner_core:
@@ -3903,7 +3927,8 @@ def convert_state(args: argparse.Namespace) -> None:
             **{key: json_number(value) for key, value in params_resolved.items()},
         },
         "parameter_sources": args._parameter_sources,
-        "composition_disabled_by_RaC_zero": not composition_enabled,
+        "composition_disabled_by_RaC_zero": selection.composition_disabled,
+        "composition": composition_metadata,
         "spectral": spectral_meta,
         "spectral_truncation": spectral_meta,
         "sampling": sampling.description(),
