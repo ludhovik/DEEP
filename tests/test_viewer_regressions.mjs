@@ -4180,3 +4180,57 @@ test("export-encoders produce valid ZIP, PDF, WebM, and data-URL blobs and guard
   assert.deepEqual([...webmBytes.slice(0, 4)], [0x1a, 0x45, 0xdf, 0xa3]); // EBML header magic
   assert.ok(new TextDecoder().decode(webmBytes).includes("V_VP8"));
 });
+
+test("on-demand animate never queues duplicate requestAnimationFrame callbacks and sleeps once camera settles", () => {
+  const ctx = viewer();
+  let nextId = 1;
+  const queued = [];
+  let maxQueued = 0;
+  let renders = 0;
+  let remainingMoves = 12;
+  Object.assign(ctx, {
+    videoState: { active: false, offline: false },
+    controlsInteracting: false,
+    renderLoopRafId: null,
+    renderLoopRunning: false,
+    renderDirty: false,
+    wasCameraMoving: false,
+    prevAnimCamPos: new RealTHREE.Vector3(),
+    prevAnimCamUp: new RealTHREE.Vector3(),
+    prevAnimTarget: new RealTHREE.Vector3(),
+    camera: { position: new RealTHREE.Vector3(0, -3, 1), up: new RealTHREE.Vector3(0, 0, 1) },
+    controls: {
+      target: new RealTHREE.Vector3(0, 0, 0),
+      update() {
+        if (remainingMoves > 0) {
+          remainingMoves--;
+          ctx.camera.position.x += 0.05;
+          // TrackballControls emits "change" synchronously inside update(), which calls requestRender().
+          ctx.requestRender();
+        }
+      },
+    },
+    renderScene() { renders++; },
+    updateAxesOverlay() {},
+    syncCameraParamsToGuiIfIdle() {},
+    requestAnimationFrame(fn) {
+      queued.push(fn);
+      maxQueued = Math.max(maxQueued, queued.length);
+      return nextId++;
+    },
+  });
+  for (const name of ["scheduleRenderFrame", "requestRender", "animate"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  ctx.requestRender();
+  assert.equal(queued.length, 1);
+  let ticks = 0;
+  while (queued.length > 0 && ticks < 50) {
+    const batch = queued.splice(0, queued.length);
+    for (const fn of batch) fn(ticks * 16);
+    ticks++;
+  }
+  assert.equal(maxQueued, 1, "At most one animation frame may ever be queued at a time");
+  assert.equal(renders, 12, "Each moving frame renders exactly once");
+  assert.equal(queued.length, 0, "Render loop must stop once camera motion settles");
+});

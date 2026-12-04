@@ -291,17 +291,22 @@ controls.target.set(0.0, 0.0, 0.0);
 let controlsInteracting = false;
 let lastCameraGuiSyncAt = 0;
 let renderLoopRafId = null;
+let renderLoopRunning = false;
 let renderDirty = true;
 let wasCameraMoving = false;
 const prevAnimCamPos = new THREE.Vector3();
 const prevAnimCamUp = new THREE.Vector3();
 const prevAnimTarget = new THREE.Vector3();
 
-function requestRender() {
-  renderDirty = true;
-  if (renderLoopRafId === null && !videoState.offline) {
+function scheduleRenderFrame() {
+  if (renderLoopRafId === null && !renderLoopRunning && !videoState.offline) {
     renderLoopRafId = requestAnimationFrame(animate);
   }
+}
+
+function requestRender() {
+  renderDirty = true;
+  scheduleRenderFrame();
 }
 
 function isEditingPointOfViewGui() {
@@ -311,6 +316,7 @@ function isEditingPointOfViewGui() {
 
 function syncCameraParamsToGuiIfIdle(force = false) {
   if (videoState.active || isEditingPointOfViewGui()) return;
+  if (!force && povGuiRoot?._closed) return;
   const now = performance.now();
   if (!force && now - lastCameraGuiSyncAt < 80) return;
   lastCameraGuiSyncAt = now;
@@ -11312,7 +11318,8 @@ function bindViewWorkspace() {
 
 function animate(now = performance.now()) {
   renderLoopRafId = null;
-  if (videoState.offline) return;
+  if (videoState.offline || renderLoopRunning) return;
+  renderLoopRunning = true;
   let cameraMoved = false;
   try {
     if (videoState.active) {
@@ -11345,9 +11352,11 @@ function animate(now = performance.now()) {
       setStatus(`Rendering failed: ${err?.message || err}`, { level: "error" });
       animate.lastErrorAt = now;
     }
+  } finally {
+    renderLoopRunning = false;
   }
-  if (!videoState.offline && (videoState.active || controlsInteracting || cameraMoved || renderDirty)) {
-    renderLoopRafId = requestAnimationFrame(animate);
+  if (videoState.active || controlsInteracting || cameraMoved || renderDirty) {
+    scheduleRenderFrame();
   }
 }
 
