@@ -19,13 +19,25 @@ export function setSliceColours(mesh, values, minimum, maximum, stops) {
   material.vertexColors = false;
   const stopsKey = `slice-scalar-v1:${JSON.stringify(stops)}`;
   if (!material.userData) material.userData = {};
+  if (!material.userData.sliceBaseCaptured) {
+    material.userData.sliceBaseCaptured = true;
+    material.userData.sliceBaseOnBeforeCompile = typeof material.onBeforeCompile === "function"
+      && material.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile
+      ? material.onBeforeCompile : null;
+    material.userData.sliceBaseProgramCacheKey = typeof material.customProgramCacheKey === "function"
+      && material.customProgramCacheKey !== THREE.Material.prototype.customProgramCacheKey
+      ? material.customProgramCacheKey : null;
+  }
   if (material.userData.sliceStopsKey === stopsKey) return;
   material.userData.sliceStopsKey = stopsKey;
+  const baseCompile = material.userData.sliceBaseOnBeforeCompile;
+  const baseCacheKey = material.userData.sliceBaseProgramCacheKey;
   const uniforms = {
     sliceStops: { value: stops.map(([position]) => position) },
     sliceColours: { value: stops.map(([, rgb]) => new THREE.Vector3(...rgb.map(x => x / 255))) },
   };
-  material.onBeforeCompile = shader => {
+  material.onBeforeCompile = (shader, renderer) => {
+    if (baseCompile) baseCompile(shader, renderer);
     Object.assign(shader.uniforms, uniforms);
     shader.vertexShader = "attribute vec2 sliceSample;\nvarying vec2 vSliceSample;\n" + shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace("#include <begin_vertex>",
@@ -51,6 +63,6 @@ export function setSliceColours(mesh, values, minimum, maximum, stops) {
       "if (vSliceSample.y < 0.9999) discard;\ndiffuseColor.rgb = sliceColour(vSliceSample.x);");
   };
   // Colours and manual bounds can change while geometry is reused.
-  material.customProgramCacheKey = () => stopsKey;
+  material.customProgramCacheKey = () => (baseCacheKey ? `${baseCacheKey()}|${stopsKey}` : stopsKey);
   material.needsUpdate = true;
 }

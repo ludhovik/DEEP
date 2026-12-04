@@ -60,16 +60,27 @@ function makeSampleIndices(n, maxCount, includeLast = true) {
 }
 
 function interpolateIsoPoint(a, b, isoValue) {
-  const denom = b.v - a.v;
-  const q = Math.abs(denom) > 1.0e-30 ? clamp((isoValue - a.v) / denom, 0.0, 1.0) : 0.5;
+  let lo = a, hi = b;
+  if (
+    a.v > b.v
+    || (a.v === b.v && (
+      a.p[0] > b.p[0]
+      || (a.p[0] === b.p[0] && (a.p[1] > b.p[1] || (a.p[1] === b.p[1] && a.p[2] > b.p[2])))
+    ))
+  ) {
+    lo = b;
+    hi = a;
+  }
+  const denom = hi.v - lo.v;
+  const q = Math.abs(denom) > 1.0e-30 ? clamp((isoValue - lo.v) / denom, 0.0, 1.0) : 0.5;
   return [
-    a.p[0] + q * (b.p[0] - a.p[0]),
-    a.p[1] + q * (b.p[1] - a.p[1]),
-    a.p[2] + q * (b.p[2] - a.p[2]),
+    lo.p[0] + q * (hi.p[0] - lo.p[0]),
+    lo.p[1] + q * (hi.p[1] - lo.p[1]),
+    lo.p[2] + q * (hi.p[2] - lo.p[2]),
   ];
 }
 
-function pushTri(positions, p0, p1, p2, outwardRef, clipOptions = null) {
+function pushTri(meshBuilder, p0, p1, p2, outwardRef, clipOptions = null) {
   const centroid = [
     (p0[0] + p1[0] + p2[0]) / 3.0,
     (p0[1] + p1[1] + p2[1]) / 3.0,
@@ -81,23 +92,20 @@ function pushTri(positions, p0, p1, p2, outwardRef, clipOptions = null) {
   const nx = e1y * e2z - e1z * e2y;
   const ny = e1z * e2x - e1x * e2z;
   const nz = e1x * e2y - e1y * e2x;
+  if (nx * nx + ny * ny + nz * nz <= meshBuilder.minAreaSq) return;
+  const i0 = meshBuilder.addVertex(p0);
+  const i1 = meshBuilder.addVertex(p1);
+  const i2 = meshBuilder.addVertex(p2);
+  if (i0 === i1 || i1 === i2 || i2 === i0) return;
   const flip = (nx * outwardRef[0] + ny * outwardRef[1] + nz * outwardRef[2]) < 0.0;
   if (flip) {
-    positions.push(
-      p0[0], p0[1], p0[2],
-      p2[0], p2[1], p2[2],
-      p1[0], p1[1], p1[2]
-    );
+    meshBuilder.indices.push(i0, i2, i1);
   } else {
-    positions.push(
-      p0[0], p0[1], p0[2],
-      p1[0], p1[1], p1[2],
-      p2[0], p2[1], p2[2]
-    );
+    meshBuilder.indices.push(i0, i1, i2);
   }
 }
 
-function polygoniseTetra(positions, tet, isoValue, clipOptions = null) {
+function polygoniseTetra(meshBuilder, tet, isoValue, clipOptions = null) {
   for (let i = 0; i < 4; i++) {
     if (!Number.isFinite(tet[i].v)) return;
   }
@@ -123,7 +131,7 @@ function polygoniseTetra(positions, tet, isoValue, clipOptions = null) {
     const p1 = interpolateIsoPoint(tet[a], tet[others[1]], isoValue);
     const p2 = interpolateIsoPoint(tet[a], tet[others[2]], isoValue);
 
-    pushTri(positions, p0, p1, p2, outwardRef, clipOptions);
+    pushTri(meshBuilder, p0, p1, p2, outwardRef, clipOptions);
     return;
   }
 
@@ -138,8 +146,8 @@ function polygoniseTetra(positions, tet, isoValue, clipOptions = null) {
   const pBC = interpolateIsoPoint(tet[b], tet[c], isoValue);
   const pBD = interpolateIsoPoint(tet[b], tet[d], isoValue);
 
-  pushTri(positions, pAC, pBC, pAD, outwardRef, clipOptions);
-  pushTri(positions, pAD, pBC, pBD, outwardRef, clipOptions);
+  pushTri(meshBuilder, pAC, pBC, pAD, outwardRef, clipOptions);
+  pushTri(meshBuilder, pAD, pBC, pBD, outwardRef, clipOptions);
 }
 
 export function buildSphericalIsosurface({ field, metadata, coords, isoValue, requestedResolution, clipOptions = null, domain = null }, report = () => {}) {
@@ -159,7 +167,52 @@ export function buildSphericalIsosurface({ field, metadata, coords, isoValue, re
   const tIdx = makeSampleIndices(nt, res, true);
   const pIdx = makeSampleIndices(np, 2 * res, false);
 
+  const needNorthCap = nt >= 1 && thetaAtIndex(0) > 1.0e-6;
+  const needSouthCap = nt >= 1 && thetaAtIndex(nt - 1) < Math.PI - 1.0e-6;
+  const northPoleVals = needNorthCap ? new Float64Array(nr).fill(NaN) : null;
+  const southPoleVals = needSouthCap ? new Float64Array(nr).fill(NaN) : null;
+  if (needNorthCap || needSouthCap) {
+    for (const ir of rIdx) {
+      if (needNorthCap) {
+        let sum = 0.0, count = 0;
+        for (let ip = 0; ip < np; ip++) {
+          const v = field[idx(ir, 0, ip)];
+          if (Number.isFinite(v)) { sum += v; count++; }
+        }
+        if (count > 0) northPoleVals[ir] = sum / count;
+      }
+      if (needSouthCap) {
+        let sum = 0.0, count = 0;
+        for (let ip = 0; ip < np; ip++) {
+          const v = field[idx(ir, nt - 1, ip)];
+          if (Number.isFinite(v)) { sum += v; count++; }
+        }
+        if (count > 0) southPoleVals[ir] = sum / count;
+      }
+    }
+    if (needNorthCap) tIdx.unshift(-1);
+    if (needSouthCap) tIdx.push(nt);
+  }
+
+  const maxR = Math.max(1.0e-6, Math.abs(radiusAtIndex(start)), Math.abs(radiusAtIndex(end)));
+  const invTol = 1.0e5 / maxR;
   const positions = [];
+  const indices = [];
+  const vertexMap = new Map();
+  const meshBuilder = {
+    indices,
+    minAreaSq: 1.0e-24 * maxR * maxR * maxR * maxR,
+    addVertex(p) {
+      const key = `${Math.round(p[0] * invTol)},${Math.round(p[1] * invTol)},${Math.round(p[2] * invTol)}`;
+      const existing = vertexMap.get(key);
+      if (existing !== undefined) return existing;
+      const id = positions.length / 3;
+      vertexMap.set(key, id);
+      positions.push(p[0], p[1], p[2]);
+      return id;
+    },
+  };
+
   const tetrahedra = [
     [0, 5, 1, 6],
     [0, 1, 2, 6],
@@ -169,10 +222,12 @@ export function buildSphericalIsosurface({ field, metadata, coords, isoValue, re
     [0, 4, 5, 6],
   ];
 
-  function vertex(ir, it, ip, phiShift = 0.0) {
+  function vertex(ir, it, ip) {
     const r = radiusAtIndex(ir);
+    if (it < 0) return { p: [0.0, 0.0, r], v: northPoleVals[ir] };
+    if (it >= nt) return { p: [0.0, 0.0, -r], v: southPoleVals[ir] };
     const theta = thetaAtIndex(it);
-    const phi = phiAtIndex(ip) + phiShift;
+    const phi = phiAtIndex(ip);
     const v = field[idx(ir, it, ip)];
     return { p: sphericalPositionArray(r, theta, phi), v };
   }
@@ -189,23 +244,21 @@ export function buildSphericalIsosurface({ field, metadata, coords, isoValue, re
       for (let ap = 0; ap < pIdx.length; ap++) {
         const ip0 = pIdx[ap];
         const ip1 = pIdx[(ap + 1) % pIdx.length];
-        const wraps = ip1 <= ip0;
-        const phiShift1 = wraps ? 2.0 * Math.PI : 0.0;
 
         const cube = [
-          vertex(ir0, it0, ip0, 0.0),
-          vertex(ir1, it0, ip0, 0.0),
-          vertex(ir1, it1, ip0, 0.0),
-          vertex(ir0, it1, ip0, 0.0),
-          vertex(ir0, it0, ip1, phiShift1),
-          vertex(ir1, it0, ip1, phiShift1),
-          vertex(ir1, it1, ip1, phiShift1),
-          vertex(ir0, it1, ip1, phiShift1),
+          vertex(ir0, it0, ip0),
+          vertex(ir1, it0, ip0),
+          vertex(ir1, it1, ip0),
+          vertex(ir0, it1, ip0),
+          vertex(ir0, it0, ip1),
+          vertex(ir1, it0, ip1),
+          vertex(ir1, it1, ip1),
+          vertex(ir0, it1, ip1),
         ];
 
         for (const tet of tetrahedra) {
           polygoniseTetra(
-            positions,
+            meshBuilder,
             [cube[tet[0]], cube[tet[1]], cube[tet[2]], cube[tet[3]]],
             Number(isoValue),
             clipOptions
@@ -217,6 +270,14 @@ export function buildSphericalIsosurface({ field, metadata, coords, isoValue, re
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  if (indices.length > 0) {
+    const vertexCount = positions.length / 3;
+    geometry.setIndex(
+      vertexCount > 65535
+        ? new THREE.Uint32BufferAttribute(indices, 1)
+        : new THREE.Uint16BufferAttribute(indices, 1)
+    );
+  }
   geometry.computeVertexNormals();
 
   geometry.computeBoundingSphere();

@@ -362,7 +362,7 @@ canvas {
   background: rgba(0, 0, 0, 0.68);
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 8px;
-  z-index: 30;
+  z-index: 47;
 }
 
 #export-header {
@@ -675,6 +675,21 @@ body.command-applying .lil-gui { pointer-events: none; }
   border-radius: 9px;
   box-shadow: 0 6px 24px #0005;
   max-width: calc(100vw - 24px);
+}
+:root:not(.mobile-layout) .lil-gui.main-controls-gui {
+  z-index: 46 !important;
+  max-height: calc(100vh - 68px);
+}
+.lil-gui .lil-controller.lil-string.lil-disabled {
+  opacity: 0.92;
+}
+.lil-gui .lil-controller.lil-string.lil-disabled > .lil-name {
+  white-space: normal;
+  line-height: 1.3;
+}
+.lil-gui .lil-controller.lil-string.lil-disabled input {
+  color: #d7e8f8;
+  text-overflow: ellipsis;
 }
 .lil-gui .lil-controller.numeric-enhanced.lil-has-slider {
   display: grid;

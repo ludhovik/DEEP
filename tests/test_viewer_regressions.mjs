@@ -24,6 +24,7 @@ import { captureGuiFolders, restoreGuiFolders, mergeNamedView, portableView, val
 import { sampleRadialSurface, surfaceRange } from "../src/mollweide.js";
 import { buildSphericalIsosurface } from "../src/isosurface-geometry.js";
 import { resolveLocalFilesystemPath } from "../vite.config.js";
+import { dataUrlToBlob, makeStoredZip, makeSimplePdfFromJpegDataUrl, makeWebMVideoBlob } from "../src/export-encoders.js";
 
 const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 function definition(name) {
@@ -3745,16 +3746,19 @@ test("spherical isosurface has coherent outward normals, skips NaN tetrahedra, a
   const full = buildSphericalIsosurface({ field: sphereField, metadata, coords, isoValue: 0.3, requestedResolution: 12 });
   const pos = full.getAttribute("position");
   const norm = full.getAttribute("normal");
-  assert.ok(pos.count > 0);
+  const idx = full.index;
+  assert.ok(pos.count > 0 && idx && idx.count > 0);
+  assert.ok(pos.count < idx.count, "Shared vertices must be welded for smooth vertex normals");
   let inward = 0;
-  for (let i = 0; i < pos.count; i += 3) {
-    const cx = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
-    const cy = (pos.getY(i) + pos.getY(i + 1) + pos.getY(i + 2)) / 3;
-    const cz = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
-    const dot = cx * norm.getX(i) + cy * norm.getY(i) + cz * norm.getZ(i);
+  let maxAbsZ = 0;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    maxAbsZ = Math.max(maxAbsZ, Math.abs(z));
+    const dot = x * norm.getX(i) + y * norm.getY(i) + z * norm.getZ(i);
     if (dot <= 0) inward++;
   }
-  assert.equal(inward, 0, "All sphere isosurface triangles must have outward normals");
+  assert.equal(inward, 0, "All sphere isosurface vertex normals must point outward");
+  assert.ok(maxAbsZ > 0.69, `Gauss-Legendre polar caps should close the sphere near |z|=0.7 (got ${maxAbsZ})`);
 
   // NaN inner core adjacent to constant 1.0 shell must produce zero spurious triangles at iso = 0.5.
   const nanField = new Float32Array(nr * nt * np).fill(1.0);
@@ -3770,10 +3774,10 @@ test("spherical isosurface has coherent outward normals, skips NaN tetrahedra, a
   const baseClip = { enabled: true, mode: "between-meridians-behind", hasTwoPlanes: true, phiA: 0, phiB: Math.PI / 2 };
   const posSide = buildSphericalIsosurface({ field: sphereField, metadata, coords, isoValue: 0.3, requestedResolution: 12, clipOptions: { ...baseClip, side: "positive" } });
   const negSide = buildSphericalIsosurface({ field: sphereField, metadata, coords, isoValue: 0.3, requestedResolution: 12, clipOptions: { ...baseClip, side: "negative" } });
-  assert.ok(posSide.getAttribute("position").count > 0);
-  assert.ok(negSide.getAttribute("position").count > 0);
-  assert.notEqual(posSide.getAttribute("position").count, negSide.getAttribute("position").count);
-  assert.equal(posSide.getAttribute("position").count + negSide.getAttribute("position").count, pos.count);
+  assert.ok(posSide.index.count > 0);
+  assert.ok(negSide.index.count > 0);
+  assert.notEqual(posSide.index.count, negSide.index.count);
+  assert.equal(posSide.index.count + negSide.index.count, idx.count);
 });
 
 test("getActiveIsoClipOptions stays active when isoClipWithMeridian is enabled even if cmbClipMode is none", () => {
@@ -4034,4 +4038,145 @@ test("validateDatasetCoordinates accepts float32-rounded radial endpoints and st
   const bad = structuredClone(ctx.coords);
   bad.r[0] = ctx.metadata.r_inner + 1e-4;
   assert.throws(() => ctx.validateDatasetCoordinates(bad, ctx.metadata, "bad"));
+});
+
+test("horizontal equatorial slices sample on native Chebyshev radial nodes instead of uniform spacing", () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  // Clustered Chebyshev-like radial nodes near inner and outer boundaries.
+  const r = [0.35, 0.365, 0.45, 0.675, 0.90, 0.985, 1.0];
+  ctx.metadata = { nr: r.length, ntheta: 3, nphi: 4, r_inner: 0.35, r_outer: 1.0, fields: { T: "T.f32" } };
+  ctx.coords = { r, theta: [0.2, Math.PI / 2, Math.PI - 0.2], phi: [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2] };
+  ctx.colourMap = () => ({ r: 0.5, g: 0.5, b: 0.5 });
+  for (const name of ["radiusAtIndex", "thetaAtIndex", "phiAtIndex", "horizontalSliceRawRange", "makeHorizontalSliceMesh"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  const field = Float32Array.from(r.flatMap(rv => Array(12).fill(rv)));
+  const mesh = ctx.makeHorizontalSliceMesh(field, 0, 1, 0, 1, "viridis");
+  const pos = mesh.geometry.attributes.position;
+  const radii = [];
+  for (let ir = 0; ir < r.length; ir++) {
+    const idx0 = ir * 4;
+    radii.push(Math.hypot(pos.getX(idx0), pos.getY(idx0)));
+  }
+  assert.equal(pos.count, r.length * 4);
+  for (let i = 0; i < r.length; i++) {
+    assert.ok(Math.abs(radii[i] - r[i]) < 1e-6, `ring ${i}: ${radii[i]} != ${r[i]}`);
+  }
+});
+
+test("spherical surfaces attach per-pixel shader LUTs that compose with custom underside shaders and refresh on recolour", () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  const nt = 3, np = 4, nr = 2;
+  ctx.metadata = { nr, ntheta: nt, nphi: np, r_inner: 0.35, r_outer: 1.0, fields: { Br: "Br.f32" } };
+  ctx.coords = { r: [0.35, 1.0], theta: [0.2, Math.PI / 2, Math.PI - 0.2], phi: [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2] };
+  ctx.colourMap = v => ({ r: Number.isFinite(v) ? v : 0, g: 0, b: 0 });
+  ctx.shouldKeepSurfaceCellForClip = () => true;
+  ctx.cmbValue = (obj, ri, it, ip) => obj.data[(ri * nt + it) * np + ip];
+  ctx.radialSurfaceValue = (field, s, it, ip) => field[(s.i0 * nt + it) * np + ip];
+  ctx.params.cmbUnderside = "custom";
+  ctx.params.cmbUndersideColor = "#224466";
+  ctx.params.cmbUndersideLighting = false;
+  for (const name of [
+    "idx", "radiusAtIndex", "thetaAtIndex", "phiAtIndex", "applyOpacityAndDepth",
+    "configureSurfaceUnderside", "makeSurfaceMesh", "makeRadialSurfaceMesh",
+    "makeCmbSurfaceMesh", "makeEarthFieldSurfaceMesh", "updateMeshColourBuffer", "updateCmbMeshColours",
+  ]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  const vol = Float32Array.from({ length: nr * nt * np }, (_, i) => i / 20);
+  const cmb = ctx.makeCmbSurfaceMesh({ data: vol }, 1, 1, 0, 2, "viridis");
+  assert.ok(cmb.geometry.getAttribute("sliceSample"), "CMB mesh should expose sliceSample attribute");
+  const shader = { uniforms: {}, vertexShader: RealTHREE.ShaderLib.phong.vertexShader, fragmentShader: RealTHREE.ShaderLib.phong.fragmentShader };
+  cmb.material.onBeforeCompile(shader);
+  assert.match(shader.fragmentShader, /diffuseColor\.rgb = sliceColour\(vSliceSample\.x\);[\s\S]*if \(!gl_FrontFacing\) diffuseColor\.rgb = undersideColour;/);
+  assert.ok(cmb.material.customProgramCacheKey().startsWith("surface-custom-underside-v1|slice-scalar-v1:"));
+  const updated = ctx.updateCmbMeshColours(cmb, { data: vol.map(v => v * 2) }, 1, 0, 2, "viridis");
+  assert.equal(updated, true);
+  assert.ok(Math.abs(cmb.geometry.getAttribute("sliceSample").getX(0) - vol[nt * np]) < 1e-6);
+
+  const icb = ctx.makeSurfaceMesh(vol, 0, 1, 0, 2, "viridis");
+  const radial = ctx.makeRadialSurfaceMesh(vol, { i0: 0, i1: 1, weight: 0, radius: 0.35 }, 1, 0, 2, "viridis");
+  const earth = ctx.makeEarthFieldSurfaceMesh({ data: vol.slice(0, nt * np) }, 1.8, 1, 0, 2, "viridis");
+  assert.ok(icb.geometry.getAttribute("sliceSample"));
+  assert.ok(radial.geometry.getAttribute("sliceSample"));
+  assert.ok(earth.geometry.getAttribute("sliceSample"));
+});
+
+test("versioned Figshare DOIs and URLs route to /versions/V and HTTP 403/429/5xx file downloads fall back to proxy", async () => {
+  const { ctx } = repositoryViewLoader("figshare");
+  vm.runInContext(definition("normaliseExternalDatasetReference"), ctx);
+  assert.equal(ctx.normaliseExternalDatasetReference("https://doi.org/10.6084/m9.figshare.34718712.v2"), "figshare:34718712.v2");
+  assert.equal(ctx.normaliseExternalDatasetReference("https://figshare.com/articles/dataset/Core_Run/34718712/3"), "figshare:34718712.v3");
+  assert.equal(ctx.normaliseExternalDatasetReference("https://api.figshare.com/v2/articles/34718712/versions/4"), "figshare:34718712.v4");
+  assert.equal(ctx.normaliseExternalDatasetReference("https://figshare.com/articles/dataset/Core_Run/34718712"), "figshare:34718712");
+
+  const apiCalls = [];
+  ctx.fetchWithTimeout = async (url) => {
+    apiCalls.push(url);
+    return Response.json({ files: [{ id: 9001, name: "metadata.json", download_url: "https://files.example/9001" }] });
+  };
+  const index = await ctx.buildFigshareIndex("34718712.v2");
+  assert.equal(apiCalls[0], "https://api.figshare.com/v2/articles/34718712/versions/2");
+  assert.equal(index.get("metadata.json").id, 9001);
+
+  for (const status of [403, 429, 503]) {
+    const seen = [];
+    ctx.fetchWithTimeout = async (url) => {
+      seen.push(url);
+      if (url === "https://files.example/9001") return new Response("blocked", { status });
+      return new Response("ok", { status: 200 });
+    };
+    const res = await ctx.fetchFigshareFile({ url: "https://files.example/9001", id: 9001 }, {});
+    assert.equal(res.status, 200);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1], "https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/9001");
+  }
+  // 404 is returned directly without wasting a proxy request.
+  const seen404 = [];
+  ctx.fetchWithTimeout = async (url) => { seen404.push(url); return new Response("missing", { status: 404 }); };
+  const res404 = await ctx.fetchFigshareFile({ url: "https://files.example/9001", id: 9001 }, {});
+  assert.equal(res404.status, 404);
+  assert.equal(seen404.length, 1);
+});
+
+test("setColourbarForSlot appends physical units from metadata when available", () => {
+  const ctx = viewer();
+  const bar = attachColourbar(ctx, "cmb");
+  ctx.metadata.field_units = { Br: "mT" };
+  ctx.setColourbarForSlot("cmb", "Br", -1, 1);
+  assert.equal(bar.title.textContent, "CMB: Br [mT]");
+  ctx.setColourbarForSlot("cmb", "T", 0, 1);
+  assert.equal(bar.title.textContent, "CMB: T");
+});
+
+test("export-encoders produce valid ZIP, PDF, WebM, and data-URL blobs and guard edge cases", async () => {
+  const rawBlob = dataUrlToBlob("data:text/plain;base64,SGVsbG8=");
+  assert.equal(rawBlob.type, "text/plain");
+  assert.equal(await rawBlob.text(), "Hello");
+
+  const zipBlob = makeStoredZip([{ name: "frame_00001.txt", bytes: new TextEncoder().encode("abc") }]);
+  assert.equal(zipBlob.type, "application/zip");
+  const zipBytes = new Uint8Array(await zipBlob.arrayBuffer());
+  const zipView = new DataView(zipBytes.buffer);
+  assert.equal(zipView.getUint32(0, true), 0x04034b50); // Local file header signature
+  assert.equal(zipView.getUint32(zipBytes.length - 22, true), 0x06054b50); // End of central directory
+
+  const pdfBlob = makeSimplePdfFromJpegDataUrl("data:image/jpeg;base64,/9j/2w==", 0, NaN);
+  assert.equal(pdfBlob.type, "application/pdf");
+  const pdfText = await pdfBlob.text();
+  assert.ok(pdfText.startsWith("%PDF-1.4\n"));
+  assert.match(pdfText, /\/Width 1 \/Height 1/);
+  assert.ok(pdfText.endsWith("%%EOF"));
+  assert.throws(() => makeSimplePdfFromJpegDataUrl("", 100, 100), /empty/);
+
+  const webmBlob = makeWebMVideoBlob([
+    { timestamp: 0, duration: 33333, type: "key", data: Uint8Array.of(1, 2, 3, 4) },
+    { timestamp: 33333, duration: 33333, type: "delta", data: Uint8Array.of(5, 6, 7) },
+  ], 640, 480, 30);
+  assert.equal(webmBlob.type, "video/webm");
+  const webmBytes = new Uint8Array(await webmBlob.arrayBuffer());
+  assert.deepEqual([...webmBytes.slice(0, 4)], [0x1a, 0x45, 0xdf, 0xa3]); // EBML header magic
+  assert.ok(new TextDecoder().decode(webmBytes).includes("V_VP8"));
 });

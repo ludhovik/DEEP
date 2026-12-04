@@ -98,7 +98,20 @@ function localFilesystemPlugin() {
 
 export default defineConfig({
   base: "./",
-  build: { rollupOptions: { input: { viewer: path.resolve('index.html'), comparison: path.resolve('compare.html') } } },
+  build: {
+    chunkSizeWarningLimit: 600,
+    rolldownOptions: {
+      input: { viewer: path.resolve("index.html"), comparison: path.resolve("compare.html") },
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "three", test: /node_modules[\\/]three[\\/]/ },
+            { name: "ui", test: /node_modules[\\/]lil-gui[\\/]/ },
+          ],
+        },
+      },
+    },
+  },
   plugins: [localFilesystemPlugin()],
   server: { host: "127.0.0.1" },
   preview: { host: "127.0.0.1" },

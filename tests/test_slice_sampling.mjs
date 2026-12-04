@@ -149,3 +149,30 @@ test('setSliceColours skips redundant shader recompilation when colour stops are
   assert.equal(mesh.material.version, versionAfterFirst);
   near(mesh.geometry.getAttribute('sliceSample').getX(0), 0.25, 1e-7);
 });
+
+test('setSliceColours preserves pre-existing onBeforeCompile and customProgramCacheKey hooks', () => {
+  const material = new THREE.MeshPhongMaterial({ vertexColors: true, side: THREE.DoubleSide });
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.undersideColour = { value: new THREE.Color('#112233') };
+    shader.fragmentShader = 'uniform vec3 undersideColour;\n' + shader.fragmentShader;
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <color_fragment>',
+      '#include <color_fragment>\nif (!gl_FrontFacing) diffuseColor.rgb = undersideColour;'
+    );
+  };
+  material.customProgramCacheKey = () => 'surface-custom-underside-v1';
+  const mesh = new THREE.Mesh(new THREE.BufferGeometry(), material);
+  const stops = [[0, [0, 0, 255]], [1, [255, 0, 0]]];
+  setSliceColours(mesh, [0, 1], 0, 1, stops);
+  const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.phong.vertexShader, fragmentShader: THREE.ShaderLib.phong.fragmentShader };
+  material.onBeforeCompile(shader);
+  assert.ok(shader.uniforms.undersideColour);
+  assert.match(shader.fragmentShader, /diffuseColor\.rgb = sliceColour\(vSliceSample\.x\);[\s\S]*if \(!gl_FrontFacing\) diffuseColor\.rgb = undersideColour;/);
+  assert.ok(material.customProgramCacheKey().startsWith('surface-custom-underside-v1|slice-scalar-v1:'));
+  // Updating stops preserves the original underside hook without nesting sliceColour twice.
+  setSliceColours(mesh, [0.5, 1], 0, 1, [[0, [0, 0, 0]], [1, [255, 255, 255]]]);
+  const shader2 = { uniforms: {}, vertexShader: THREE.ShaderLib.phong.vertexShader, fragmentShader: THREE.ShaderLib.phong.fragmentShader };
+  material.onBeforeCompile(shader2);
+  assert.equal((shader2.fragmentShader.match(/sliceColour\(vSliceSample\.x\)/g) || []).length, 1);
+  assert.ok(shader2.uniforms.undersideColour);
+});

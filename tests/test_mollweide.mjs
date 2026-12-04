@@ -79,3 +79,49 @@ test("Mollweide overlay resetContext replaces the GPU texture while keeping the 
   assert.notEqual(maps[1], maps[0]);
   overlay.dispose();
 });
+
+test("Gauss polar sampling converges smoothly to the azimuthal ring mean at both poles", () => {
+  const theta = [0.2, Math.PI / 2, Math.PI - 0.2];
+  const phi = [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2];
+  // North ring values [1, 3, 5, 7] -> mean 4; south ring [-2, 0, 2, 4] -> mean 1.
+  const values = Float32Array.from([
+    1, 3, 5, 7,
+    0, 0, 0, 0,
+    -2, 0, 2, 4,
+  ]);
+  for (const p of [0, 0.7, 2.5, 5.1]) {
+    near(sampleAngularSurface(values, theta, phi, 0, p), 4, 1e-10);
+    near(sampleAngularSurface(values, theta, phi, Math.PI, p), 1, 1e-10);
+  }
+  // Midway between pole (4) and ring value at phi=0 (1) should be 2.5.
+  near(sampleAngularSurface(values, theta, phi, 0.1, 0), 2.5, 1e-10);
+  // Midway between south pole (1) and south ring at phi=0 (-2) should be -0.5.
+  near(sampleAngularSurface(values, theta, phi, Math.PI - 0.1, 0), -0.5, 1e-10);
+});
+
+test("graticule draws meridians at fixed physical longitudes and labels degrees", () => {
+  const texts = [];
+  const ctx = {
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() {}, fillRect() {}, strokeRect() {}, save() {}, restore() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, ellipse() {}, stroke() {},
+    strokeText() {}, fillText(text, x, y) { texts.push({ text, x, y }); },
+  };
+  const canvas = { getContext: () => ctx };
+  paintMollweide(canvas, {
+    values: new Float32Array(8).fill(0.5),
+    theta: [0.1, Math.PI - 0.1],
+    phi: [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2],
+    centre: Math.PI / 3, // 60 deg
+    title: "shifted",
+    range: [0, 1],
+    colour: () => [100, 100, 100],
+    graticule: true,
+  });
+  const lon0 = texts.find(t => t.text === "0°");
+  const lon60 = texts.find(t => t.text === "60°");
+  assert.ok(lon0 && lon60, "Physical longitude labels should be drawn");
+  near(lon60.x, 24 + 320, 1e-6); // 60° sits at centre of ellipse
+  assert.ok(lon0.x < lon60.x, "0° lies west of central meridian 60°");
+  assert.ok(texts.some(t => t.text === "60°N") && texts.some(t => t.text === "60°S"));
+});

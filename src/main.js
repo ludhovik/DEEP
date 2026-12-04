@@ -234,15 +234,17 @@ let activeMollweideEntry = null;
 const timeFloater = createOverlayFloater({ label: "Simulation time", getSize: () => params.simulationTimeSize,
   minimum: 6, maximum: 96, zIndex: 11, onChange: ({ position, x, y, size }) => {
     Object.assign(params, { simulationTimePosition: position, simulationTimeX: x, simulationTimeY: y, simulationTimeSize: size });
+    requestRender();
   } });
 const mapFloater = createOverlayFloater({ label: "Mollweide map", getSize: () => params.mollweideWidth,
   minimum: .1, maximum: .9, onChange: ({ position, x, y, size }) => {
     Object.assign(params, { mollweidePosition: position, mollweideX: x, mollweideY: y, mollweideWidth: size });
+    requestRender();
   } });
 
 const axesScene = new THREE.Scene();
 const axesCamera = new THREE.PerspectiveCamera(50, 1, 0.01, 10.0);
-const axesRenderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+const axesRenderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
 axesRenderer.setClearColor(0x000000, 0.0);
 axesRenderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 axesRenderer.setSize(120, 120);
@@ -273,6 +275,7 @@ function setViewportHiddenForExport(hidden, reason = "") {
   if (axesOverlayEl) axesOverlayEl.style.visibility = exportViewportState.savedAxesVisibility;
   exportViewportState.hidden = false;
   exportViewportState.reason = "";
+  if (typeof requestRender === "function") requestRender();
 }
 const axesCornerHelper = new THREE.AxesHelper(0.9);
 axesScene.add(axesCornerHelper);
@@ -285,9 +288,82 @@ controls.dynamicDampingFactor = 0.12;
 controls.staticMoving = false;
 controls.noRoll = false;
 controls.target.set(0.0, 0.0, 0.0);
+let controlsInteracting = false;
+let lastCameraGuiSyncAt = 0;
+let renderLoopRafId = null;
+let renderDirty = true;
+let wasCameraMoving = false;
+const prevAnimCamPos = new THREE.Vector3();
+const prevAnimCamUp = new THREE.Vector3();
+const prevAnimTarget = new THREE.Vector3();
+
+function requestRender() {
+  renderDirty = true;
+  if (renderLoopRafId === null && !videoState.offline) {
+    renderLoopRafId = requestAnimationFrame(animate);
+  }
+}
+
+function isEditingPointOfViewGui() {
+  const active = document.activeElement;
+  return Boolean(active && typeof active.closest === "function" && active.closest(".point-of-view-gui"));
+}
+
+function syncCameraParamsToGuiIfIdle(force = false) {
+  if (videoState.active || isEditingPointOfViewGui()) return;
+  const now = performance.now();
+  if (!force && now - lastCameraGuiSyncAt < 80) return;
+  lastCameraGuiSyncAt = now;
+  syncCameraParamsFromCamera(true);
+}
+
+controls.addEventListener("start", () => {
+  controlsInteracting = true;
+  requestRender();
+});
+controls.addEventListener("change", () => {
+  requestRender();
+  syncCameraParamsToGuiIfIdle(false);
+});
+controls.addEventListener("end", () => {
+  controlsInteracting = false;
+  requestRender();
+  syncCameraParamsToGuiIfIdle(true);
+});
+renderer.domElement.addEventListener("pointerdown", () => {
+  controlsInteracting = true;
+  requestRender();
+}, { passive: true });
+renderer.domElement.addEventListener("pointermove", (event) => {
+  if (controlsInteracting || event.buttons) requestRender();
+}, { passive: true });
+renderer.domElement.addEventListener("wheel", () => {
+  requestRender();
+}, { passive: true });
+renderer.domElement.addEventListener("touchstart", () => {
+  controlsInteracting = true;
+  requestRender();
+}, { passive: true });
+renderer.domElement.addEventListener("touchmove", () => {
+  requestRender();
+}, { passive: true });
+window.addEventListener("pointerup", () => {
+  if (controlsInteracting) {
+    controlsInteracting = false;
+    requestRender();
+    syncCameraParamsToGuiIfIdle(true);
+  }
+}, { passive: true });
+window.addEventListener("pointercancel", () => {
+  if (controlsInteracting) {
+    controlsInteracting = false;
+    requestRender();
+  }
+}, { passive: true });
 bindRecenterGesture(renderer.domElement, () => {
   controls.recenter();
   syncCameraParamsFromCamera(true);
+  requestRender();
 });
 
 function resetCameraView() {
@@ -299,6 +375,7 @@ function resetCameraView() {
   controls.target.set(0.0, 0.0, 0.0);
   updateCameraClipping();
   controls.update();
+  if (typeof requestRender === "function") requestRender();
 }
 
 const ambientLight = new THREE.AmbientLight(0xffffff, 0.55);
@@ -318,6 +395,7 @@ function updateLighting() {
     rho * Math.cos(el) * Math.sin(az),
     rho * Math.sin(el)
   );
+  if (typeof requestRender === "function") requestRender();
 }
 
 function updateAxesOverlay() {
@@ -774,6 +852,8 @@ async function runViewerTask(label, task) {
     console.error(`${label} failed`, err);
     setStatus(`${label} failed: ${err?.message || err}`, { level: "error", scope });
     return null;
+  } finally {
+    if (typeof requestRender === "function") requestRender();
   }
 }
 
@@ -906,6 +986,7 @@ function updateBackgroundColor() {
   scene.background.set(requested);
   document.documentElement.style.backgroundColor = requested;
   document.body.style.backgroundColor = requested;
+  if (typeof requestRender === "function") requestRender();
 }
 
 function refreshPanelLayoutControllers() {
@@ -1282,6 +1363,7 @@ function applyCameraViewFromParams() {
   updateCameraClipping();
   camera.updateProjectionMatrix();
   controls.update();
+  if (typeof requestRender === "function") requestRender();
 }
 
 function formatNumber(x) {
@@ -1298,7 +1380,18 @@ function setColourbarForSlot(slot, fieldName, vmin, vmax) {
   const mid = 0.5 * (vmin + vmax);
   const cmap = params[`${slot}Colormap`] || "blue-white-red";
   bar.committedStops = getColourStops(cmap).map(([t, rgb]) => [t, [...rgb]]);
-  bar.title.textContent = `${displayBoundaryName(slot)}: ${fieldName}`;
+  let unit = "";
+  try {
+    const ref = typeof resolveFieldSource === "function" ? resolveFieldSource(fieldName) : null;
+    const meta = ref?.meta || (typeof metadata !== "undefined" ? metadata : null);
+    const rawName = ref?.rawName || fieldName;
+    const found = meta?.field_units?.[rawName] ?? meta?.units?.[rawName]
+      ?? meta?.surface_fields?.[rawName]?.unit;
+    if (typeof found === "string" && found.trim()) unit = ` [${found.trim()}]`;
+  } catch {
+    unit = "";
+  }
+  bar.title.textContent = `${displayBoundaryName(slot)}: ${fieldName}${unit}`;
   bar.min.textContent = formatNumber(vmin);
   if (bar.mid) bar.mid.textContent = formatNumber(mid);
   bar.max.textContent = formatNumber(vmax);
@@ -1853,6 +1946,7 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
   const hasSouthCap = thetaLast < Math.PI - 1.0e-6;
   const positions = [];
   const colors = [];
+  const values = [];
   const indices = [];
 
   for (let it = 0; it < nt; it++) {
@@ -1865,6 +1959,7 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
         radius * Math.cos(theta)
       );
       const value = fieldObject.data[it * np + ip];
+      values.push(value);
       const color = colourMap(value, vmin, vmax, colormap);
       colors.push(color.r, color.g, color.b);
     }
@@ -1879,7 +1974,9 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
       const v = fieldObject.data[ip];
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const color = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(color.r, color.g, color.b);
   }
   let southPoleIndex = -1;
@@ -1892,7 +1989,9 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
       const v = fieldObject.data[southRow + ip];
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const color = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(color.r, color.g, color.b);
   }
 
@@ -1962,6 +2061,9 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
     southPoleIndex,
     vertexCount: positions.length / 3,
   };
+  if (typeof setSliceColours === "function" && typeof getColourStops === "function") {
+    setSliceColours(mesh, values, vmin, vmax, getColourStops(colormap));
+  }
   return mesh;
 }
 
@@ -2143,10 +2245,17 @@ function normaliseExternalDatasetReference(path) {
   const raw = String(path || "").trim();
   if (/^(figshare|zenodo):[^/]+(?:\/.*)?$/i.test(raw)) return raw;
 
-  const figshare = raw.match(
-    /(?:api\.figshare\.com\/v2\/articles\/|figshare\.com\/(?:ndownloader\/articles\/|articles\/(?:[^/]+\/)*))(\d+)/i
-  ) || raw.match(/10\.6084\/m9\.figshare\.(\d+)/i);
-  if (figshare) return `figshare:${figshare[1]}`;
+  const figshareApi = raw.match(
+    /(?:api\.figshare\.com\/v2\/articles\/|figshare\.com\/ndownloader\/articles\/)(\d+)(?:\/versions\/(\d+))?/i
+  );
+  const figshareWeb = !figshareApi && raw.match(
+    /figshare\.com\/articles\/(?:[^/?#]+\/)*?(\d+)(?:\/(\d+))?\/?(?:[?#]|$)/i
+  );
+  const figshareDoi = !figshareApi && !figshareWeb && raw.match(
+    /10\.6084\/m9\.figshare\.(\d+)(?:\.v(\d+))?/i
+  );
+  const figshare = figshareApi || figshareWeb || figshareDoi;
+  if (figshare) return figshare[2] ? `figshare:${figshare[1]}.v${figshare[2]}` : `figshare:${figshare[1]}`;
 
   const zenodo = raw.match(/zenodo\.org\/(?:api\/)?records\/(\d+)/i)
     || raw.match(/10\.5281\/zenodo\.(\d+)/i);
@@ -2362,10 +2471,14 @@ async function buildFigshareIndex(articleId, options = {}) {
   // Like Zenodo, try the public API from the browser first. Some networks
   // block workers.dev even when Figshare itself is reachable. Keep the
   // record proxy as a fallback for CORS/network failures.
+  const versionMatch = String(articleId || "").match(/^(\d+)(?:\.v(\d+))?$/i);
+  const apiPath = versionMatch?.[2]
+    ? `${versionMatch[1]}/versions/${versionMatch[2]}`
+    : (versionMatch?.[1] || articleId);
   const urls = [
-    `https://api.figshare.com/v2/articles/${articleId}`,
-    `https://api.figshare.com/v2/articles/${articleId}`,
-    `https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/articles/${articleId}`,
+    `https://api.figshare.com/v2/articles/${apiPath}`,
+    `https://api.figshare.com/v2/articles/${apiPath}`,
+    `https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/articles/${apiPath}`,
   ];
   let record;
   let retryDirect = false;
@@ -2451,11 +2564,17 @@ async function buildZenodoIndex(recordId, options = {}) {
 // browser CORS permission. The worker needs only the public file ID.
 async function fetchFigshareFile(file, options) {
   const init = { signal: options.signal, cache: options.cache };
+  const canFallback = /^[0-9]+$/.test(String(file.id));
   try {
-    return await fetchWithTimeout(file.url, init, options.timeoutMs);
+    const response = await fetchWithTimeout(file.url, init, options.timeoutMs);
+    if (response.ok || !canFallback || !(response.status === 403 || response.status === 429 || response.status >= 500)) {
+      return response;
+    }
+    releaseDatasetResponse(response);
+    throw new Error(`HTTP ${response.status}`);
   } catch (direct) {
     if (options.signal?.aborted) throw options.signal.reason;
-    if (direct?.name === "AbortError" || !/^[0-9]+$/.test(String(file.id))) throw direct;
+    if (direct?.name === "AbortError" || !canFallback) throw direct;
     const proxy = `https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/${file.id}`;
     try {
       const response = await fetchWithTimeout(proxy, init, options.timeoutMs);
@@ -3118,7 +3237,8 @@ async function buildIsosurfaceObjectCacheEntry(context = captureRenderContext())
     if (context.params.showIsoPositive) positive = await buildIsosurfaceInBackground(context, field, Number(context.params.isoPositiveValue));
     if (context.params.showIsoNegative) negative = await buildIsosurfaceInBackground(context, field, Number(context.params.isoNegativeValue));
     return { positive, negative,
-      triangleCount: ((positive?.attributes.position?.count || 0) + (negative?.attributes.position?.count || 0)) / 3,
+      triangleCount: (((positive?.index ? positive.index.count : positive?.attributes.position?.count) || 0)
+        + ((negative?.index ? negative.index.count : negative?.attributes.position?.count) || 0)) / 3,
       clipped: Boolean(context.params.isoClipWithMeridian),
       bytes: geometryMemoryBytes(positive) + geometryMemoryBytes(negative), last: ++cacheAccessCounter };
   } catch (error) {
@@ -3615,6 +3735,7 @@ function setDeferredSequenceObjectVisibility(hidden) {
 
   refreshIsosurfaceLegend();
   if (hideFieldLines) hideFieldLineColourbar();
+  if (typeof requestRender === "function") requestRender();
 }
 
 async function refreshDeferredSequenceObjects() {
@@ -3751,6 +3872,7 @@ async function loadFrameByIndex(index, options = {}) {
     return false;
   } finally {
     sequenceFrameLoading = false;
+    if (typeof requestRender === "function") requestRender();
   }
 }
 
@@ -6275,6 +6397,7 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
 
   const positions = [];
   const colors = [];
+  const values = [];
   const indices = [];
 
   for (let it = 0; it < nt; it++) {
@@ -6290,6 +6413,7 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
       );
 
       const val = field[idx(radiusIndex, it, ip)];
+      values.push(val);
       const col = colourMap(val, vmin, vmax, colormap);
       colors.push(col.r, col.g, col.b);
     }
@@ -6304,7 +6428,9 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
       const v = field[idx(radiusIndex, 0, ip)];
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const col = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(col.r, col.g, col.b);
   }
   let southPoleIndex = -1;
@@ -6316,7 +6442,9 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
       const v = field[idx(radiusIndex, nt - 1, ip)];
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const col = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(col.r, col.g, col.b);
   }
 
@@ -6367,6 +6495,9 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
     southPoleIndex,
     vertexCount: positions.length / 3,
   };
+  if (typeof setSliceColours === "function" && typeof getColourStops === "function") {
+    setSliceColours(mesh, values, vmin, vmax, getColourStops(colormap));
+  }
   return mesh;
 }
 
@@ -6385,6 +6516,7 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
   const hasSouthCap = thetaLast < Math.PI - 1.0e-6;
   const positions = [];
   const colors = [];
+  const values = [];
   const indices = [];
 
   for (let it = 0; it < nt; it++) {
@@ -6396,7 +6528,9 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
         radius * Math.sin(theta) * Math.sin(phi),
         radius * Math.cos(theta)
       );
-      const color = colourMap(radialSurfaceValue(field, sampling, it, ip), vmin, vmax, colormap);
+      const val = radialSurfaceValue(field, sampling, it, ip);
+      values.push(val);
+      const color = colourMap(val, vmin, vmax, colormap);
       colors.push(color.r, color.g, color.b);
     }
   }
@@ -6410,7 +6544,9 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
       const v = radialSurfaceValue(field, sampling, 0, ip);
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const color = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(color.r, color.g, color.b);
   }
   let southPoleIndex = -1;
@@ -6422,7 +6558,9 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
       const v = radialSurfaceValue(field, sampling, nt - 1, ip);
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const color = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(color.r, color.g, color.b);
   }
 
@@ -6477,6 +6615,9 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
     southPoleIndex,
     vertexCount: positions.length / 3,
   };
+  if (typeof setSliceColours === "function" && typeof getColourStops === "function") {
+    setSliceColours(mesh, values, vmin, vmax, getColourStops(colormap));
+  }
   return mesh;
 }
 
@@ -6495,6 +6636,7 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
 
   const positions = [];
   const colors = [];
+  const values = [];
   const indices = [];
 
   for (let it = 0; it < nt; it++) {
@@ -6510,6 +6652,7 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
       );
 
       const val = cmbValue(fieldObject, radiusIndex, it, ip);
+      values.push(val);
       const col = colourMap(val, vmin, vmax, colormap);
       colors.push(col.r, col.g, col.b);
     }
@@ -6524,7 +6667,9 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
       const v = cmbValue(fieldObject, radiusIndex, 0, ip);
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const col = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(col.r, col.g, col.b);
   }
   let southPoleIndex = -1;
@@ -6536,7 +6681,9 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
       const v = cmbValue(fieldObject, radiusIndex, nt - 1, ip);
       if (Number.isFinite(v)) { sum += v; count++; }
     }
-    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    const poleVal = count > 0 ? sum / count : NaN;
+    values.push(poleVal);
+    const col = colourMap(poleVal, vmin, vmax, colormap);
     colors.push(col.r, col.g, col.b);
   }
 
@@ -6607,6 +6754,9 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
     southPoleIndex,
     vertexCount: positions.length / 3,
   };
+  if (typeof setSliceColours === "function" && typeof getColourStops === "function") {
+    setSliceColours(mesh, values, vmin, vmax, getColourStops(colormap));
+  }
   return mesh;
 }
 
@@ -6647,7 +6797,6 @@ function sampleFieldNearest(field, radius, theta, phi) {
 }
 
 function horizontalSliceRawRange(field, z) {
-  const nr = metadata.nr;
   const np = metadata.nphi;
   const domain = fieldDisplayDomain(field);
   const rInner = domain.rMin;
@@ -6658,13 +6807,26 @@ function horizontalSliceRawRange(field, z) {
 
   const sMin = zAbs < rInner ? Math.sqrt(Math.max(0.0, rInner * rInner - z * z)) : 0.0;
   const sMax = Math.sqrt(Math.max(0.0, rOuter * rOuter - z * z));
+  const sValues = [sMin];
+  const sEps = 1.0e-10 * Math.max(1.0, rOuter);
+  const rLow = Math.max(rInner, zAbs);
+  for (let ir = domain.start; ir <= domain.end; ir++) {
+    const rNode = radiusAtIndex(ir);
+    if (rNode > rLow + sEps && rNode < rOuter - sEps) {
+      const sNode = Math.sqrt(Math.max(0.0, rNode * rNode - z * z));
+      if (sNode > sValues[sValues.length - 1] + sEps && sNode < sMax - sEps) {
+        sValues.push(sNode);
+      }
+    }
+  }
+  if (sMax > sValues[sValues.length - 1] + sEps || sValues.length < 2) sValues.push(sMax);
 
   const sample = fieldSliceSampler(field);
   let vmin = Infinity;
   let vmax = -Infinity;
 
-  for (let is = 0; is < nr; is++) {
-    const s = sMin + ((sMax - sMin) * is) / Math.max(1, nr - 1);
+  for (let is = 0; is < sValues.length; is++) {
+    const s = sValues[is];
     const radius = Math.sqrt(s * s + z * z);
     const theta = radius > 0 ? Math.acos(clamp(z / radius, -1.0, 1.0)) : 0.5 * Math.PI;
 
@@ -6843,7 +7005,6 @@ function makeHorizontalSliceMesh(...args) {
 }
 
 function makeHorizontalSliceMeshOnGrid(field, z, opacity, vmin, vmax, colormap) {
-  const nr = metadata.nr;
   const np = metadata.nphi;
   const domain = fieldDisplayDomain(field);
   const rInner = domain.rMin;
@@ -6862,9 +7023,22 @@ function makeHorizontalSliceMeshOnGrid(field, z, opacity, vmin, vmax, colormap) 
 
   const sMin = zAbs < rInner ? Math.sqrt(Math.max(0.0, rInner * rInner - z * z)) : 0.0;
   const sMax = Math.sqrt(Math.max(0.0, rOuter * rOuter - z * z));
+  const sValues = [sMin];
+  const sEps = 1.0e-10 * Math.max(1.0, rOuter);
+  const rLow = Math.max(rInner, zAbs);
+  for (let ir = domain.start; ir <= domain.end; ir++) {
+    const rNode = radiusAtIndex(ir);
+    if (rNode > rLow + sEps && rNode < rOuter - sEps) {
+      const sNode = Math.sqrt(Math.max(0.0, rNode * rNode - z * z));
+      if (sNode > sValues[sValues.length - 1] + sEps && sNode < sMax - sEps) {
+        sValues.push(sNode);
+      }
+    }
+  }
+  if (sMax > sValues[sValues.length - 1] + sEps || sValues.length < 2) sValues.push(sMax);
 
-  for (let is = 0; is < nr; is++) {
-    const s = sMin + ((sMax - sMin) * is) / Math.max(1, nr - 1);
+  for (let is = 0; is < sValues.length; is++) {
+    const s = sValues[is];
     const radius = Math.sqrt(s * s + z * z);
     const theta = radius > 0 ? Math.acos(clamp(z / radius, -1.0, 1.0)) : 0.5 * Math.PI;
 
@@ -6881,7 +7055,7 @@ function makeHorizontalSliceMeshOnGrid(field, z, opacity, vmin, vmax, colormap) 
     }
   }
 
-  for (let is = 0; is < nr - 1; is++) {
+  for (let is = 0; is < sValues.length - 1; is++) {
     for (let ip = 0; ip < np; ip++) {
       const ip1 = (ip + 1) % np;
       const a = is * np + ip;
@@ -7066,14 +7240,20 @@ function updateMeshColourBuffer(mesh, valueAtVertex, vmin, vmax, colormap) {
   if (!colorAttribute) return false;
   const colors = colorAttribute.array;
   const vertexCount = colorAttribute.count;
+  const values = new Float32Array(vertexCount);
   for (let i = 0; i < vertexCount; i++) {
-    const col = colourMap(valueAtVertex(i), vmin, vmax, colormap);
+    const val = valueAtVertex(i);
+    values[i] = val;
+    const col = colourMap(val, vmin, vmax, colormap);
     const j = 3 * i;
     colors[j] = col.r;
     colors[j + 1] = col.g;
     colors[j + 2] = col.b;
   }
   colorAttribute.needsUpdate = true;
+  if (typeof setSliceColours === "function" && typeof getColourStops === "function" && mesh?.material) {
+    setSliceColours(mesh, values, vmin, vmax, getColourStops(colormap));
+  }
   return true;
 }
 
@@ -7213,9 +7393,7 @@ function updateSampledMeshColoursOnGrid(mesh, field, expectedKind, vmin, vmax, c
   if (topology.polePolicy !== sample.polePolicy) return false;
   const values = Float64Array.from({ length: topology.vertexCount }, (_, i) =>
     cachedSliceValue(topology.sampleIndices, topology.sampleWeights, i, sample.valueAt));
-  const updated = updateMeshColourBuffer(mesh, i => values[i], vmin, vmax, colormap);
-  if (updated) setSliceColours(mesh, values, vmin, vmax, getColourStops(colormap));
-  return updated;
+  return updateMeshColourBuffer(mesh, i => values[i], vmin, vmax, colormap);
 }
 
 
@@ -7620,7 +7798,9 @@ async function rebuildMollweide() {
   const request = beginRenderRequest("mollweide");
   mollweideRequest = null;
   if (!params.showMollweide || !metadata) {
-    activeMollweideEntry = null; mollweideOverlay.clear(); return;
+    activeMollweideEntry = null; mollweideOverlay.clear();
+    if (typeof requestRender === "function") requestRender();
+    return;
   }
   const entry = await loadForRender(request, () => ensureMollweideCacheEntry(request.context));
   if (!renderRequestIsCurrent(request)) return;
@@ -7628,6 +7808,7 @@ async function rebuildMollweide() {
   mollweideOverlay.show(entry.canvas);
   mollweideRequest = request;
   enforceCacheMemoryLimit();
+  if (typeof requestRender === "function") requestRender();
 }
 
 async function ensureMollweideCacheEntry(context) {
@@ -7795,6 +7976,7 @@ function updateVisibility() {
   }
   updateAxesOverlay();
   applyLegendLayout();
+  if (typeof requestRender === "function") requestRender();
 }
 
 function updateOpacities() {
@@ -7823,6 +8005,7 @@ function updateOpacities() {
   if (equator2FillerMesh) applyOpacityAndDepth(equator2FillerMesh.material, params.sliceGapFillerOpacity);
   if (meridianFillerMesh) applyOpacityAndDepth(meridianFillerMesh.material, params.sliceGapFillerOpacity);
   if (meridian2FillerMesh) applyOpacityAndDepth(meridian2FillerMesh.material, params.sliceGapFillerOpacity);
+  if (typeof requestRender === "function") requestRender();
 }
 
 async function fetchFieldLineFile(filename, basePath = dataBasePath) {
@@ -9170,6 +9353,7 @@ function buildPointOfViewGui() {
   const povGui = new GUI({ title: "Point of view" });
   povGui.domElement.classList.add("point-of-view-gui");
   povGuiRoot = povGui;
+  if (typeof povGui.onChange === "function") povGui.onChange(() => requestRender());
   povGui.add(controls, "touchGesture", { "Zoom only": "zoom", "Pan only": "pan" })
     .name("Two fingers");
   povGui.add(params, "resetCamera").name("Reset / fit view");
@@ -9264,6 +9448,7 @@ function buildGui() {
   const gui = new GUI({ title: "Controls" });
   gui.domElement.classList.add("main-controls-gui");
   guiRoot = gui;
+  if (typeof gui.onChange === "function") gui.onChange(() => requestRender());
 
   viewWorkspace?.mountHistory(gui.$children);
   gui.add(params, "resetCamera").name("Reset camera view");
@@ -9838,6 +10023,25 @@ function drawExportColourbars(ctx, width, height) {
   ctx.restore();
 }
 
+function drawExportAxesOverlay(ctx, width, height) {
+  if (!params.showAxes || !axesRenderer?.domElement) return;
+  updateAxesOverlay();
+  const scale = clamp(width / Math.max(1, window.innerWidth), 1.0, 4.0);
+  const size = Math.round(120 * scale);
+  const margin = Math.round(14 * scale);
+  const x = Math.max(margin, width - size - margin);
+  const y = margin;
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.18)";
+  ctx.strokeStyle = "rgba(255,255,255,0.15)";
+  ctx.lineWidth = Math.max(1, scale);
+  drawRoundedRectPath(ctx, x, y, size, size, 10 * scale);
+  ctx.fill();
+  ctx.stroke();
+  ctx.drawImage(axesRenderer.domElement, x, y, size, size);
+  ctx.restore();
+}
+
 function makeCompositeExportCanvas(widthPx = null) {
   const prevSize = renderer.getSize(new THREE.Vector2());
   const prevPixelRatio = renderer.getPixelRatio();
@@ -9870,6 +10074,7 @@ function makeCompositeExportCanvas(widthPx = null) {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(renderer.domElement, 0, 0, canvas.width, canvas.height);
   drawExportColourbars(ctx, canvas.width, canvas.height);
+  drawExportAxesOverlay(ctx, canvas.width, canvas.height);
 
   scene.background = previousBackground;
   if (needResize) {
@@ -9889,130 +10094,23 @@ function exportCanvasDataUrl(type = "image/png", quality = 0.95, widthPx = null)
   return canvas.toDataURL(type, quality);
 }
 
-function exportCanvasBlob(type = "image/png", quality = 0.95, widthPx = null) {
-  return new Promise((resolve, reject) => {
-    try {
-      const canvas = makeCompositeExportCanvas(widthPx);
-      if (canvas.toBlob) {
-        canvas.toBlob((blob) => {
-          if (blob) resolve(blob);
-          else reject(new Error("Canvas export produced no blob."));
-        }, type, quality);
-      } else {
-        resolve(dataUrlToBlob(canvas.toDataURL(type, quality)));
-      }
-    } catch (err) {
-      reject(err);
-    }
-  });
+async function exportCanvasBlob(type = "image/png", quality = 0.95, widthPx = null) {
+  const canvas = makeCompositeExportCanvas(widthPx);
+  if (canvas.toBlob) {
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("Canvas export produced no blob."));
+      }, type, quality);
+    });
+  }
+  const { dataUrlToBlob } = await import("./export-encoders.js");
+  return dataUrlToBlob(canvas.toDataURL(type, quality));
 }
-
-function dataUrlToBlob(dataUrl) {
-  const [header, data] = dataUrl.split(",");
-  const mime = header.match(/data:(.*?);base64/)[1];
-  const binary = atob(data);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type: mime });
-}
-
 
 function waitForRenderedFrame() {
+  if (typeof requestRender === "function") requestRender();
   return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-}
-
-function makeCrc32Table() {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    table[n] = c >>> 0;
-  }
-  return table;
-}
-const CRC32_TABLE = makeCrc32Table();
-
-function crc32(bytes) {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function dosDateTime(date = new Date()) {
-  const year = Math.max(1980, date.getFullYear());
-  const dosTime = (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2);
-  const dosDate = ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
-  return { dosTime, dosDate };
-}
-
-function makeStoredZip(files) {
-  const encoder = new TextEncoder();
-  const localParts = [];
-  const centralParts = [];
-  let localOffset = 0;
-  const stamp = dosDateTime();
-
-  function viewBuffer(size) {
-    const buffer = new ArrayBuffer(size);
-    return { bytes: new Uint8Array(buffer), view: new DataView(buffer) };
-  }
-
-  for (const file of files) {
-    const nameBytes = encoder.encode(file.name);
-    const data = file.bytes;
-    const checksum = crc32(data);
-    const local = viewBuffer(30 + nameBytes.length);
-    let o = 0;
-    local.view.setUint32(o, 0x04034b50, true); o += 4;
-    local.view.setUint16(o, 20, true); o += 2;
-    local.view.setUint16(o, 0, true); o += 2;
-    local.view.setUint16(o, 0, true); o += 2;
-    local.view.setUint16(o, stamp.dosTime, true); o += 2;
-    local.view.setUint16(o, stamp.dosDate, true); o += 2;
-    local.view.setUint32(o, checksum, true); o += 4;
-    local.view.setUint32(o, data.length, true); o += 4;
-    local.view.setUint32(o, data.length, true); o += 4;
-    local.view.setUint16(o, nameBytes.length, true); o += 2;
-    local.view.setUint16(o, 0, true); o += 2;
-    local.bytes.set(nameBytes, o);
-    localParts.push(local.bytes, data);
-
-    const central = viewBuffer(46 + nameBytes.length);
-    o = 0;
-    central.view.setUint32(o, 0x02014b50, true); o += 4;
-    central.view.setUint16(o, 20, true); o += 2;
-    central.view.setUint16(o, 20, true); o += 2;
-    central.view.setUint16(o, 0, true); o += 2;
-    central.view.setUint16(o, 0, true); o += 2;
-    central.view.setUint16(o, stamp.dosTime, true); o += 2;
-    central.view.setUint16(o, stamp.dosDate, true); o += 2;
-    central.view.setUint32(o, checksum, true); o += 4;
-    central.view.setUint32(o, data.length, true); o += 4;
-    central.view.setUint32(o, data.length, true); o += 4;
-    central.view.setUint16(o, nameBytes.length, true); o += 2;
-    central.view.setUint16(o, 0, true); o += 2;
-    central.view.setUint16(o, 0, true); o += 2;
-    central.view.setUint16(o, 0, true); o += 2;
-    central.view.setUint16(o, 0, true); o += 2;
-    central.view.setUint32(o, 0, true); o += 4;
-    central.view.setUint32(o, localOffset, true); o += 4;
-    central.bytes.set(nameBytes, o);
-    centralParts.push(central.bytes);
-    localOffset += local.bytes.length + data.length;
-  }
-
-  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
-  const end = viewBuffer(22);
-  let o = 0;
-  end.view.setUint32(o, 0x06054b50, true); o += 4;
-  end.view.setUint16(o, 0, true); o += 2;
-  end.view.setUint16(o, 0, true); o += 2;
-  end.view.setUint16(o, files.length, true); o += 2;
-  end.view.setUint16(o, files.length, true); o += 2;
-  end.view.setUint32(o, centralSize, true); o += 4;
-  end.view.setUint32(o, localOffset, true); o += 4;
-  end.view.setUint16(o, 0, true);
-  return new Blob([...localParts, ...centralParts, end.bytes], { type: "application/zip" });
 }
 
 async function writeBlobToDirectory(directoryHandle, filename, blob) {
@@ -10090,6 +10188,7 @@ async function renderSequencePngFrames() {
 
     if (!directoryHandle && zipFiles.length > 0) {
       setStatus(`Packaging ${zipFiles.length} PNG files into an uncompressed ZIP...`);
+      const { makeStoredZip } = await import("./export-encoders.js");
       const zipBlob = makeStoredZip(zipFiles);
       await saveBlob(zipBlob, `deepscope-frames-${first}-${last}.zip`, "PNG sequence ZIP");
     }
@@ -10124,77 +10223,15 @@ async function exportCurrentViewPNG() {
   }
 }
 
-
-function concatUint8Arrays(chunks) {
-  const total = chunks.reduce((s, a) => s + a.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const a of chunks) {
-    out.set(a, offset);
-    offset += a.length;
-  }
-  return out;
-}
-
-function asciiBytes(str) {
-  return new TextEncoder().encode(str);
-}
-
-function base64ToUint8Array(base64) {
-  const binary = atob(base64);
-  const arr = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
-  return arr;
-}
-
-function makeSimplePdfFromJpegDataUrl(dataUrl, widthPx, heightPx) {
-  const base64 = dataUrl.split(",")[1];
-  const jpegBytes = base64ToUint8Array(base64);
-  const pageWidth = Math.max(100, Math.round(widthPx * 0.75));
-  const pageHeight = Math.max(100, Math.round(heightPx * 0.75));
-  const content = `q\n${pageWidth} 0 0 ${pageHeight} 0 0 cm\n/Im0 Do\nQ\n`;
-
-  const objects = [
-    asciiBytes("<< /Type /Catalog /Pages 2 0 R >>"),
-    asciiBytes("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
-    asciiBytes(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /ProcSet [/PDF /ImageC] /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>`),
-    concatUint8Arrays([
-      asciiBytes(`<< /Type /XObject /Subtype /Image /Width ${widthPx} /Height ${heightPx} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`),
-      jpegBytes,
-      asciiBytes("\nendstream")
-    ]),
-    asciiBytes(`<< /Length ${content.length} >>\nstream\n${content}endstream`)
-  ];
-
-  const chunks = [asciiBytes("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n")];
-  const offsets = [0];
-  let currentOffset = chunks[0].length;
-
-  for (let i = 0; i < objects.length; i++) {
-    offsets.push(currentOffset);
-    const header = asciiBytes(`${i + 1} 0 obj\n`);
-    const footer = asciiBytes("\nendobj\n");
-    chunks.push(header, objects[i], footer);
-    currentOffset += header.length + objects[i].length + footer.length;
-  }
-
-  const xrefOffset = currentOffset;
-  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i <= objects.length; i++) {
-    xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
-  }
-
-  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
-  chunks.push(asciiBytes(xref), asciiBytes(trailer));
-  return new Blob(chunks, { type: "application/pdf" });
-}
-
 async function exportCurrentViewPDF() {
   try {
     setStatus("Preparing PDF export...");
-    const requestedWidth = Math.round(Number(params.exportWidthPx));
+    const requestedWidth = Number.isFinite(Number(params.exportWidthPx)) && Number(params.exportWidthPx) > 0
+      ? Math.round(Number(params.exportWidthPx))
+      : null;
     const canvas = makeCompositeExportCanvas(requestedWidth);
     const dataUrl = canvas.toDataURL("image/jpeg", 0.95);
+    const { makeSimplePdfFromJpegDataUrl } = await import("./export-encoders.js");
     const blob = makeSimplePdfFromJpegDataUrl(dataUrl, canvas.width, canvas.height);
     await saveBlob(blob, `deepscope-${Date.now()}.pdf`, "PDF");
   } catch (err) {
@@ -10258,6 +10295,7 @@ function syncRendererToWindowSize() {
   updateFieldLineVisuals();
   syncCameraParamsFromCamera(true);
   updateAxesOverlay();
+  if (typeof requestRender === "function") requestRender();
 }
 
 function cameraPositionFromRawSpherical(target, radius, polarAngle, azimuthAngle) {
@@ -10458,150 +10496,6 @@ async function chooseOfflineVideoEncoderConfig(width, height, fps) {
   return config;
 }
 
-function concatByteArrays(parts) {
-  const totalLength = parts.reduce((sum, part) => sum + part.length, 0);
-  const output = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const part of parts) {
-    output.set(part, offset);
-    offset += part.length;
-  }
-  return output;
-}
-
-function encodeEbmlSize(value) {
-  const length = BigInt(value);
-  for (let width = 1; width <= 8; width++) {
-    const maxValue = (1n << BigInt(7 * width)) - 2n;
-    if (length <= maxValue) {
-      let encoded = length | (1n << BigInt(7 * width));
-      const bytes = new Uint8Array(width);
-      for (let i = width - 1; i >= 0; i--) {
-        bytes[i] = Number(encoded & 0xffn);
-        encoded >>= 8n;
-      }
-      return bytes;
-    }
-  }
-  throw new Error("WebM element is too large for an EBML size field.");
-}
-
-function encodeEbmlUnsigned(value, minimumBytes = 1) {
-  let number = BigInt(Math.max(0, Math.round(Number(value) || 0)));
-  let width = Math.max(1, minimumBytes);
-  while (number >= (1n << BigInt(8 * width))) width++;
-  const bytes = new Uint8Array(width);
-  for (let i = width - 1; i >= 0; i--) {
-    bytes[i] = Number(number & 0xffn);
-    number >>= 8n;
-  }
-  return bytes;
-}
-
-function encodeEbmlFloat64(value) {
-  const bytes = new Uint8Array(8);
-  new DataView(bytes.buffer).setFloat64(0, Number(value), false);
-  return bytes;
-}
-
-function encodeEbmlString(value) {
-  return new TextEncoder().encode(String(value));
-}
-
-function makeEbmlElement(idBytes, payload) {
-  const data = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
-  return concatByteArrays([new Uint8Array(idBytes), encodeEbmlSize(data.length), data]);
-}
-
-function makeWebMSimpleBlock(chunk, clusterTimecodeMs) {
-  const absoluteTimecodeMs = Math.round((Number(chunk.timestamp) || 0) / 1000);
-  const relativeTimecode = absoluteTimecodeMs - clusterTimecodeMs;
-  if (relativeTimecode < -32768 || relativeTimecode > 32767) {
-    throw new Error("WebM cluster timecode exceeded the SimpleBlock range.");
-  }
-
-  const header = new Uint8Array(4);
-  header[0] = 0x81; // Track number 1 as an EBML variable-length integer.
-  new DataView(header.buffer).setInt16(1, relativeTimecode, false);
-  header[3] = chunk.type === "key" ? 0x80 : 0x00;
-  return makeEbmlElement([0xa3], concatByteArrays([header, chunk.data]));
-}
-
-function makeWebMVideoBlob(encodedChunks, width, height, fps) {
-  const chunks = [...encodedChunks].sort((a, b) => a.timestamp - b.timestamp);
-  if (chunks.length === 0) throw new Error("No VP8 chunks are available for WebM muxing.");
-
-  const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
-  const durationMs = (
-    (Number(chunks[chunks.length - 1].timestamp) || 0)
-    + (Number(chunks[chunks.length - 1].duration) || frameDurationUs)
-  ) / 1000;
-
-  const ebmlHeader = makeEbmlElement([0x1a, 0x45, 0xdf, 0xa3], concatByteArrays([
-    makeEbmlElement([0x42, 0x86], encodeEbmlUnsigned(1)),
-    makeEbmlElement([0x42, 0xf7], encodeEbmlUnsigned(1)),
-    makeEbmlElement([0x42, 0xf2], encodeEbmlUnsigned(4)),
-    makeEbmlElement([0x42, 0xf3], encodeEbmlUnsigned(8)),
-    makeEbmlElement([0x42, 0x82], encodeEbmlString("webm")),
-    makeEbmlElement([0x42, 0x87], encodeEbmlUnsigned(4)),
-    makeEbmlElement([0x42, 0x85], encodeEbmlUnsigned(2)),
-  ]));
-
-  const info = makeEbmlElement([0x15, 0x49, 0xa9, 0x66], concatByteArrays([
-    makeEbmlElement([0x2a, 0xd7, 0xb1], encodeEbmlUnsigned(1_000_000)),
-    makeEbmlElement([0x44, 0x89], encodeEbmlFloat64(durationMs)),
-    makeEbmlElement([0x4d, 0x80], encodeEbmlString("DEEPscope")),
-    makeEbmlElement([0x57, 0x41], encodeEbmlString("DEEPscope")),
-  ]));
-
-  const video = makeEbmlElement([0xe0], concatByteArrays([
-    makeEbmlElement([0xb0], encodeEbmlUnsigned(width)),
-    makeEbmlElement([0xba], encodeEbmlUnsigned(height)),
-  ]));
-
-  const trackEntry = makeEbmlElement([0xae], concatByteArrays([
-    makeEbmlElement([0xd7], encodeEbmlUnsigned(1)),
-    makeEbmlElement([0x73, 0xc5], encodeEbmlUnsigned(1)),
-    makeEbmlElement([0x83], encodeEbmlUnsigned(1)),
-    makeEbmlElement([0x9c], encodeEbmlUnsigned(0)),
-    makeEbmlElement([0x86], encodeEbmlString("V_VP8")),
-    makeEbmlElement([0x23, 0xe3, 0x83], encodeEbmlUnsigned(Math.round(1_000_000_000 / fps))),
-    video,
-  ]));
-  const tracks = makeEbmlElement([0x16, 0x54, 0xae, 0x6b], trackEntry);
-
-  const clusters = [];
-  let clusterStartMs = null;
-  let clusterBlocks = [];
-
-  const flushCluster = () => {
-    if (clusterStartMs === null || clusterBlocks.length === 0) return;
-    clusters.push(makeEbmlElement([0x1f, 0x43, 0xb6, 0x75], concatByteArrays([
-      makeEbmlElement([0xe7], encodeEbmlUnsigned(clusterStartMs)),
-      ...clusterBlocks,
-    ])));
-    clusterBlocks = [];
-  };
-
-  for (const chunk of chunks) {
-    const timecodeMs = Math.round((Number(chunk.timestamp) || 0) / 1000);
-    const shouldStartCluster = clusterStartMs === null
-      || timecodeMs - clusterStartMs > 30_000
-      || (chunk.type === "key" && clusterBlocks.length > 0);
-
-    if (shouldStartCluster) {
-      flushCluster();
-      clusterStartMs = timecodeMs;
-    }
-    clusterBlocks.push(makeWebMSimpleBlock(chunk, clusterStartMs));
-  }
-  flushCluster();
-
-  const segmentPayload = concatByteArrays([info, tracks, ...clusters]);
-  const segment = makeEbmlElement([0x18, 0x53, 0x80, 0x67], segmentPayload);
-  return new Blob([ebmlHeader, segment], { type: "video/webm" });
-}
-
 async function writeBlobToFileHandleOrDownload(fileHandle, blob, filename, description) {
   if (fileHandle) {
     const writable = await fileHandle.createWritable();
@@ -10685,6 +10579,18 @@ async function renderBackgroundVideoOffline(options) {
   setViewportHiddenForExport(true, "Deterministic background video encoding running...");
 
   const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
+  const includeOverlays = Boolean(params.showAxes || (params.legendVisible && !params.legendCollapsed));
+  let compositeCanvas = null;
+  let compositeCtx = null;
+  const exportBackground = /^#[0-9a-f]{6}$/i.test(String(params.backgroundColor || ""))
+    ? params.backgroundColor
+    : "#050505";
+  if (includeOverlays) {
+    compositeCanvas = document.createElement("canvas");
+    compositeCanvas.width = width;
+    compositeCanvas.height = height;
+    compositeCtx = compositeCanvas.getContext("2d");
+  }
 
   try {
     for (let frameNumber = 0; frameNumber < totalFrames; frameNumber++) {
@@ -10708,7 +10614,17 @@ async function renderBackgroundVideoOffline(options) {
       applyVideoCameraAtFraction(frac);
       renderScene();
 
-      const frame = new VideoFrame(renderer.domElement, {
+      let frameSource = renderer.domElement;
+      if (compositeCtx && compositeCanvas) {
+        compositeCtx.fillStyle = exportBackground;
+        compositeCtx.fillRect(0, 0, width, height);
+        compositeCtx.drawImage(renderer.domElement, 0, 0, width, height);
+        drawExportColourbars(compositeCtx, width, height);
+        drawExportAxesOverlay(compositeCtx, width, height);
+        frameSource = compositeCanvas;
+      }
+
+      const frame = new VideoFrame(frameSource, {
         timestamp: frameNumber * frameDurationUs,
         duration: frameDurationUs,
       });
@@ -10729,6 +10645,7 @@ async function renderBackgroundVideoOffline(options) {
     if (encoderError) throw encoderError;
     if (encodedChunks.length === 0) throw new Error("The offline encoder produced no video frames.");
 
+    const { makeWebMVideoBlob } = await import("./export-encoders.js");
     const blob = makeWebMVideoBlob(encodedChunks, width, height, fps);
     await writeBlobToFileHandleOrDownload(fileHandle, blob, filename, "background video");
   } finally {
@@ -10751,6 +10668,7 @@ async function renderBackgroundVideoOffline(options) {
     }
     setDeferredSequenceObjectVisibility(false);
     enforceCacheMemoryLimit();
+    requestRender();
 
     videoState.activatePlayback = false;
     videoState.playbackStartedByVideo = false;
@@ -11035,6 +10953,7 @@ async function startFullRotationRecording() {
   params.sequencePlaying = activatePlayback;
   setDeferredSequenceObjectVisibility(activatePlayback);
   recorder.start();
+  requestRender();
 
   const playbackSuffix = activatePlayback
     ? ` with synchronized sequence playback at ${params.sequenceFps} fps`
@@ -11218,7 +11137,10 @@ function handleViewerKeyboardShortcut(event) {
     handled = false;
   }
 
-  if (handled) event.preventDefault();
+  if (handled) {
+    event.preventDefault();
+    if (typeof requestRender === "function") requestRender();
+  }
 }
 
 
@@ -11243,6 +11165,7 @@ function restoreCameraPose(pose) {
   camera.updateProjectionMatrix();
   controls.update();
   syncCameraParamsFromCamera(true);
+  if (typeof requestRender === "function") requestRender();
 }
 
 function captureWorkspaceView() {
@@ -11388,22 +11311,43 @@ function bindViewWorkspace() {
 }
 
 function animate(now = performance.now()) {
-  requestAnimationFrame(animate);
+  renderLoopRafId = null;
   if (videoState.offline) return;
+  let cameraMoved = false;
   try {
     if (videoState.active) {
       updateVideoRecordingFrame(now);
+      renderDirty = false;
+      renderScene();
+      updateAxesOverlay();
     } else {
+      prevAnimCamPos.copy(camera.position);
+      prevAnimCamUp.copy(camera.up);
+      prevAnimTarget.copy(controls.target);
       controls.update();
+      cameraMoved = prevAnimCamPos.distanceToSquared(camera.position) > 1.0e-12
+        || prevAnimCamUp.distanceToSquared(camera.up) > 1.0e-12
+        || prevAnimTarget.distanceToSquared(controls.target) > 1.0e-12;
+      if (renderDirty || cameraMoved) {
+        renderDirty = false;
+        renderScene();
+        updateAxesOverlay();
+      }
+      if (wasCameraMoving && !cameraMoved && !controlsInteracting) {
+        syncCameraParamsToGuiIfIdle(true);
+      }
+      wasCameraMoving = cameraMoved;
     }
-    renderScene();
-    updateAxesOverlay();
   } catch (err) {
+    renderDirty = false;
     console.error("Render loop error", err);
     if (!animate.lastErrorAt || now - animate.lastErrorAt > 3000) {
       setStatus(`Rendering failed: ${err?.message || err}`, { level: "error" });
       animate.lastErrorAt = now;
     }
+  }
+  if (!videoState.offline && (videoState.active || controlsInteracting || cameraMoved || renderDirty)) {
+    renderLoopRafId = requestAnimationFrame(animate);
   }
 }
 
@@ -11419,7 +11363,7 @@ async function init() {
   applyTitleLayout();
   applyLegendLayout();
   applyExportPanelLayout();
-  animate();
+  requestRender();
 
   const queryPath = getDatasetPathFromQuery();
   if (queryPath) {
@@ -11476,6 +11420,7 @@ window.addEventListener("resize", () => {
   applyTitleLayout();
   applyLegendLayout();
   applyExportPanelLayout();
+  requestRender();
 });
 
 init();

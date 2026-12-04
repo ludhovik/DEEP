@@ -39,13 +39,18 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
     if (request.method !== "GET") return new Response("Method not allowed", { status: 405, headers });
 
-    const match = new URL(request.url).pathname.match(/^\/figshare\/(articles|files)\/([0-9]+)\/?$/);
-    if (!match) return new Response("Use /figshare/articles/ID or /figshare/files/ID", { status: 404, headers });
-    const [, route, id] = match;
+    const match = new URL(request.url).pathname.match(/^\/figshare\/(articles|files)\/([0-9]+)(?:\/versions\/([0-9]+))?\/?$/);
+    if (!match || (match[1] === "files" && match[3])) {
+      return new Response("Use /figshare/articles/ID[/versions/V] or /figshare/files/ID", { status: 404, headers });
+    }
+    const [, route, id, version] = match;
     try {
       const file = route === "files";
+      const articleUrl = version
+        ? `https://api.figshare.com/v2/articles/${id}/versions/${version}`
+        : `https://api.figshare.com/v2/articles/${id}`;
       const upstream = file ? await publicFile(id, request.signal) :
-        await fetch(`https://api.figshare.com/v2/articles/${id}`, {
+        await fetch(articleUrl, {
           headers: { Accept: "application/json" }, cache: "no-store", signal: request.signal,
         });
       if (file) {
@@ -53,6 +58,7 @@ export default {
         headers.set("Content-Type", "application/octet-stream");
         headers.set("Content-Disposition", "attachment");
         headers.set("X-Content-Type-Options", "nosniff");
+        if (upstream.ok) headers.set("Cache-Control", "public, max-age=86400, immutable");
         const length = upstream.headers.get("Content-Length");
         if (length && !upstream.headers.has("Content-Encoding")) headers.set("Content-Length", length);
       } else {

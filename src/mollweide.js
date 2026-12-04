@@ -26,8 +26,18 @@ export function bracket(axis, value) {
   return [lo, hi, (value - axis[lo]) / (axis[hi] - axis[lo])];
 }
 
-export function sampleAngularSurface(values, theta, phi, t, p) {
-  const [t0, t1, wt] = bracket(theta, t);
+function ringMean(values, rowIndex, nphi) {
+  const base = rowIndex * nphi;
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < nphi; i++) {
+    const v = values[base + i];
+    if (Number.isFinite(v)) { sum += v; count++; }
+  }
+  return count > 0 ? sum / count : NaN;
+}
+
+export function sampleAngularSurface(values, theta, phi, t, p, poleMeans = null) {
   p = ((p - phi[0]) % TAU + TAU) % TAU + phi[0];
   let [p0, p1, wp] = bracket(phi, p);
   if (p >= phi[phi.length - 1]) {
@@ -35,6 +45,18 @@ export function sampleAngularSurface(values, theta, phi, t, p) {
     wp = (p - phi[p0]) / (phi[0] + TAU - phi[p0]);
   }
   const row = i => values[i * phi.length + p0] * (1 - wp) + values[i * phi.length + p1] * wp;
+  const last = theta.length - 1;
+  if (t < theta[0] && theta[0] > 1e-6) {
+    const pole = poleMeans ? poleMeans.north : ringMean(values, 0, phi.length);
+    const w = clamp(t / theta[0], 0, 1);
+    return pole * (1 - w) + row(0) * w;
+  }
+  if (t > theta[last] && theta[last] < Math.PI - 1e-6) {
+    const pole = poleMeans ? poleMeans.south : ringMean(values, last, phi.length);
+    const w = clamp((Math.PI - t) / (Math.PI - theta[last]), 0, 1);
+    return pole * (1 - w) + row(last) * w;
+  }
+  const [t0, t1, wt] = bracket(theta, t);
   return row(t0) * (1 - wt) + row(t1) * wt;
 }
 
@@ -78,29 +100,41 @@ export function paintMollweide(canvas, { values, theta, phi, centre, title, rang
   ctx.fillText(title, 18, 29, canvas.width - 36);
   ctx.font = "14px sans-serif";
   ctx.fillText(`Mollweide · centre ${Number((centre * 180 / Math.PI).toFixed(1))}° · longitude increases →`, 18, 49);
+  const poleMeans = {
+    north: ringMean(values, 0, phi.length),
+    south: ringMean(values, theta.length - 1, phi.length),
+  };
   const image = ctx.createImageData(width, height);
   for (let row = 0; row < height; row++) for (let col = 0; col < width; col++) {
     const point = inverseMollweide(4 * (col + .5) / width - 2, 1 - 2 * (row + .5) / height, centre);
     if (!point) continue;
-    const value = sampleAngularSurface(values, theta, phi, point.theta, point.phi);
+    const value = sampleAngularSurface(values, theta, phi, point.theta, point.phi, poleMeans);
     if (!Number.isFinite(value)) continue;
     const rgb = colour(value); const offset = 4 * (row * width + col);
     image.data.set([rgb[0], rgb[1], rgb[2], 255], offset);
   }
   ctx.putImageData(image, left, top);
   if (graticule) {
-    ctx.save(); ctx.strokeStyle = "rgba(0,0,0,0.28)"; ctx.lineWidth = 1;
-    // Parameterize grid lines by the projection's auxiliary latitude alpha.
-    for (let lon = -150; lon <= 150; lon += 30) {
+    ctx.save();
+    const centreDeg = centre * 180 / Math.PI;
+    // Draw meridians at fixed physical longitudes (0°, 30°, ..., 330°).
+    for (let lonDeg = 0; lonDeg < 360; lonDeg += 30) {
+      const dLon = ((lonDeg - centreDeg + 540) % 360) - 180;
+      if (Math.abs(dLon) >= 180 - 1e-6) continue;
+      ctx.strokeStyle = lonDeg === 0 ? "rgba(0,0,0,0.46)" : "rgba(0,0,0,0.26)";
+      ctx.lineWidth = lonDeg === 0 ? 1.25 : 1;
       ctx.beginPath();
       for (let i = 0; i <= 100; i++) {
         const alpha = -Math.PI / 2 + Math.PI * i / 100;
-        const x = left + width / 2 + width / 2 * lon / 180 * Math.cos(alpha);
+        const x = left + width / 2 + width / 2 * dLon / 180 * Math.cos(alpha);
         const y = top + height / 2 - height / 2 * Math.sin(alpha);
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       }
       ctx.stroke();
     }
+    ctx.strokeStyle = "rgba(0,0,0,0.28)";
+    ctx.lineWidth = 1;
+    const latPositions = [];
     for (let lat = -60; lat <= 60; lat += 30) {
       let low = -Math.PI / 2, high = Math.PI / 2;
       for (let i = 0; i < 40; i++) {
@@ -110,6 +144,32 @@ export function paintMollweide(canvas, { values, theta, phi, centre, title, rang
       const alpha = (low + high) / 2, half = width / 2 * Math.cos(alpha);
       const y = top + height / 2 - height / 2 * Math.sin(alpha);
       ctx.beginPath(); ctx.moveTo(left + width / 2 - half, y); ctx.lineTo(left + width / 2 + half, y); ctx.stroke();
+      latPositions.push({ lat, half, y });
+    }
+    ctx.font = "11px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    const eqY = top + height / 2 - 3;
+    for (let lonDeg = 0; lonDeg < 360; lonDeg += 60) {
+      const dLon = ((lonDeg - centreDeg + 540) % 360) - 180;
+      if (Math.abs(dLon) > 155) continue;
+      const x = left + width / 2 + width / 2 * dLon / 180;
+      const text = `${lonDeg}°`;
+      if (typeof ctx.strokeText === "function") {
+        ctx.strokeStyle = "rgba(255,255,255,0.85)";
+        ctx.lineWidth = 3;
+        ctx.strokeText(text, x, eqY);
+      }
+      ctx.fillStyle = "#111";
+      ctx.fillText(text, x, eqY);
+    }
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#333";
+    for (const { lat, half, y } of latPositions) {
+      if (lat === 0) continue;
+      const text = lat > 0 ? `${lat}°N` : `${-lat}°S`;
+      ctx.fillText(text, left + width / 2 - half - 5, y);
     }
     ctx.restore();
   }

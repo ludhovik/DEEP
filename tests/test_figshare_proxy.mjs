@@ -61,6 +61,7 @@ test("file fallback follows Figshare's signed R2 redirect server-side and stream
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
   assert.equal(response.headers.get("Set-Cookie"), null);
   assert.equal(response.headers.get("Content-Length"), "4");
+  assert.equal(response.headers.get("Cache-Control"), "public, max-age=86400, immutable");
   controller.enqueue(Uint8Array.of(0, 1, 254, 255)); controller.close();
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(0, 1, 254, 255));
 });
@@ -74,6 +75,28 @@ test("file relay rejects URL inputs and never follows an unrelated redirect", as
   assert.equal((await worker.fetch(new Request(recordUrl.replace("articles/33455986", "files/example")))).status, 404);
   const res = await worker.fetch(new Request(recordUrl.replace("articles/", "files/"), { headers: { Origin: origin } }));
   assert.equal(res.status, 502);
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
   assert.equal(res.headers.get("Access-Control-Allow-Origin"), origin);
   assert.equal(calls, 1);
+});
+
+test("proxy routes versioned Figshare articles and keeps non-OK file responses uncached", async (t) => {
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    seen.push(url);
+    if (url.includes("/versions/2")) return Response.json({ id: 33455986, version: 2, files: [] });
+    return new Response("Missing", { status: 404 });
+  });
+  const versioned = await worker.fetch(new Request(`${recordUrl}/versions/2`, { headers: { Origin: origin } }));
+  assert.equal(versioned.status, 200);
+  assert.equal(versioned.headers.get("Cache-Control"), "no-store");
+  assert.equal((await versioned.json()).version, 2);
+  assert.equal(seen[0], "https://api.figshare.com/v2/articles/33455986/versions/2");
+
+  const badFileVersion = await worker.fetch(new Request(recordUrl.replace("articles/33455986", "files/70406592/versions/2")));
+  assert.equal(badFileVersion.status, 404);
+
+  const missingFile = await worker.fetch(new Request(recordUrl.replace("articles/33455986", "files/70406592")));
+  assert.equal(missingFile.status, 404);
+  assert.equal(missingFile.headers.get("Cache-Control"), "no-store");
 });

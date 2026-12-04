@@ -71,8 +71,13 @@ test("worker clipping and nonuniform radial grids retain the existing isosurface
   payload.clipOptions = { enabled: true, mode: "rear-half", phi0: 0, side: "positive", offset: 0.1 };
   const result = executeGeometryJob("isosurface", payload);
   const p = result.attributes.position.array;
-  assert.ok(p.length > 0);
-  for (let i = 0; i < p.length; i += 9) assert.ok((p[i + 1] + p[i + 4] + p[i + 7]) / 3 > 0.1 - 1e-7);
+  const idx = result.index;
+  assert.ok(p.length > 0 && idx && idx.length > 0);
+  assert.ok(p.length / 3 < idx.length, "Shared vertices should be welded into an indexed mesh");
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+    assert.ok((p[a + 1] + p[b + 1] + p[c + 1]) / 3 > 0.1 - 1e-7);
+  }
 });
 
 test("actual worker tubes preserve vertices, colours, normals and indices", async () => {
