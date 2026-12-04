@@ -3,7 +3,11 @@ import matplotlib.pyplot as plt
 import h5py
 from scipy import io
 import shtns
-from scipy.interpolate import RegularGridInterpolator, interp2d
+from scipy.interpolate import RegularGridInterpolator
+try:
+    from scipy.interpolate import interp2d
+except ImportError:
+    interp2d = None
 from matplotlib.colors import LogNorm, Normalize
 try:
     import cartopy.crs as ccrs
