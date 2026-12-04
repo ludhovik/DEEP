@@ -103,6 +103,8 @@ def make_demo_field_lines(
             polarity = 1 if np.cos(theta0) >= 0 else -1
 
             points = []
+            strength = []
+            radial_field = []
             for i in range(n_steps):
                 s = i / (n_steps - 1)
 
@@ -111,8 +113,21 @@ def make_demo_field_lines(
                 theta = theta0 + 0.55 * np.sin(2.0 * np.pi * s) * np.sign(np.cos(theta0))
                 phi = phi0 + polarity * 2.0 * np.pi * s
 
+                shell = (r - r_inner) / (r_outer - r_inner)
+                br_val = (
+                    2.0 * np.cos(theta) * (r / r_outer) ** 2
+                    + 0.45 * np.sin(3.0 * theta) * np.cos(4.0 * phi) * np.sin(np.pi * shell)
+                )
+                bt_val = (
+                    np.sin(theta) * (r / r_outer)
+                    + 0.30 * np.cos(2.0 * theta + 0.8 * np.sin(phi)) * np.sin(np.pi * shell)
+                )
+                bp_val = 0.65 * np.sin(theta) * np.sin(2.0 * phi) * np.sin(np.pi * shell)
+
                 xyz = sph_to_cart(r, theta, phi)
                 points.append([float(xyz[0]), float(xyz[1]), float(xyz[2])])
+                strength.append(float(np.sqrt(br_val * br_val + bt_val * bt_val + bp_val * bp_val)))
+                radial_field.append(float(br_val))
 
             seed = sph_to_cart(r_outer, theta0, phi0)
 
@@ -124,6 +139,8 @@ def make_demo_field_lines(
                     "mode": "demo_shell_loop",
                     "closed": True,
                     "points": points,
+                    "strength": strength,
+                    "radial_field": radial_field,
                 }
             )
 

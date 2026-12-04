@@ -128,7 +128,7 @@ class IOTests(unittest.TestCase):
         log=io.StringIO()
         with contextlib.redirect_stdout(log):
             main(['--state',str(self.state),'--out',str(self.root/'bundle'),
-                  '--incremental','--cache-dir',str(self.root/'cache'),'--skip-field-lines',*extra])
+                  '--incremental','--cache-dir',str(self.root/'cache'),'--skip-field-lines','--no-parameter-prompt',*extra])
         return log.getvalue()
     def test_shared_option_parity(self):
         expected={o for a in magic_parser()._actions for o in a.option_strings}
@@ -186,7 +186,7 @@ class IOTests(unittest.TestCase):
     def test_sequence_and_missing_indices(self):
         fixture(self.root/'state0002.hdf5','WLFl')
         args=['--folder',str(self.root),'--out',str(self.root/'sequence'),'--sequence-first','1',
-              '--sequence-last','2','--incremental','--cache-dir',str(self.root/'cache'),'--skip-field-lines','--no-earth-br']
+              '--sequence-last','2','--incremental','--cache-dir',str(self.root/'cache'),'--skip-field-lines','--no-earth-br','--no-parameter-prompt']
         with contextlib.redirect_stdout(io.StringIO()):main(args)
         validate_bundle(self.root/'sequence')
         index=json.loads((self.root/'sequence/sequence.json').read_text())

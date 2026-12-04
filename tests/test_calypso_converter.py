@@ -113,7 +113,7 @@ class CalypsoTests(unittest.TestCase):
         output = self.root / "out"
         with redirect_stdout(io.StringIO()) as log:
             converter.main(["--folder",str(source),"--out",str(output),"--skip-field-lines",
-                            "--cache-dir",str(self.root/"cache"),*options])
+                            "--no-parameter-prompt","--cache-dir",str(self.root/"cache"),*options])
         validate_bundle(output)
         return output, json.loads((output/"metadata.json").read_text()), log.getvalue()
 

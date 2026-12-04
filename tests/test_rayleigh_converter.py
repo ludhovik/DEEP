@@ -81,7 +81,7 @@ class RayleighTests(unittest.TestCase):
         log=io.StringIO()
         with contextlib.redirect_stdout(log):
             main(['--state',str(state or self.state),'--out',str(self.root/'out'),
-                  '--incremental','--cache-dir',str(self.root/'cache'),'--skip-field-lines','--no-earth-br',*options])
+                  '--incremental','--cache-dir',str(self.root/'cache'),'--skip-field-lines','--no-earth-br','--no-parameter-prompt',*options])
         return log.getvalue()
     def metadata(self):return json.loads((self.root/'out/metadata.json').read_text())
     def volume(self,name):
@@ -214,7 +214,7 @@ class RayleighTests(unittest.TestCase):
         fixture(self.root/'checkpoints',step=2)
         opts=['--folder',str(self.root/'checkpoints'),'--sequence-first','1','--sequence-last','2',
               '--out',str(self.root/'seq'),'--incremental','--cache-dir',str(self.root/'cache'),
-              '--skip-field-lines','--no-earth-br']
+              '--skip-field-lines','--no-earth-br','--no-parameter-prompt']
         with contextlib.redirect_stdout(io.StringIO()):main(opts)
         seq=json.loads((self.root/'seq/sequence.json').read_text());self.assertEqual([f['time'] for f in seq['frames']],[.1,.2])
         validate_bundle(self.root/'seq')
@@ -227,7 +227,7 @@ class RayleighTests(unittest.TestCase):
     def test_magnetic_lines_use_shared_pairing_pipeline(self):
         # Remove --skip-field-lines by calling main directly.
         with contextlib.redirect_stdout(io.StringIO()):
-            main(['--checkpoint',str(self.state),'--out',str(self.root/'lines'),'--no-earth-br',
+            main(['--checkpoint',str(self.state),'--out',str(self.root/'lines'),'--no-earth-br','--no-parameter-prompt',
                   '--field-line-mode','both','--line-seeds','36','--external-nr','32',
                   '--external-rmax','8','--line-max-steps','1000','--external-lmax','3'])
         validate_bundle(self.root/'lines')

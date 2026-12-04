@@ -81,6 +81,9 @@ def _identity(value, tokens=None):
     raise TypeError(f"Unsupported cache argument: {type(value).__name__}")
 
 
+_SOURCE_CACHE: dict[types.CodeType, str] = {}
+
+
 def calculation_identity(function, seen=None):
     """Include transitive Python helpers and constants, not unrelated new fields."""
     function = inspect.unwrap(function)
@@ -91,12 +94,16 @@ def calculation_identity(function, seen=None):
     if id(function) in seen:
         return name
     seen.add(id(function))
-    try:
-        syntax = ast.parse(textwrap.dedent(inspect.getsource(function)))
-        syntax.body[0].decorator_list = []
-        source = ast.dump(syntax, include_attributes=False)
-    except (OSError, TypeError, IndentationError, SyntaxError):
-        source = repr(function.__code__.co_code)
+    code = function.__code__
+    source = _SOURCE_CACHE.get(code)
+    if source is None:
+        try:
+            syntax = ast.parse(textwrap.dedent(inspect.getsource(function)))
+            syntax.body[0].decorator_list = []
+            source = ast.dump(syntax, include_attributes=False)
+        except (OSError, TypeError, IndentationError, SyntaxError):
+            source = repr(code.co_code)
+        _SOURCE_CACHE[code] = source
     dependencies = {}
     for key in function.__code__.co_names:
         value = function.__globals__.get(key)

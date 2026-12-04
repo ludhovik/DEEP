@@ -645,17 +645,41 @@ def regularize_scalar_gradient_center(
     grad_theta: np.ndarray,
     grad_phi: np.ndarray,
     center_mask: np.ndarray,
+    theta: np.ndarray | None = None,
+    phi: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Make scalar-gradient diagnostics finite at r=0.
+    """Make scalar-gradient diagnostics finite and regular at r=0.
 
-    Angular derivatives vanish at a regular scalar centre.  The radial derivative
-    is represented by its angular mean because all angular grid points collapse
-    to the same Cartesian point at r=0.
+    A smooth scalar has a single Cartesian gradient vector g0 at r=0, whose
+    directional radial derivative is d f / dr = g0 . e_r(theta, phi).  When
+    angular coordinates are supplied, fit g0 in least squares from the finite
+    radial derivatives and project it back onto (e_r, e_theta, e_phi).
     """
     gr = np.ascontiguousarray(np.asarray(grad_r, dtype=np.float64).copy())
     gt = np.ascontiguousarray(np.asarray(grad_theta, dtype=np.float64).copy())
     gp = np.ascontiguousarray(np.asarray(grad_phi, dtype=np.float64).copy())
-    for ir in np.flatnonzero(center_mask):
+    center_indices = np.flatnonzero(center_mask)
+    if center_indices.size == 0:
+        return gr, gt, gp
+    if theta is not None and phi is not None:
+        th, ph = np.meshgrid(np.asarray(theta, dtype=np.float64), np.asarray(phi, dtype=np.float64), indexing="ij")
+        st, ct = np.sin(th), np.cos(th)
+        sp, cp = np.sin(ph), np.cos(ph)
+        er = np.stack((st * cp, st * sp, ct), axis=-1)
+        et = np.stack((ct * cp, ct * sp, -st), axis=-1)
+        ep = np.stack((-sp, cp, np.zeros_like(ph)), axis=-1)
+        for ir in center_indices:
+            idx = int(ir)
+            finite = np.isfinite(gr[idx])
+            if np.any(finite):
+                cart_grad = np.linalg.lstsq(er[finite], gr[idx][finite], rcond=None)[0]
+            else:
+                cart_grad = np.zeros(3, dtype=np.float64)
+            gr[idx] = er @ cart_grad
+            gt[idx] = et @ cart_grad
+            gp[idx] = ep @ cart_grad
+        return gr, gt, gp
+    for ir in center_indices:
         finite = np.isfinite(gr[int(ir)])
         radial_value = float(np.mean(gr[int(ir)][finite])) if np.any(finite) else 0.0
         gr[int(ir), :, :] = radial_value
@@ -901,6 +925,10 @@ def gradient_scalar_3d(
     grad_phi = d_dphi / safe_rsin
     grad_theta[~np.isfinite(grad_theta)] = 0.0
     grad_phi[~np.isfinite(grad_phi)] = 0.0
+    center_scale = max(1.0, float(np.nanmax(np.abs(rr)))) if rr.size else 1.0
+    center_mask = np.abs(rr) <= 1.0e-12 * center_scale
+    if np.any(center_mask):
+        return regularize_scalar_gradient_center(d_dr, grad_theta, grad_phi, center_mask, th, ph)
     return (
         np.ascontiguousarray(d_dr),
         np.ascontiguousarray(grad_theta),
@@ -3385,11 +3413,11 @@ def convert_state(args: argparse.Namespace) -> None:
             grad_rComp_3d, grad_thetaComp_3d, grad_phiComp_3d = gradient_scalar_3d(Compspat, r, theta, phi)
         if transform_fullsphere:
             grad_rC_3d, grad_thetaC_3d, grad_phiC_3d = regularize_scalar_gradient_center(
-                grad_rC_3d, grad_thetaC_3d, grad_phiC_3d, center_mask
+                grad_rC_3d, grad_thetaC_3d, grad_phiC_3d, center_mask, theta, phi
             )
             if composition_enabled:
                 grad_rComp_3d, grad_thetaComp_3d, grad_phiComp_3d = regularize_scalar_gradient_center(
-                    grad_rComp_3d, grad_thetaComp_3d, grad_phiComp_3d, center_mask
+                    grad_rComp_3d, grad_thetaComp_3d, grad_phiComp_3d, center_mask, theta, phi
                 )
 
     # Fluctuating (m != 0) gradient fields.

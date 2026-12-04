@@ -89,6 +89,23 @@ class ScalarDiagnosticsTests(unittest.TestCase):
         self.assertEqual(default_diagnostic_names({'T': None}, argparse.Namespace()), ['dthetaT_phiavg'])
         self.assertEqual(default_diagnostic_names({'T': None}, argparse.Namespace(no_gradients=True)), [])
 
+    def test_full_sphere_centre_gradient_recovers_cartesian_linear_field(self):
+        from tools.convert_leeds_to_viewer import gradient_scalar_3d
+        from tools.output_selection import cylindrical_gradient
+        gx, gy, gz = 1.5, -0.75, 2.25
+        st, ct = np.sin(self.th), np.cos(self.th)
+        sp, cp = np.sin(self.ph), np.cos(self.ph)
+        scalar = self.rr * (gx * st * cp + gy * st * sp + gz * ct)
+        gr, gt, gp = gradient_scalar_3d(scalar, self.r, self.theta, self.phi)
+        expected_r = gx * st[0] * cp[0] + gy * st[0] * sp[0] + gz * ct[0]
+        expected_t = gx * ct[0] * cp[0] + gy * ct[0] * sp[0] - gz * st[0]
+        expected_p = -gx * sp[0] + gy * cp[0]
+        np.testing.assert_allclose(gr[0], expected_r, atol=1e-12)
+        np.testing.assert_allclose(gt[0], expected_t, atol=1e-12)
+        np.testing.assert_allclose(gp[0], expected_p, atol=1e-12)
+        _, grad_z = cylindrical_gradient(gr, gt, self.theta)
+        np.testing.assert_allclose(grad_z[0], gz, atol=1e-12)
+
 
 if __name__ == '__main__':
     unittest.main()

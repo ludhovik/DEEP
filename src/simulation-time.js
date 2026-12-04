@@ -77,6 +77,7 @@ export function createSimulationTimeOverlay({ makeCanvas = () => document.create
       }
       return layout;
     },
+    resetContext() { lastText = null; },
     dispose() { material.map.dispose(); material.dispose(); },
   };
 }

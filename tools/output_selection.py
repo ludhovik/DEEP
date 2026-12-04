@@ -100,7 +100,7 @@ def selected_native_fields(selection,raw,radii,theta,phi,parameters,args,*,n2_fa
         def calculate():
             g=op('gradient',a,r,theta,phi)
             if source_format=='leeds' and r[0]==0:
-                g=op('regularize_gradient',*g,np.isclose(r,0,rtol=0,atol=1e-12))
+                g=op('regularize_gradient',*g,np.isclose(r,0,rtol=0,atol=1e-12),theta,phi)
             return g
         return shared('grad:'+scalar,calculate)
     def emf(fluct=False):

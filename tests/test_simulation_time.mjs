@@ -81,3 +81,22 @@ test("shared renderScene uses the current frame time and honours visibility", ()
   context.renderScene();
   assert.deepEqual(events, ["scene", "t = 1 (native units)", "scene", "t = 2 (native units)", "scene"]);
 });
+
+test("resetContext invalidates cached label so the next render uploads a fresh texture", () => {
+  const labels = [];
+  const ctx = { measureText: text => ({ width: text.length * 20 }),
+    fillRect() {}, strokeRect() {}, fillText(text) { labels.push(text); } };
+  const canvas = { width: 1, height: 1, getContext: () => ctx };
+  const overlay = createSimulationTimeOverlay({ makeCanvas: () => canvas });
+  const maps = [];
+  const renderer = { domElement: { width: 1200, height: 700 }, autoClear: true,
+    render(scene) { maps.push(scene.children[0].material.map); } };
+  overlay.render(renderer, "t = 1");
+  overlay.render(renderer, "t = 1");
+  assert.equal(maps[0], maps[1]);
+  overlay.resetContext();
+  overlay.render(renderer, "t = 1");
+  assert.notEqual(maps[2], maps[1]);
+  assert.deepEqual(labels, ["t = 1", "t = 1"]);
+  overlay.dispose();
+});

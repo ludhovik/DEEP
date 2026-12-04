@@ -142,7 +142,7 @@ class FieldLinePerformanceTests(unittest.TestCase):
             root=Path(folder);source=root/"input";make_run(source)
             out=root/"out"
             args=["--folder",str(source),"--out",str(out),"--incremental",
-                  "--cache-dir",str(root/"cache"),"--field-line-mode","both",
+                  "--cache-dir",str(root/"cache"),"--no-parameter-prompt","--field-line-mode","both",
                   "--line-seeds","4","--line-max-steps","600",
                   "--external-nr","48","--external-rmax","10"]
             with redirect_stdout(io.StringIO()): calypso.main(args)
@@ -164,7 +164,7 @@ class FieldLinePerformanceTests(unittest.TestCase):
             root=Path(folder);source=root/"input";make_run(source)
             out=root/"out"
             args=["--folder",str(source),"--out",str(out),"--incremental",
-                  "--cache-dir",str(root/"cache"),"--line-seeds","4","--line-max-steps","600"]
+                  "--cache-dir",str(root/"cache"),"--no-parameter-prompt","--line-seeds","4","--line-max-steps","600"]
             with redirect_stdout(io.StringIO()):
                 calypso.main([*args,"--skip-field-lines"])
             (out/"view.DTV2").write_text("preserved view")

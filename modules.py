@@ -948,10 +948,17 @@ def gradient_spat(A, r, tta, phi=[]):
     d2 = DR[-1,0] + DR[-2,0]
     dA_dr[-1] = (d1**2*A[-3] - d2**2*A[-2] + (d2**2-d1**2)*A[-1]) / (d1*d2*(d2-d1))
 
+    DTTA = TTA[:,1:] - TTA[:,:-1]
     dA_dtta = np.zeros(A.shape)
-    dA_dtta[:,1:-1] = (A[:,2:] - A[:,:-2]) / (TTA[:,2:] - TTA[:,:-2])
-    dA_dtta[:,0] = (-3*A[:,0] + 4*A[:,1] - A[:,2]) / (TTA[:,2] - TTA[:,0])
-    dA_dtta[:,-1] = (A[:,-3] - 4*A[:,-2] +3*A[:,-1]) / (TTA[:,-1] - TTA[:,-3])
+    DTTAb = DTTA[:,:-1]
+    DTTAf = DTTA[:,1:]
+    dA_dtta[:,1:-1] = (DTTAb**2*A[:,2:] + (DTTAf**2-DTTAb**2)*A[:,1:-1] - DTTAf**2*A[:,:-2]) / (DTTAf*DTTAb*(DTTAf+DTTAb))
+    t1 = float(tta[1] - tta[0])
+    t2 = float(tta[2] - tta[0])
+    dA_dtta[:,0] = (-t1**2*A[:,2] + t2**2*A[:,1] - (t2**2-t1**2)*A[:,0]) / (t1*t2*(t2-t1))
+    t1 = float(tta[-1] - tta[-2])
+    t2 = float(tta[-1] - tta[-3])
+    dA_dtta[:,-1] = (t1**2*A[:,-3] - t2**2*A[:,-2] + (t2**2-t1**2)*A[:,-1]) / (t1*t2*(t2-t1))
     
     grad_r = dA_dr
     grad_tta = dA_dtta/R

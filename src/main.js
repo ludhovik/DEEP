@@ -1847,6 +1847,10 @@ function makeEarthFieldSurfaceMesh(...args) {
 function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vmax, colormap, clipOptions = null) {
   const nt = metadata.ntheta;
   const np = metadata.nphi;
+  const thetaFirst = thetaAtIndex(0);
+  const thetaLast = thetaAtIndex(nt - 1);
+  const hasNorthCap = thetaFirst > 1.0e-6;
+  const hasSouthCap = thetaLast < Math.PI - 1.0e-6;
   const positions = [];
   const colors = [];
   const indices = [];
@@ -1866,6 +1870,32 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
     }
   }
 
+  let northPoleIndex = -1;
+  if (hasNorthCap) {
+    northPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, radius);
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = fieldObject.data[ip];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(color.r, color.g, color.b);
+  }
+  let southPoleIndex = -1;
+  if (hasSouthCap) {
+    southPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, -radius);
+    let sum = 0, count = 0;
+    const southRow = (nt - 1) * np;
+    for (let ip = 0; ip < np; ip++) {
+      const v = fieldObject.data[southRow + ip];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(color.r, color.g, color.b);
+  }
+
   for (let it = 0; it < nt - 1; it++) {
     for (let ip = 0; ip < np; ip++) {
       const ip1 = (ip + 1) % np;
@@ -1879,6 +1909,29 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
       const c = (it + 1) * np + ip;
       const d = (it + 1) * np + ip1;
       indices.push(a, c, b, b, c, d);
+    }
+  }
+  if (hasNorthCap) {
+    const thetaMid = 0.5 * thetaFirst;
+    for (let ip = 0; ip < np; ip++) {
+      const ip1 = (ip + 1) % np;
+      const phi0 = phiAtIndex(ip);
+      const phi1 = ip + 1 < np ? phiAtIndex(ip + 1) : phiAtIndex(0) + 2.0 * Math.PI;
+      const phiMid = 0.5 * (phi0 + phi1);
+      if (!shouldKeepSurfaceCellForClip(thetaMid, phiMid, clipOptions)) continue;
+      indices.push(northPoleIndex, ip, ip1);
+    }
+  }
+  if (hasSouthCap) {
+    const thetaMid = 0.5 * (thetaLast + Math.PI);
+    const southRow = (nt - 1) * np;
+    for (let ip = 0; ip < np; ip++) {
+      const ip1 = (ip + 1) % np;
+      const phi0 = phiAtIndex(ip);
+      const phi1 = ip + 1 < np ? phiAtIndex(ip + 1) : phiAtIndex(0) + 2.0 * Math.PI;
+      const phiMid = 0.5 * (phi0 + phi1);
+      if (!shouldKeepSurfaceCellForClip(thetaMid, phiMid, clipOptions)) continue;
+      indices.push(southPoleIndex, southRow + ip1, southRow + ip);
     }
   }
 
@@ -1903,7 +1956,11 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
   mesh.userData.viewerTopology = {
     kind: "earth-field",
     radius,
-    vertexCount: nt * np,
+    hasNorthCap,
+    hasSouthCap,
+    northPoleIndex,
+    southPoleIndex,
+    vertexCount: positions.length / 3,
   };
   return mesh;
 }
@@ -1917,10 +1974,36 @@ function updateEarthFieldMeshColoursOnGrid(mesh, fieldObject, radius, vmin, vmax
   const topology = mesh?.userData?.viewerTopology;
   if (!topology || topology.kind !== "earth-field") return false;
   if (Math.abs(Number(topology.radius) - Number(radius)) > 1.0e-12) return false;
+  const nt = metadata.ntheta;
   const np = metadata.nphi;
+  const hasNorthCap = Boolean(topology.hasNorthCap);
+  const hasSouthCap = Boolean(topology.hasSouthCap);
+  let northVal = NaN;
+  if (hasNorthCap) {
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = fieldObject.data[ip];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    northVal = count > 0 ? sum / count : NaN;
+  }
+  let southVal = NaN;
+  if (hasSouthCap) {
+    let sum = 0, count = 0;
+    const southRow = (nt - 1) * np;
+    for (let ip = 0; ip < np; ip++) {
+      const v = fieldObject.data[southRow + ip];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    southVal = count > 0 ? sum / count : NaN;
+  }
   return updateMeshColourBuffer(
     mesh,
-    (i) => fieldObject.data[Math.floor(i / np) * np + (i % np)],
+    (i) => {
+      if (hasNorthCap && i === topology.northPoleIndex) return northVal;
+      if (hasSouthCap && i === topology.southPoleIndex) return southVal;
+      return fieldObject.data[Math.floor(i / np) * np + (i % np)];
+    },
     vmin,
     vmax,
     colormap
@@ -3632,6 +3715,7 @@ async function loadFrameByIndex(index, options = {}) {
       visibleOnly: true,
       reuseGeometry: gridUnchanged,
       includeHeavy: refreshIsosurfaces,
+      skipEarthUpdate: Boolean(options.skipEarthUpdate) && params.earthDisplayMode !== "magnetic",
     });
     if (operationEpoch !== renderEpoch) return false;
 
@@ -6184,6 +6268,10 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
   const nt = metadata.ntheta;
   const np = metadata.nphi;
   const r = radiusAtIndex(radiusIndex);
+  const thetaFirst = thetaAtIndex(0);
+  const thetaLast = thetaAtIndex(nt - 1);
+  const hasNorthCap = thetaFirst > 1.0e-6;
+  const hasSouthCap = thetaLast < Math.PI - 1.0e-6;
 
   const positions = [];
   const colors = [];
@@ -6207,6 +6295,31 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
     }
   }
 
+  let northPoleIndex = -1;
+  if (hasNorthCap) {
+    northPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, r);
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = field[idx(radiusIndex, 0, ip)];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(col.r, col.g, col.b);
+  }
+  let southPoleIndex = -1;
+  if (hasSouthCap) {
+    southPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, -r);
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = field[idx(radiusIndex, nt - 1, ip)];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(col.r, col.g, col.b);
+  }
+
   for (let it = 0; it < nt - 1; it++) {
     for (let ip = 0; ip < np; ip++) {
       const ip1 = (ip + 1) % np;
@@ -6215,6 +6328,17 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
       const c = (it + 1) * np + ip;
       const d = (it + 1) * np + ip1;
       indices.push(a, c, b, b, c, d);
+    }
+  }
+  if (hasNorthCap) {
+    for (let ip = 0; ip < np; ip++) {
+      indices.push(northPoleIndex, ip, (ip + 1) % np);
+    }
+  }
+  if (hasSouthCap) {
+    const southRow = (nt - 1) * np;
+    for (let ip = 0; ip < np; ip++) {
+      indices.push(southPoleIndex, southRow + ((ip + 1) % np), southRow + ip);
     }
   }
 
@@ -6234,7 +6358,15 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
   applyOpacityAndDepth(material, opacity);
 
   const mesh = new THREE.Mesh(geometry, material);
-  mesh.userData.viewerTopology = { kind: "surface", radiusIndex, vertexCount: nt * np };
+  mesh.userData.viewerTopology = {
+    kind: "surface",
+    radiusIndex,
+    hasNorthCap,
+    hasSouthCap,
+    northPoleIndex,
+    southPoleIndex,
+    vertexCount: positions.length / 3,
+  };
   return mesh;
 }
 
@@ -6247,6 +6379,10 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
   const nt = metadata.ntheta;
   const np = metadata.nphi;
   const radius = sampling.radius;
+  const thetaFirst = thetaAtIndex(0);
+  const thetaLast = thetaAtIndex(nt - 1);
+  const hasNorthCap = thetaFirst > 1.0e-6;
+  const hasSouthCap = thetaLast < Math.PI - 1.0e-6;
   const positions = [];
   const colors = [];
   const indices = [];
@@ -6265,6 +6401,31 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
     }
   }
 
+  let northPoleIndex = -1;
+  if (hasNorthCap) {
+    northPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, radius);
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = radialSurfaceValue(field, sampling, 0, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(color.r, color.g, color.b);
+  }
+  let southPoleIndex = -1;
+  if (hasSouthCap) {
+    southPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, -radius);
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = radialSurfaceValue(field, sampling, nt - 1, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const color = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(color.r, color.g, color.b);
+  }
+
   for (let it = 0; it < nt - 1; it++) {
     for (let ip = 0; ip < np; ip++) {
       const ip1 = (ip + 1) % np;
@@ -6273,6 +6434,17 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
       const c = (it + 1) * np + ip;
       const d = (it + 1) * np + ip1;
       indices.push(a, c, b, b, c, d);
+    }
+  }
+  if (hasNorthCap) {
+    for (let ip = 0; ip < np; ip++) {
+      indices.push(northPoleIndex, ip, (ip + 1) % np);
+    }
+  }
+  if (hasSouthCap) {
+    const southRow = (nt - 1) * np;
+    for (let ip = 0; ip < np; ip++) {
+      indices.push(southPoleIndex, southRow + ((ip + 1) % np), southRow + ip);
     }
   }
 
@@ -6299,7 +6471,11 @@ function makeRadialSurfaceMeshOnGrid(field, sampling, opacity, vmin, vmax, color
     i1: sampling.i1,
     weight: sampling.weight,
     radius: sampling.radius,
-    vertexCount: nt * np,
+    hasNorthCap,
+    hasSouthCap,
+    northPoleIndex,
+    southPoleIndex,
+    vertexCount: positions.length / 3,
   };
   return mesh;
 }
@@ -6312,6 +6488,10 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
   const nt = metadata.ntheta;
   const np = metadata.nphi;
   const r = radiusAtIndex(radiusIndex);
+  const thetaFirst = thetaAtIndex(0);
+  const thetaLast = thetaAtIndex(nt - 1);
+  const hasNorthCap = thetaFirst > 1.0e-6;
+  const hasSouthCap = thetaLast < Math.PI - 1.0e-6;
 
   const positions = [];
   const colors = [];
@@ -6335,6 +6515,31 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
     }
   }
 
+  let northPoleIndex = -1;
+  if (hasNorthCap) {
+    northPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, r);
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = cmbValue(fieldObject, radiusIndex, 0, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(col.r, col.g, col.b);
+  }
+  let southPoleIndex = -1;
+  if (hasSouthCap) {
+    southPoleIndex = positions.length / 3;
+    positions.push(0.0, 0.0, -r);
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = cmbValue(fieldObject, radiusIndex, nt - 1, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    const col = colourMap(count > 0 ? sum / count : NaN, vmin, vmax, colormap);
+    colors.push(col.r, col.g, col.b);
+  }
+
   for (let it = 0; it < nt - 1; it++) {
     for (let ip = 0; ip < np; ip++) {
       const ip1 = (ip + 1) % np;
@@ -6350,6 +6555,29 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
       const c = (it + 1) * np + ip;
       const d = (it + 1) * np + ip1;
       indices.push(a, c, b, b, c, d);
+    }
+  }
+  if (hasNorthCap) {
+    const thetaMid = 0.5 * thetaFirst;
+    for (let ip = 0; ip < np; ip++) {
+      const ip1 = (ip + 1) % np;
+      const phi0 = phiAtIndex(ip);
+      const phi1 = ip + 1 < np ? phiAtIndex(ip + 1) : phiAtIndex(0) + 2.0 * Math.PI;
+      const phiMid = 0.5 * (phi0 + phi1);
+      if (!shouldKeepSurfaceCellForClip(thetaMid, phiMid, clipOptions)) continue;
+      indices.push(northPoleIndex, ip, ip1);
+    }
+  }
+  if (hasSouthCap) {
+    const thetaMid = 0.5 * (thetaLast + Math.PI);
+    const southRow = (nt - 1) * np;
+    for (let ip = 0; ip < np; ip++) {
+      const ip1 = (ip + 1) % np;
+      const phi0 = phiAtIndex(ip);
+      const phi1 = ip + 1 < np ? phiAtIndex(ip + 1) : phiAtIndex(0) + 2.0 * Math.PI;
+      const phiMid = 0.5 * (phi0 + phi1);
+      if (!shouldKeepSurfaceCellForClip(thetaMid, phiMid, clipOptions)) continue;
+      indices.push(southPoleIndex, southRow + ip1, southRow + ip);
     }
   }
 
@@ -6370,7 +6598,15 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
   applyOpacityAndDepth(material, opacity);
 
   const mesh = new THREE.Mesh(geometry, material);
-  mesh.userData.viewerTopology = { kind: "cmb", radiusIndex, vertexCount: nt * np };
+  mesh.userData.viewerTopology = {
+    kind: "cmb",
+    radiusIndex,
+    hasNorthCap,
+    hasSouthCap,
+    northPoleIndex,
+    southPoleIndex,
+    vertexCount: positions.length / 3,
+  };
   return mesh;
 }
 
@@ -6849,8 +7085,31 @@ function updateSurfaceMeshColours(...args) {
 function updateSurfaceMeshColoursOnGrid(mesh, field, radiusIndex, vmin, vmax, colormap) {
   const topology = mesh?.userData?.viewerTopology;
   if (!topology || topology.kind !== "surface" || topology.radiusIndex !== radiusIndex) return false;
+  const nt = metadata.ntheta;
   const np = metadata.nphi;
+  const hasNorthCap = Boolean(topology.hasNorthCap);
+  const hasSouthCap = Boolean(topology.hasSouthCap);
+  let northVal = NaN;
+  if (hasNorthCap) {
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = field[idx(radiusIndex, 0, ip)];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    northVal = count > 0 ? sum / count : NaN;
+  }
+  let southVal = NaN;
+  if (hasSouthCap) {
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = field[idx(radiusIndex, nt - 1, ip)];
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    southVal = count > 0 ? sum / count : NaN;
+  }
   return updateMeshColourBuffer(mesh, (i) => {
+    if (hasNorthCap && i === topology.northPoleIndex) return northVal;
+    if (hasSouthCap && i === topology.southPoleIndex) return southVal;
     const it = Math.floor(i / np);
     const ip = i % np;
     return field[idx(radiusIndex, it, ip)];
@@ -6871,8 +7130,31 @@ function updateRadialSurfaceMeshColoursOnGrid(mesh, field, sampling, vmin, vmax,
     && Math.abs(Number(topology.weight) - Number(sampling.weight)) < 1.0e-12
     && Math.abs(Number(topology.radius) - Number(sampling.radius)) < 1.0e-12;
   if (!sameSampling) return false;
+  const nt = metadata.ntheta;
   const np = metadata.nphi;
+  const hasNorthCap = Boolean(topology.hasNorthCap);
+  const hasSouthCap = Boolean(topology.hasSouthCap);
+  let northVal = NaN;
+  if (hasNorthCap) {
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = radialSurfaceValue(field, sampling, 0, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    northVal = count > 0 ? sum / count : NaN;
+  }
+  let southVal = NaN;
+  if (hasSouthCap) {
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = radialSurfaceValue(field, sampling, nt - 1, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    southVal = count > 0 ? sum / count : NaN;
+  }
   return updateMeshColourBuffer(mesh, (i) => {
+    if (hasNorthCap && i === topology.northPoleIndex) return northVal;
+    if (hasSouthCap && i === topology.southPoleIndex) return southVal;
     const it = Math.floor(i / np);
     const ip = i % np;
     return radialSurfaceValue(field, sampling, it, ip);
@@ -6887,8 +7169,31 @@ function updateCmbMeshColours(...args) {
 function updateCmbMeshColoursOnGrid(mesh, fieldObject, radiusIndex, vmin, vmax, colormap) {
   const topology = mesh?.userData?.viewerTopology;
   if (!topology || topology.kind !== "cmb" || topology.radiusIndex !== radiusIndex) return false;
+  const nt = metadata.ntheta;
   const np = metadata.nphi;
+  const hasNorthCap = Boolean(topology.hasNorthCap);
+  const hasSouthCap = Boolean(topology.hasSouthCap);
+  let northVal = NaN;
+  if (hasNorthCap) {
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = cmbValue(fieldObject, radiusIndex, 0, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    northVal = count > 0 ? sum / count : NaN;
+  }
+  let southVal = NaN;
+  if (hasSouthCap) {
+    let sum = 0, count = 0;
+    for (let ip = 0; ip < np; ip++) {
+      const v = cmbValue(fieldObject, radiusIndex, nt - 1, ip);
+      if (Number.isFinite(v)) { sum += v; count++; }
+    }
+    southVal = count > 0 ? sum / count : NaN;
+  }
   return updateMeshColourBuffer(mesh, (i) => {
+    if (hasNorthCap && i === topology.northPoleIndex) return northVal;
+    if (hasSouthCap && i === topology.southPoleIndex) return southVal;
     const it = Math.floor(i / np);
     const ip = i % np;
     return cmbValue(fieldObject, radiusIndex, it, ip);
@@ -7407,6 +7712,7 @@ async function rebuildAllMeshes(options = {}) {
   const visibleOnly = options.visibleOnly !== false;
   const reuseGeometry = Boolean(options.reuseGeometry);
   const includeHeavy = options.includeHeavy !== false;
+  const skipEarthUpdate = Boolean(options.skipEarthUpdate);
   if (params.showMollweide) await rebuildMollweide();
   if (!renderContextIsCurrent(context)) return;
   setStatus(reuseGeometry ? "Updating visible fields..." : "Loading selected fields...");
@@ -7426,7 +7732,7 @@ async function rebuildAllMeshes(options = {}) {
   if (!renderContextIsCurrent(context)) return;
   if (!visibleOnly || params.showMeridian2) await rebuildMeridian2(subOptions);
   if (!renderContextIsCurrent(context)) return;
-  if (!visibleOnly || params.showEarthSurface) await updateEarthSurface(subOptions);
+  if (!skipEarthUpdate && (!visibleOnly || params.showEarthSurface)) await updateEarthSurface(subOptions);
   if (!renderContextIsCurrent(context)) return;
   await rebuildGapFillers();
   if (!renderContextIsCurrent(context)) return;
@@ -8661,7 +8967,7 @@ function validateDatasetCoordinates(candidateCoords, meta, label) {
     || last(phi) - phi[0] >= 2 * Math.PI - 1e-10) {
     throw new Error(`${label}: coordinates are outside the spherical domain or duplicate the longitude seam.`);
   }
-  const tolerance = 1e-8 * Math.max(1, Math.abs(meta.r_outer));
+  const tolerance = 1e-6 * Math.max(1, Math.abs(meta.r_outer));
   if (Math.abs(r[0] - meta.r_inner) > tolerance || Math.abs(last(r) - meta.r_outer) > tolerance) {
     throw new Error(`${label}: radial endpoints do not match metadata.r_inner/r_outer.`);
   }
@@ -11144,6 +11450,10 @@ renderer.domElement.addEventListener("webglcontextlost", (event) => {
 
 renderer.domElement.addEventListener("webglcontextrestored", () => {
   void runViewerTask("WebGL recovery", async () => {
+    for (const texture of surfaceTextures.values()) texture.dispose();
+    surfaceTextures.clear();
+    simulationTimeOverlay.resetContext?.();
+    mollweideOverlay.resetContext?.();
     if (!metadata) return;
     await rebuildAllMeshes({ visibleOnly: true, reuseGeometry: false, includeHeavy: true });
     await loadFieldLines();

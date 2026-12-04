@@ -116,7 +116,7 @@ class CalypsoBinaryTests(unittest.TestCase):
         source=self.root/"run";radius=half_sphere_fixture(source)
         out=self.root/"out"
         args=["--folder",str(source),"--out",str(out),"--cache-dir",str(self.root/"cache"),
-              "--incremental","--skip-field-lines"]
+              "--incremental","--skip-field-lines","--no-parameter-prompt"]
         with redirect_stdout(io.StringIO()): converter.main(args)
         meta=json.loads((out/"metadata.json").read_text())
         coords=json.loads((out/"coordinates.json").read_text())

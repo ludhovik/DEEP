@@ -147,6 +147,7 @@ class MagicArchiveTests(unittest.TestCase):
         args = converter.build_arg_parser().parse_args([
             "--graph", str(self.path), "--out", str(out), "--incremental",
             "--skip-field-lines", "--no-earth-br", "--no-gradients", "--no-m0-fields",
+            "--no-parameter-prompt",
         ])
         # Exercise real read_graph_data caching without requiring external MagIC.
         calc = cache.CalculationCache(Path(self.tmp.name)/"cache", "fixture")

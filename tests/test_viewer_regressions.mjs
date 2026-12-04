@@ -3397,7 +3397,7 @@ test("secondary phi averages and radial surfaces use secondary dimensions and co
   const sample=ctx.radialSurfaceSampling(volume);
   assert.equal(sample.radius,7);assert.equal(sample.i0,1);assert.equal(sample.i1,2);
   const surface=ctx.makeRadialSurfaceMesh(volume,sample,1,0,8,"viridis");
-  assert.equal(surface.geometry.attributes.position.count,40);
+  assert.equal(surface.geometry.attributes.position.count,42);
   assert.ok(Math.abs(surface.scale.x - 6371/3480/5) < 1e-12);
   ctx.disposeObject(mesh);ctx.disposeObject(surface);
 });
@@ -3407,7 +3407,7 @@ test("secondary surface maps and worker isosurfaces use the selected source grid
   ctx.secondaryDataset.metadata.surface_fields={ q:{surface:"cmb",file:"q.f32"} };
   const field=await ctx.loadCmbDisplayField("D2:q");
   const mesh=ctx.makeCmbSurfaceMesh(field,3,1,0,8,"viridis");
-  assert.equal(mesh.geometry.attributes.position.count,40);
+  assert.equal(mesh.geometry.attributes.position.count,42);
   assert.equal(mesh.userData.viewerTopology.radiusIndex,3);
   vm.runInContext(definition("buildIsosurfaceInBackground"),ctx);
   let received;
@@ -3944,4 +3944,94 @@ test("rebuildMeridian reuses split meridian geometry on frame updates when phiDe
   value = 0.75;
   await ctx.rebuildMeridian({ reuseGeometry: true });
   assert.equal(ctx.meridianMesh, originalGroup, "split meridian mesh group should be reused without rebuilding geometry");
+});
+
+test("Gauss-Legendre spherical surfaces close both polar caps with outward winding, clip consistently, and update pole colours", async () => {
+  const ctx = twoGridViewer();
+  for (const name of ["makeEarthFieldSurfaceMesh", "updateSurfaceMeshColours",
+    "updateRadialSurfaceMeshColours", "updateCmbMeshColours", "updateEarthFieldMeshColours",
+    "normalizePhi", "shouldKeepSurfaceCellForClip"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  ctx.configureSurfaceUnderside = () => {};
+  ctx.colourMap = v => new RealTHREE.Color(v / 10, 0, 0);
+
+  const volume = await ctx.loadField("T"); // 3x3x4 Gauss grid: theta=[0.1, 1, 3]
+  const surf = ctx.makeSurfaceMesh(volume, 2, 1, 0, 10, "viridis");
+  assert.equal(surf.userData.viewerTopology.hasNorthCap, true);
+  assert.equal(surf.userData.viewerTopology.hasSouthCap, true);
+  assert.equal(surf.geometry.attributes.position.count, 3 * 4 + 2);
+  // Check outward triangle normals for all faces (dot(normal, centroid) > 0).
+  const pos = surf.geometry.attributes.position;
+  const idxArr = surf.geometry.index.array;
+  const v0 = new RealTHREE.Vector3(), v1 = new RealTHREE.Vector3(), v2 = new RealTHREE.Vector3();
+  const e1 = new RealTHREE.Vector3(), e2 = new RealTHREE.Vector3(), n = new RealTHREE.Vector3(), c = new RealTHREE.Vector3();
+  for (let i = 0; i < idxArr.length; i += 3) {
+    v0.fromBufferAttribute(pos, idxArr[i]);
+    v1.fromBufferAttribute(pos, idxArr[i + 1]);
+    v2.fromBufferAttribute(pos, idxArr[i + 2]);
+    e1.subVectors(v1, v0); e2.subVectors(v2, v0); n.crossVectors(e1, e2);
+    c.copy(v0).add(v1).add(v2);
+    assert.ok(n.dot(c) > 0, `triangle ${i / 3} must face outward`);
+  }
+  // Pole colour updates track the ring average.
+  volume.fill(6);
+  assert.equal(ctx.updateSurfaceMeshColours(surf, volume, 2, 0, 10, "viridis"), true);
+  assert.ok(Math.abs(surf.geometry.attributes.color.getX(surf.userData.viewerTopology.northPoleIndex) - 0.6) < 1e-6);
+  assert.ok(Math.abs(surf.geometry.attributes.color.getX(surf.userData.viewerTopology.southPoleIndex) - 0.6) < 1e-6);
+
+  // CMB polar caps respect northern/southern clipping masks.
+  const cmbField = ctx.fieldViewForSource(new Float32Array(3 * 3 * 4).fill(2), ctx.resolveFieldSource("T"));
+  const clipped = ctx.makeCmbSurfaceMesh(
+    { kind: "volume", data: cmbField, meta: ctx.metadata, coords: ctx.coords },
+    2, 1, 0, 10, "viridis",
+    { enabled: true, mode: "surface-sectors", longitude: 0, northMask: [false, false, false, false], southMask: [true, true, true, true] }
+  );
+  const clippedIdx = Array.from(clipped.geometry.index.array);
+  assert.equal(clippedIdx.includes(clipped.userData.viewerTopology.northPoleIndex), false);
+  assert.equal(clippedIdx.includes(clipped.userData.viewerTopology.southPoleIndex), true);
+
+  // Earth magnetic surface caps poles and updates colours in place.
+  const earthObj = { data: new Float32Array(3 * 4).fill(4), meta: ctx.metadata, coords: ctx.coords };
+  const earthMesh = ctx.makeEarthFieldSurfaceMesh(earthObj, 2.5, 1, 0, 10, "viridis");
+  assert.equal(earthMesh.geometry.attributes.position.count, 3 * 4 + 2);
+  earthObj.data.fill(8);
+  assert.equal(ctx.updateEarthFieldMeshColours(earthMesh, earthObj, 2.5, 0, 10, "viridis"), true);
+  assert.ok(Math.abs(earthMesh.geometry.attributes.color.getX(earthMesh.userData.viewerTopology.northPoleIndex) - 0.8) < 1e-6);
+
+  // Grids that already include theta = 0 and pi do not add duplicate pole vertices.
+  ctx.coords.theta = [0, Math.PI / 2, Math.PI];
+  const exactPoles = ctx.makeSurfaceMesh(volume, 2, 1, 0, 10, "viridis");
+  assert.equal(exactPoles.userData.viewerTopology.hasNorthCap, false);
+  assert.equal(exactPoles.userData.viewerTopology.hasSouthCap, false);
+  assert.equal(exactPoles.geometry.attributes.position.count, 3 * 4);
+});
+
+test("loadFrameByIndex forwards skipEarthUpdate only for static textures, not magnetic Earth surfaces", async () => {
+  const ctx = viewer();
+  const seen = [];
+  Object.assign(ctx, {
+    sequenceIndex: { frames: [{ path: "frames/one" }, { path: "frames/two" }] },
+    sequenceFrameBasePath: frame => frame.path,
+    loadMetadataForBase: async () => structuredClone(ctx.metadata),
+    loadCoordinatesForBase: async () => structuredClone(ctx.coords),
+    refreshSequenceControllers() {}, setDeferredSequenceObjectVisibility() {},
+    rebuildAllMeshes: async options => { seen.push(options.skipEarthUpdate); },
+  });
+  ctx.params.showFieldLines = false;
+  ctx.params.earthDisplayMode = "texture";
+  assert.equal(await ctx.loadFrameByIndex(1, { playback: true, skipEarthUpdate: true }), true);
+  ctx.params.earthDisplayMode = "magnetic";
+  assert.equal(await ctx.loadFrameByIndex(0, { playback: true, skipEarthUpdate: true }), true);
+  assert.deepEqual(seen, [true, false]);
+});
+
+test("validateDatasetCoordinates accepts float32-rounded radial endpoints and still rejects real mismatches", () => {
+  const ctx = viewer();
+  const f32Coords = structuredClone(ctx.coords);
+  f32Coords.r = f32Coords.r.map(v => Math.fround(v));
+  assert.doesNotThrow(() => ctx.validateDatasetCoordinates(f32Coords, ctx.metadata, "f32"));
+  const bad = structuredClone(ctx.coords);
+  bad.r[0] = ctx.metadata.r_inner + 1e-4;
+  assert.throws(() => ctx.validateDatasetCoordinates(bad, ctx.metadata, "bad"));
 });

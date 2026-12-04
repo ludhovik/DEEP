@@ -1114,7 +1114,7 @@ enabled by default; choose its location, text size and significant digits there.
 These settings are included in saved views. Time follows the current simulation
 frame, independently of video FPS or playback speed.
 
-All six converters already save the source simulation time as `time` in each
+All converters already save the source simulation time as `time` in each
 frame's `metadata.json`; sequence converters also include it in `sequence.json`.
 Existing datasets with time metadata need no reconversion. Values retain the
 simulation's native time units, labelled "native units" unless metadata supplies

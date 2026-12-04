@@ -82,7 +82,7 @@ class VorticityTests(unittest.TestCase):
     def test_export_incremental_and_fluid_domain(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);state=fixture(root/'input')
-            args=['--checkpoint',str(state),'--out',str(root/'out'),'--incremental','--cache-dir',str(root/'cache'),'--skip-field-lines','--no-earth-br']
+            args=['--checkpoint',str(state),'--out',str(root/'out'),'--incremental','--cache-dir',str(root/'cache'),'--skip-field-lines','--no-earth-br','--no-parameter-prompt']
             with contextlib.redirect_stdout(io.StringIO()):main(args)
             m=json.loads((root/'out/metadata.json').read_text())
             for name in ('vort_r','vort_theta','vort_phi','vort_s','vort_z','vort_abs'):

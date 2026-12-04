@@ -82,8 +82,12 @@ def read_mesh(filename):
     if errors or grid.GetNumberOfCells() == 0 or grid.GetNumberOfPoints() == 0:
         raise ValueError(f'Could not read complete VTK volume: {path}')
     types = vtk.vtkCellTypes()
-    grid.GetCellTypes(types)
-    if any(vtk.vtkCellTypes.GetDimension(types.GetCellType(i)) != 3 for i in range(types.GetNumberOfTypes())):
+    if hasattr(grid, 'GetDistinctCellTypes'):
+        grid.GetDistinctCellTypes(types)
+    else:
+        grid.GetCellTypes(types)
+    cell_dimension = getattr(getattr(vtk, 'vtkCellTypeUtilities', None), 'GetDimension', None) or vtk.vtkCellTypes.GetDimension
+    if any(cell_dimension(types.GetCellType(i)) != 3 for i in range(types.GetNumberOfTypes())):
         raise ValueError('Only complete 3-D spherical-shell volumes are supported; 2-D annuli, surfaces and particles are not 3-D mantle data.')
     points = to_numpy(grid.GetPoints().GetData())
     if not np.isfinite(points).all():
@@ -155,7 +159,10 @@ def sample_shell(grid, r, theta, phi, names, center=(0, 0, 0), boundary_toleranc
     locator.BuildLocator()
     probe = vtk.vtkProbeFilter()
     probe.SetSourceData(source)
-    probe.SetCellLocatorPrototype(locator)
+    if hasattr(probe, 'SetCellLocator'):
+        probe.SetCellLocator(locator)
+    else:
+        probe.SetCellLocatorPrototype(locator)
     probe.ComputeToleranceOff()
     probe.SetTolerance(float(r[-1]) * 1e-10)
     source_values = {name: to_numpy(source.GetPointData().GetArray(name)) for name in names}

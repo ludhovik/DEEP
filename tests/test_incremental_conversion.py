@@ -266,7 +266,7 @@ class IncrementalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
             root = Path(folder); source = root / "G_1.test"; source.touch()
             args = magic.build_arg_parser().parse_args(["--graph", str(source), "--out", str(root / "out"),
-                "--incremental", "--skip-field-lines", "--no-earth-br", "--downsample-theta", "2"])
+                "--incremental", "--skip-field-lines", "--no-earth-br", "--no-parameter-prompt", "--downsample-theta", "2"])
             def convert(opts):
                 return magic.convert_graph(source, Path(opts.out), opts)
             with mock.patch.object(magic, "load_graph", return_value=graph) as reader:
@@ -315,7 +315,7 @@ class IncrementalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
             root = Path(folder); source = root / "state00001.cdf.dat"; source.touch()
             args = leeds.build_arg_parser().parse_args(["--state", str(source), "--out", str(root / "out"),
-                "--incremental", "--skip-field-lines", "--no-earth-br", "--downsample-theta", "2",
+                "--incremental", "--skip-field-lines", "--no-earth-br", "--no-parameter-prompt", "--downsample-theta", "2",
                 "--Ek", "1e-4", "--Pr", "1", "--Sc", "1", "--RaT", "1e6", "--RaC", "1"])
             with mock.patch.dict(sys.modules, {"modules": backend}), \
                  mock.patch.object(leeds, "read_state_radial_representations", return_value={}), \
@@ -386,7 +386,7 @@ class IncrementalTests(unittest.TestCase):
             args = xs.build_arg_parser().parse_args(["--velocity", str(root / "fieldU.test"),
                 "--magnetic", str(root / "fieldB.test"), "--composition", str(root / "fieldC.test"),
                 "--out", str(root / "out"),
-                "--incremental", "--skip-field-lines", "--no-earth-br", "--downsample-theta", "2",
+                "--incremental", "--skip-field-lines", "--no-earth-br", "--no-parameter-prompt", "--downsample-theta", "2",
                 "--Ek", "1e-4", "--Pr", "1", "--Sc", "1", "--RaT", "1e6", "--RaC", "0"])
             def load(path, lazy=True):
                 return PolTor((graph.vr, graph.vtheta, graph.vphi) if "fieldU" in str(path)

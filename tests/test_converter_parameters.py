@@ -127,13 +127,13 @@ class ParameterTests(unittest.TestCase):
 
     def test_malformed_and_nonfinite_native_are_missing_and_cli_is_rejected(self):
         for value in ([1,2],float('inf'),'bad',True):
-            result=self.quiet({**NATIVE,'Pm':value},self.args(noop=0))
+            result=self.quiet({**NATIVE,'Pm':value},argparse.Namespace(no_parameter_prompt=True,noop=0))
             self.assertTrue(math.isnan(result['Pm']))
         with self.assertRaisesRegex(ValueError,'finite'):self.quiet(NATIVE,self.args(Pm=float('nan')))
 
     def test_xshells_native_headers_or_missing_without_path_inference(self):
         fields=[argparse.Namespace(header={'Ek':.01,'Pr':2},parameters={'Pm':5},filename='/Ek=99_Ra=999/fieldU')]
-        values=self.quiet(cp.xshells_native_parameters(fields),self.args())
+        values=self.quiet(cp.xshells_native_parameters(fields),argparse.Namespace(no_parameter_prompt=True))
         self.assertEqual(values['Ek'],.01);self.assertEqual(values['Pm'],5);self.assertTrue(math.isnan(values['RaT']))
         with self.assertRaisesRegex(ValueError,'Conflicting'):
             cp.xshells_native_parameters([*fields,argparse.Namespace(header={'Ek':.02})])

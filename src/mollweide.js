@@ -161,6 +161,20 @@ export function createMollweideOverlay() {
       finally { renderer.autoClear = previous; }
       return layout;
     },
+    resetContext() {
+      const current = canvas;
+      material.map?.dispose();
+      material.map = null;
+      canvas = null;
+      if (current) {
+        canvas = current;
+        material.map = new THREE.CanvasTexture(canvas);
+        material.map.colorSpace = THREE.SRGBColorSpace;
+        material.map.minFilter = THREE.LinearFilter;
+        material.map.generateMipmaps = false;
+        material.needsUpdate = true;
+      }
+    },
     dispose() { material.map?.dispose(); material.dispose(); },
   };
 }

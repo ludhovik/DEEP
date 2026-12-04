@@ -200,6 +200,24 @@ class ConverterPackageTests(unittest.TestCase):
             error = np.max(np.abs(component_actual[interior] - component_reference[interior]))
             self.assertLess(float(error), 2.0e-13)
 
+    def test_modules_gradient_nonuniform_theta_endpoints_and_periodic_phi(self):
+        r = np.linspace(0.4, 1.0, 6)
+        x, _ = np.polynomial.legendre.leggauss(16)
+        theta = np.arccos(x[::-1])
+        phi = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False)
+        R, T, P = np.meshgrid(r, theta, phi, indexing="ij")
+        # Quadratic in theta: exact for 3-point non-uniform Lagrange stencils everywhere, including it=0 and it=-1.
+        scalar = 0.5 * T * T - 0.3 * T + 1.0
+        _, grad_t, grad_p = self.modules.gradient_spat(scalar, r, theta, phi)
+        expected_t = (T - 0.3) / R
+        np.testing.assert_allclose(grad_t, expected_t, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(grad_p, 0.0, atol=1e-14)
+        # Periodic phi derivative at seam ip=0 and ip=-1 matches central finite difference.
+        wave = np.sin(P)
+        _, _, dphi = self.modules.gradient_spat(wave, r, theta, phi)
+        expected_seam = (np.sin(phi[1]) - np.sin(phi[-1])) / (phi[1] + (2.0 * math.pi - phi[-1]))
+        np.testing.assert_allclose(dphi[:, :, 0] * R[:, :, 0] * np.sin(T[:, :, 0]), expected_seam, rtol=1e-12, atol=1e-12)
+
     def test_common_output_contract(self):
         leeds_names = literal_output_names(LEEDS_PATH)
         xshells_names = literal_output_names(XSHELLS_PATH)

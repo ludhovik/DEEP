@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inverseMollweide, sampleAngularSurface, sampleRadialSurface, surfaceRange, paintMollweide } from "../src/mollweide.js";
+import { inverseMollweide, sampleAngularSurface, sampleRadialSurface, surfaceRange, paintMollweide, createMollweideOverlay } from "../src/mollweide.js";
 const near = (a, b, tolerance = 1e-10) => assert.ok(Math.abs(a - b) < tolerance, `${a} != ${b}`);
 
 test("Mollweide equator, poles, ellipse mask and central meridian", () => {
@@ -61,4 +61,21 @@ test("raster draws the actual field inside the ellipse and masks the corners", (
   assert.equal(raster.data[3], 0);
   const centre = (160*640+320)*4;
   assert.deepEqual(Array.from(raster.data.slice(centre,centre+4)), [100,0,0,255]);
+});
+
+test("Mollweide overlay resetContext replaces the GPU texture while keeping the active map", () => {
+  const overlay = createMollweideOverlay();
+  const maps = [];
+  const renderer = { domElement: { width: 1200, height: 700 }, autoClear: true,
+    render(scene) { maps.push(scene.children[0].material.map); } };
+  const fakeCanvas = { width: 688, height: 456 };
+  overlay.show(fakeCanvas);
+  overlay.render(renderer, "top-right", 0.3);
+  let disposed = 0;
+  maps[0].addEventListener("dispose", () => { disposed++; });
+  overlay.resetContext();
+  overlay.render(renderer, "top-right", 0.3);
+  assert.equal(disposed, 1);
+  assert.notEqual(maps[1], maps[0]);
+  overlay.dispose();
 });
