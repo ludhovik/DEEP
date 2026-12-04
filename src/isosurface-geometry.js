@@ -27,7 +27,7 @@ function shouldKeepPointForIsoClip(point, clipOptions = null) {
     const inFrontOpening = useAB
       ? (valA >= offA && valB <= offB)
       : (valB >= offB && valA <= offA);
-    return !inFrontOpening;
+    return clipOptions.side === "negative" ? inFrontOpening : !inFrontOpening;
   }
 
   const val = planeValueAtPoint(point, clipOptions.phi0);
@@ -69,30 +69,50 @@ function interpolateIsoPoint(a, b, isoValue) {
   ];
 }
 
-function pushTri(positions, p0, p1, p2, clipOptions = null) {
+function pushTri(positions, p0, p1, p2, outwardRef, clipOptions = null) {
   const centroid = [
     (p0[0] + p1[0] + p2[0]) / 3.0,
     (p0[1] + p1[1] + p2[1]) / 3.0,
     (p0[2] + p1[2] + p2[2]) / 3.0,
   ];
   if (!shouldKeepPointForIsoClip(centroid, clipOptions)) return;
-  positions.push(
-    p0[0], p0[1], p0[2],
-    p1[0], p1[1], p1[2],
-    p2[0], p2[1], p2[2]
-  );
+  const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+  const e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+  const nx = e1y * e2z - e1z * e2y;
+  const ny = e1z * e2x - e1x * e2z;
+  const nz = e1x * e2y - e1y * e2x;
+  const flip = (nx * outwardRef[0] + ny * outwardRef[1] + nz * outwardRef[2]) < 0.0;
+  if (flip) {
+    positions.push(
+      p0[0], p0[1], p0[2],
+      p2[0], p2[1], p2[2],
+      p1[0], p1[1], p1[2]
+    );
+  } else {
+    positions.push(
+      p0[0], p0[1], p0[2],
+      p1[0], p1[1], p1[2],
+      p2[0], p2[1], p2[2]
+    );
+  }
 }
 
 function polygoniseTetra(positions, tet, isoValue, clipOptions = null) {
-  const inside = tet.map((v) => Number.isFinite(v.v) && v.v >= isoValue);
+  for (let i = 0; i < 4; i++) {
+    if (!Number.isFinite(tet[i].v)) return;
+  }
   const insideIdx = [];
   const outsideIdx = [];
   for (let i = 0; i < 4; i++) {
-    if (inside[i]) insideIdx.push(i);
+    if (tet[i].v >= isoValue) insideIdx.push(i);
     else outsideIdx.push(i);
   }
 
   if (insideIdx.length === 0 || insideIdx.length === 4) return;
+
+  const inn = tet[insideIdx[0]].p;
+  const out = tet[outsideIdx[0]].p;
+  const outwardRef = [out[0] - inn[0], out[1] - inn[1], out[2] - inn[2]];
 
   if (insideIdx.length === 1 || insideIdx.length === 3) {
     const singleInside = insideIdx.length === 1;
@@ -103,8 +123,7 @@ function polygoniseTetra(positions, tet, isoValue, clipOptions = null) {
     const p1 = interpolateIsoPoint(tet[a], tet[others[1]], isoValue);
     const p2 = interpolateIsoPoint(tet[a], tet[others[2]], isoValue);
 
-    if (singleInside) pushTri(positions, p0, p1, p2, clipOptions);
-    else pushTri(positions, p0, p2, p1, clipOptions);
+    pushTri(positions, p0, p1, p2, outwardRef, clipOptions);
     return;
   }
 
@@ -119,8 +138,8 @@ function polygoniseTetra(positions, tet, isoValue, clipOptions = null) {
   const pBC = interpolateIsoPoint(tet[b], tet[c], isoValue);
   const pBD = interpolateIsoPoint(tet[b], tet[d], isoValue);
 
-  pushTri(positions, pAC, pBC, pAD, clipOptions);
-  pushTri(positions, pAD, pBC, pBD, clipOptions);
+  pushTri(positions, pAC, pBC, pAD, outwardRef, clipOptions);
+  pushTri(positions, pAD, pBC, pBD, outwardRef, clipOptions);
 }
 
 export function buildSphericalIsosurface({ field, metadata, coords, isoValue, requestedResolution, clipOptions = null, domain = null }, report = () => {}) {

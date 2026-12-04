@@ -25,7 +25,8 @@
 .mobile-layout #info-panel .panel-header-hint, .mobile-layout #info-resize-handle { display:none; }
 .mobile-layout #info-header { touch-action:auto; cursor:default; }
 .mobile-layout #info-collapse-button, .mobile-layout #info-warning-button { min-width:36px; min-height:36px; }
-.mobile-layout #axes-overlay { bottom:calc(66px + env(safe-area-inset-bottom)); left:8px; pointer-events:none; }
+.mobile-layout #axes-overlay { top:auto; right:auto; bottom:calc(66px + env(safe-area-inset-bottom)); left:8px; pointer-events:none; }
+.mobile-layout #earth-attribution { top:auto; left:8px; right:8px; bottom:calc(114px + env(safe-area-inset-bottom)); transform:none; max-width:none; }
 .mobile-layout #work-progress { top:auto; bottom:calc(68px + env(safe-area-inset-bottom)); z-index:90; }
 .mobile-layout #work-progress button { min-height:44px; }
 .mobile-layout .dataset-launcher { overflow-y:auto; align-items:start; padding-top:max(20px, env(safe-area-inset-top)); }

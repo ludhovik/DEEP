@@ -918,7 +918,8 @@ def compute_helicity(Ur: np.ndarray, Ut: np.ndarray, Up: np.ndarray, r: np.ndarr
 
     theta1 = np.asarray(theta, dtype=np.float64)[None, :, None]
     sin_theta = np.sin(theta1)
-    sin_safe = np.where(np.abs(sin_theta) < 1.0e-8, 1.0e-8, sin_theta)
+    sin_scale = max(1.0, float(np.max(np.abs(sin_theta))))
+    sin_safe = np.where(np.abs(sin_theta) > 1.0e-12 * sin_scale, sin_theta, np.nan)
 
     dtheta_up_sin = np.gradient(Up * sin_theta, np.asarray(theta, dtype=np.float64), axis=1, edge_order=2)
     dphi_ut = gradient_phi_periodic(Ut, phi)
@@ -933,6 +934,12 @@ def compute_helicity(Ur: np.ndarray, Ut: np.ndarray, Up: np.ndarray, r: np.ndarr
         omega_theta = ((dphi_ur / sin_safe) - dr_rup) / r_safe
         omega_phi = (dr_rut - dtheta_ur) / r_safe
         helicity = Ur * omega_r + Ut * omega_theta + Up * omega_phi
+
+    if helicity.shape[1] > 1:
+        if np.any(~np.isfinite(helicity[:, 0, :])):
+            helicity[:, 0, :] = np.where(np.isfinite(helicity[:, 0, :]), helicity[:, 0, :], helicity[:, 1, :])
+        if np.any(~np.isfinite(helicity[:, -1, :])):
+            helicity[:, -1, :] = np.where(np.isfinite(helicity[:, -1, :]), helicity[:, -1, :], helicity[:, -2, :])
 
     if np.any(center_mask):
         helicity[center_mask, :, :] = 0.0

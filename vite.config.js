@@ -18,21 +18,21 @@ function decodeBase64Url(value) {
   return Buffer.from(normalized + padding, "base64").toString("utf8");
 }
 
-function resolveLocalFilesystemPath(requested) {
+export function resolveLocalFilesystemPath(requested) {
   const raw = String(requested || "").trim();
   if (!raw) throw new Error("No local filesystem path was supplied.");
 
-  const isWindowsAbsolute = /^[A-Za-z]:[\\\\/]/.test(raw);
+  const isWindowsAbsolute = /^[A-Za-z]:[\\/]/.test(raw);
   if (process.platform === "win32") {
     if (!isWindowsAbsolute && !path.win32.isAbsolute(raw)) {
       throw new Error(`An absolute Windows path is required: ${raw}`);
     }
-    return path.win32.normalize(raw.replace(/\//g, "\\\\"));
+    return path.win32.normalize(raw.replace(/\//g, "\\"));
   }
 
   if (isWindowsAbsolute) {
     const drive = raw[0].toLowerCase();
-    const suffix = raw.slice(2).replace(/\\\\/g, "/").replace(/^\/+/, "");
+    const suffix = raw.slice(2).replace(/\\/g, "/").replace(/^\/+/, "");
     const candidates = [
       `/mnt/${drive}/${suffix}`,
       `/run/desktop/mnt/host/${drive}/${suffix}`,

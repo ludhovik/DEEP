@@ -1131,7 +1131,7 @@ such as:
 -180p,45t;180p
 ```
 
-rotates azimuth (`p`) and elevation (`t`) in degrees. Comma-separated commands
+rotates azimuth (`p`) and polar angle / colatitude (`t`) in degrees. Comma-separated commands
 run together within a stage; semicolon-separated stages run in order.
 
 ## Common converted-data contract

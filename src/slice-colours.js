@@ -17,6 +17,10 @@ export function setSliceColours(mesh, values, minimum, maximum, stops) {
   }
   const material = mesh.material;
   material.vertexColors = false;
+  const stopsKey = `slice-scalar-v1:${JSON.stringify(stops)}`;
+  if (!material.userData) material.userData = {};
+  if (material.userData.sliceStopsKey === stopsKey) return;
+  material.userData.sliceStopsKey = stopsKey;
   const uniforms = {
     sliceStops: { value: stops.map(([position]) => position) },
     sliceColours: { value: stops.map(([, rgb]) => new THREE.Vector3(...rgb.map(x => x / 255))) },
@@ -47,6 +51,6 @@ export function setSliceColours(mesh, values, minimum, maximum, stops) {
       "if (vSliceSample.y < 0.9999) discard;\ndiffuseColor.rgb = sliceColour(vSliceSample.x);");
   };
   // Colours and manual bounds can change while geometry is reused.
-  material.customProgramCacheKey = () => `slice-scalar-v1:${JSON.stringify(stops)}`;
+  material.customProgramCacheKey = () => stopsKey;
   material.needsUpdate = true;
 }

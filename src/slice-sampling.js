@@ -2,11 +2,22 @@
 // Supports nonuniform radial/Gauss grids and the periodic longitude seam.
 import { longitudeWeights } from "./longitude-average.js";
 
-// Only recognised smooth scalars and radial components have a unique value
-// at a pole. In particular ut/up and Bt/Bp have longitude-dependent bases.
+// Only recognised smooth scalars and radial/axial components have a unique value
+// at a pole. Tangential components (ut/up, Bt/Bp, us, vort_theta/phi/s, etc.)
+// have longitude-dependent bases and must remain false.
+const REGULAR_POLE_FIELDS = new Set([
+  "ur", "uz", "Br", "Bz", "EMFr", "EMFz", "Ir", "Iz",
+  "vort_r", "vort_z", "grad_rT", "grad_rC", "grad_zT", "grad_zC",
+  "T", "C", "Comp", "Tnom0", "Cnom0", "Compnom0",
+  "Tanomaly", "Canomaly", "T_anomaly", "C_anomaly",
+  "Uabs", "Babs", "EMFabs", "Iabs", "vort_abs",
+  "helicity", "N2", "P", "Phase", "advT", "advC",
+  "eta", "log10_eta", "q_CMB", "q_CMB_anomaly",
+]);
+
 export function regularPoleField(name = "") {
-  const base = name.replace(/_(?:phiavg|nom0|m0)$/, "");
-  return ["ur", "Br", "T", "C", "Comp", "Tanomaly", "Canomaly"].includes(base);
+  const base = String(name || "").replace(/_(?:phiavg|nom0|m0)$/, "");
+  return REGULAR_POLE_FIELDS.has(base);
 }
 
 function bracket(axis, value, first = 0, last = axis.length - 1) {

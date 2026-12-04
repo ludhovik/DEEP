@@ -959,8 +959,23 @@ def gradient_spat(A, r, tta, phi=[]):
     if len(phi)!=0:
         dA_dphi = np.zeros(A.shape)
         dA_dphi[:,:,1:-1] = (A[:,:,2:] - A[:,:,:-2]) / (PHI[:,:,2:] - PHI[:,:,:-2])
-        dA_dphi[:,:,0] = (-3*A[:,:,0] + 4*A[:,:,1] - A[:,:,2]) / (PHI[:,:,2] - PHI[:,:,0])
-        dA_dphi[:,:,-1] = (A[:,:,-3] - 4*A[:,:,-2] +3*A[:,:,-1]) / (PHI[:,:,-1] - PHI[:,:,-3])
+        phi_arr = np.asarray(phi, dtype=np.float64)
+        dphi_first = float(phi_arr[1] - phi_arr[0]) if phi_arr.size >= 2 else 0.0
+        dphi_last = float(phi_arr[-1] - phi_arr[-2]) if phi_arr.size >= 2 else 0.0
+        dphi_wrap = float((phi_arr[0] + 2.0 * np.pi) - phi_arr[-1]) if phi_arr.size >= 2 else 0.0
+        is_periodic_full = (
+            phi_arr.size >= 3
+            and dphi_first > 0.0
+            and dphi_last > 0.0
+            and dphi_wrap > 0.0
+            and abs(dphi_wrap - dphi_first) <= 0.5 * dphi_first + 1.0e-12
+        )
+        if is_periodic_full:
+            dA_dphi[:,:,0] = (A[:,:,1] - A[:,:,-1]) / (dphi_first + dphi_wrap)
+            dA_dphi[:,:,-1] = (A[:,:,0] - A[:,:,-2]) / (dphi_wrap + dphi_last)
+        else:
+            dA_dphi[:,:,0] = (-3*A[:,:,0] + 4*A[:,:,1] - A[:,:,2]) / (PHI[:,:,2] - PHI[:,:,0])
+            dA_dphi[:,:,-1] = (A[:,:,-3] - 4*A[:,:,-2] +3*A[:,:,-1]) / (PHI[:,:,-1] - PHI[:,:,-3])
 
         grad_phi = dA_dphi/(R*np.sin(TTA))
         return(grad_r, grad_tta, grad_phi)

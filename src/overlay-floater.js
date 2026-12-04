@@ -52,7 +52,7 @@ export function createOverlayFloater({ label, getSize, minimum, maximum, onChang
   box.title = `${label}: drag to move; drag the bottom-right corner to resize`;
   const handle = doc.createElement("div"); handle.className = "overlay-floater-resize";
   handle.setAttribute("aria-hidden", "true"); box.appendChild(handle); doc.body.appendChild(box);
-  let bounds = null, gesture = null;
+  let bounds = null, gesture = null, lastStyle = null;
   const stop = event => { event.preventDefault(); event.stopPropagation(); };
   const finish = event => {
     if (gesture && (event.pointerId === undefined || event.pointerId === gesture.id)) {
@@ -84,16 +84,21 @@ export function createOverlayFloater({ label, getSize, minimum, maximum, onChang
   });
   return {
     sync(layout, canvas, locked = false) {
-      box.hidden = !layout || locked;
-      if (box.hidden) { finish({}); return; }
+      const hidden = !layout || locked;
+      if (box.hidden !== hidden) box.hidden = hidden;
+      if (hidden) { if (gesture) finish({}); return; }
       const rect = canvas.getBoundingClientRect();
       const sx = rect.width / canvas.width, sy = rect.height / canvas.height;
       bounds = { left: (layout.x - layout.width / 2) * sx,
         top: (canvas.height - layout.y - layout.height / 2) * sy,
         width: layout.width * sx, height: layout.height * sy,
         viewportWidth: rect.width, viewportHeight: rect.height };
-      Object.assign(box.style, { left: `${rect.left + bounds.left}px`, top: `${rect.top + bounds.top}px`,
-        width: `${bounds.width}px`, height: `${bounds.height}px` });
+      const left = `${rect.left + bounds.left}px`, top = `${rect.top + bounds.top}px`;
+      const width = `${bounds.width}px`, height = `${bounds.height}px`;
+      if (!lastStyle || lastStyle.left !== left || lastStyle.top !== top || lastStyle.width !== width || lastStyle.height !== height) {
+        lastStyle = { left, top, width, height };
+        Object.assign(box.style, lastStyle);
+      }
     },
     dispose() { finish({}); box.remove(); },
   };

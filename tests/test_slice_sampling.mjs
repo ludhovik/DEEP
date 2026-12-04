@@ -120,3 +120,32 @@ test('slice material maps interpolated scalar values and retains unclipped value
   assert.notEqual(mesh.material.customProgramCacheKey(),oldKey);
   near(mesh.geometry.getAttribute('sliceSample').getX(1),1/3,1e-7);
 });
+
+test('regularPoleField recognises smooth scalars/radial/axial fields while excluding tangential components', () => {
+  for (const name of [
+    'T_anomaly', 'C_anomaly', 'Tnom0', 'Cnom0', 'Babs', 'Uabs',
+    'helicity', 'vort_r', 'vort_z', 'vort_abs', 'N2', 'N2_nom0',
+    'Ir', 'Iz', 'Iabs', 'EMFr', 'EMFz', 'EMFabs', 'grad_rT', 'grad_zT',
+    'log10_eta', 'eta', 'uz', 'Bz', 'q_CMB_anomaly',
+  ]) {
+    assert.equal(regularPoleField(name), true, `${name} should be regular at the poles`);
+  }
+  for (const name of [
+    'ut', 'up', 'us', 'Bt', 'Bp', 'EMFt', 'EMFp', 'It', 'Ip',
+    'vort_theta', 'vort_phi', 'vort_s', 'grad_thetaT', 'grad_phiT', 'dzup_phiavg',
+  ]) {
+    assert.equal(regularPoleField(name), false, `${name} must not average across the polar axis`);
+  }
+});
+
+test('setSliceColours skips redundant shader recompilation when colour stops are unchanged', () => {
+  const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ vertexColors: true }));
+  const stops = [[0, [0, 0, 255]], [1, [255, 0, 0]]];
+  setSliceColours(mesh, [0, 1], 0, 1, stops);
+  const firstCompile = mesh.material.onBeforeCompile;
+  const versionAfterFirst = mesh.material.version;
+  setSliceColours(mesh, [0.25, 0.75], 0, 1, stops);
+  assert.equal(mesh.material.onBeforeCompile, firstCompile);
+  assert.equal(mesh.material.version, versionAfterFirst);
+  near(mesh.geometry.getAttribute('sliceSample').getX(0), 0.25, 1e-7);
+});

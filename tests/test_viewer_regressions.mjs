@@ -22,6 +22,8 @@ import { readResponseWithProgress } from "../src/work-progress.js";
 import { simulationTimeLabel, TIME_BOX_POSITIONS } from "../src/simulation-time.js";
 import { captureGuiFolders, restoreGuiFolders, mergeNamedView, portableView, validateView, validCameraPose, ViewJournal } from "../src/view-workspace.js";
 import { sampleRadialSurface, surfaceRange } from "../src/mollweide.js";
+import { buildSphericalIsosurface } from "../src/isosurface-geometry.js";
+import { resolveLocalFilesystemPath } from "../vite.config.js";
 
 const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 function definition(name) {
@@ -3715,4 +3717,231 @@ test("Figshare file cancellation never starts a fallback, and two failed routes 
     return new Response(null, { status: 503 });
   };
   await assert.rejects(ctx.fetchFigshareFile(file, {}), /Direct file .*Failed to fetch; file proxy .*files\/123.*HTTP 503/);
+});
+
+test("Vite WSL Windows path resolver converts single backslashes cleanly", () => {
+  if (process.platform === "win32") return;
+  assert.throws(
+    () => resolveLocalFilesystemPath("C:\\Users\\alice\\Desktop\\public\\metadata.json"),
+    /enter \/mnt\/c\/Users\/alice\/Desktop\/public\/metadata\.json instead/
+  );
+});
+
+test("spherical isosurface has coherent outward normals, skips NaN tetrahedra, and respects between-meridians side", () => {
+  const nr = 5, nt = 6, np = 8;
+  const r = [0.2, 0.4, 0.6, 0.8, 1.0];
+  const theta = Array.from({ length: nt }, (_, i) => ((i + 0.5) * Math.PI) / nt);
+  const phi = Array.from({ length: np }, (_, i) => (i * 2 * Math.PI) / np);
+  const coords = { r, theta, phi };
+  const metadata = { nr, ntheta: nt, nphi: np };
+
+  // Sphere f = 1 - r at iso = 0.3 -> outward normals must point strictly along +r.
+  const sphereField = new Float32Array(nr * nt * np);
+  for (let ir = 0; ir < nr; ir++) {
+    for (let it = 0; it < nt; it++) {
+      for (let ip = 0; ip < np; ip++) sphereField[(ir * nt + it) * np + ip] = 1 - r[ir];
+    }
+  }
+  const full = buildSphericalIsosurface({ field: sphereField, metadata, coords, isoValue: 0.3, requestedResolution: 12 });
+  const pos = full.getAttribute("position");
+  const norm = full.getAttribute("normal");
+  assert.ok(pos.count > 0);
+  let inward = 0;
+  for (let i = 0; i < pos.count; i += 3) {
+    const cx = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
+    const cy = (pos.getY(i) + pos.getY(i + 1) + pos.getY(i + 2)) / 3;
+    const cz = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
+    const dot = cx * norm.getX(i) + cy * norm.getY(i) + cz * norm.getZ(i);
+    if (dot <= 0) inward++;
+  }
+  assert.equal(inward, 0, "All sphere isosurface triangles must have outward normals");
+
+  // NaN inner core adjacent to constant 1.0 shell must produce zero spurious triangles at iso = 0.5.
+  const nanField = new Float32Array(nr * nt * np).fill(1.0);
+  for (let ir = 0; ir < 2; ir++) {
+    for (let it = 0; it < nt; it++) {
+      for (let ip = 0; ip < np; ip++) nanField[(ir * nt + it) * np + ip] = NaN;
+    }
+  }
+  const nanGeom = buildSphericalIsosurface({ field: nanField, metadata, coords, isoValue: 0.5, requestedResolution: 12 });
+  assert.equal(nanGeom.getAttribute("position").count, 0);
+
+  // between-meridians-behind must flip kept region when side switches between positive and negative.
+  const baseClip = { enabled: true, mode: "between-meridians-behind", hasTwoPlanes: true, phiA: 0, phiB: Math.PI / 2 };
+  const posSide = buildSphericalIsosurface({ field: sphereField, metadata, coords, isoValue: 0.3, requestedResolution: 12, clipOptions: { ...baseClip, side: "positive" } });
+  const negSide = buildSphericalIsosurface({ field: sphereField, metadata, coords, isoValue: 0.3, requestedResolution: 12, clipOptions: { ...baseClip, side: "negative" } });
+  assert.ok(posSide.getAttribute("position").count > 0);
+  assert.ok(negSide.getAttribute("position").count > 0);
+  assert.notEqual(posSide.getAttribute("position").count, negSide.getAttribute("position").count);
+  assert.equal(posSide.getAttribute("position").count + negSide.getAttribute("position").count, pos.count);
+});
+
+test("getActiveIsoClipOptions stays active when isoClipWithMeridian is enabled even if cmbClipMode is none", () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  vm.runInContext(definition("getActiveIsoClipOptions"), ctx);
+  Object.assign(ctx.params, {
+    isoClipWithMeridian: true,
+    showMeridian: true,
+    showMeridian2: false,
+    cmbClipMode: "none",
+    meridianPhiDeg: 45,
+    cmbRearSide: "positive",
+  });
+  const clip = ctx.getActiveIsoClipOptions();
+  assert.equal(clip.enabled, true);
+  assert.equal(clip.mode, "rear-half");
+  assert.ok(Math.abs(clip.phi0 - Math.PI / 4) < 1e-12);
+});
+
+test("shell and exterior field lines share one combined strength range matching the colourbar", async () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  ctx.Line2 = Line2;
+  ctx.LineGeometry = LineGeometry;
+  ctx.LineMaterial = LineMaterial;
+  ctx.renderer = { getSize: () => new RealTHREE.Vector2(800, 600) };
+  ctx.metadata.field_lines = { mode: "both", shell: "shell.json", exterior: "ext.json" };
+  ctx.params.fieldLineDisplay = "both";
+  ctx.params.lineRenderMode = "lines";
+  ctx.params.lineColourMode = "strength";
+  ctx.params.lineScale = "minmax";
+  ctx.params.lineValueTransform = "linear";
+  ctx.params.lineStride = 1;
+  ctx.params.lineSeparateStrides = false;
+  ctx.getColourStops = () => [[0, [0, 0, 255]], [1, [255, 0, 0]]];
+  ctx.loadLinesForMode = async mode => mode === "shell"
+    ? [{ points: [[0, 0, 0.5], [0, 0, 0.9]], strength: [10, 100], polarity: 1 }]
+    : [{ points: [[0, 0, 1.0], [0, 0, 1.5]], strength: [1, 10], polarity: 1 }];
+  for (const name of ["strengthRangeFromLines", "getFieldLineRange", "transformFieldLineStrength", "getFieldLineVertexColor",
+    "makeLineMaterial", "colourMap", "interpolateStops", "makeFieldLineGroup"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  const entry = await ctx.buildFieldLineObjectCacheEntry();
+  assert.deepEqual(Array.from(entry.strengthRange), [1, 100]);
+  assert.deepEqual(Array.from(entry.groups.shell.userData.strengthRange), [1, 100]);
+  assert.deepEqual(Array.from(entry.groups.exterior.userData.strengthRange), [1, 100]);
+  // Strength 10 is vertex 0 of shell and vertex 1 of exterior -> must receive identical RGB colour.
+  const shellStart = entry.groups.shell.children[0].geometry.getAttribute("instanceColorStart");
+  const extEnd = entry.groups.exterior.children[0].geometry.getAttribute("instanceColorEnd");
+  assert.ok(Math.abs(shellStart.getX(0) - extEnd.getX(0)) < 1e-6);
+  assert.ok(Math.abs(shellStart.getY(0) - extEnd.getY(0)) < 1e-6);
+  assert.ok(Math.abs(shellStart.getZ(0) - extEnd.getZ(0)) < 1e-6);
+});
+
+test("radialSurfaceSampling stays inside field domain with NaN core and colourMap guards NaN", () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  ctx.metadata = { nr: 4, ntheta: 2, nphi: 2, r_inner: 0, r_outer: 1, r_icb: 0.5, has_inner_core: true,
+    fields: { T: "T.f32" }, field_domains: { T: { r_min: 0.5, r_max: 1 } } };
+  ctx.coords = { r: [0, 0.25, 0.5, 1.0], theta: [0.5, 2.5], phi: [0, Math.PI] };
+  for (const name of ["idx", "radiusAtIndex", "radialSurfaceSampling", "radialSurfaceValue",
+    "colourMap", "getColourStops", "interpolateStops"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  const field = new Float32Array(16).fill(42);
+  field.fill(NaN, 0, 8); // NaN inside solid inner core (ir=0, ir=1)
+  Object.defineProperty(field, "viewerDomain", { value: { r_min: 0.5, r_max: 1, magnetic: false } });
+  ctx.params.radialSurfaceRadiusRo = 0.1; // Below fluid inner boundary -> clamps to r=0.5 (ir=2)
+  const sample = ctx.radialSurfaceSampling(field);
+  assert.equal(sample.i0, 2);
+  assert.equal(ctx.radialSurfaceValue(field, sample, 0, 0), 42);
+  const nanColor = ctx.colourMap(NaN, -1, 1, "blue-white-red");
+  assert.equal(nanColor.getHex(), 0x808080);
+});
+
+test("Mollweide map respects magneticVolumeDomain when sampling magnetic fields", async () => {
+  const { ctx, maps } = mapViewer();
+  ctx.metadata = { nr: 4, ntheta: 3, nphi: 4, r_inner: 0, r_outer: 1, r_icb: 0.5, has_inner_core: true,
+    fields: { Br: "Br.f32" }, field_domains: { Br: { r_min: 0, r_max: 1 } } };
+  ctx.coords = { r: [0, 0.25, 0.5, 1.0], theta: [0.4, 1.5, 2.7], phi: [0, 1.5, 3.0, 4.5] };
+  ctx.loadField = async () => {
+    const arr = new Float32Array(4 * 3 * 4);
+    for (let ir = 0; ir < 4; ir++) arr.fill(ir + 1, ir * 12, (ir + 1) * 12);
+    Object.defineProperty(arr, "viewerDomain", { value: { r_min: 0, r_max: 1, magnetic: true } });
+    return arr;
+  };
+  ctx.params.mollweideField = "Br";
+  ctx.params.mollweideRadius = 0.25;
+  ctx.params.magneticVolumeDomain = "fluid";
+  await ctx.rebuildMollweide();
+  assert.match(maps[0].title, /r\/ro = 0\.5 \(clamped to field domain\)/);
+  assert.equal(maps[0].values[0], 3);
+  ctx.params.magneticVolumeDomain = "inner-core";
+  await ctx.rebuildMollweide();
+  assert.match(maps[1].title, /r\/ro = 0\.25/);
+  assert.equal(maps[1].values[0], 2);
+});
+
+test("applyVideoCameraAtFraction keeps camera.up unit-length and orthogonal at both poles", () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  ctx.camera = new RealTHREE.PerspectiveCamera(45, 1.5, 0.01, 100);
+  ctx.videoState = {
+    mode: "custom",
+    target: new RealTHREE.Vector3(0, 0, 0),
+    radius: 3,
+    startAngle: 0.4,
+    polarAngle: 0,
+    customSegments: [],
+    customTotalDegrees: 0,
+  };
+  vm.runInContext(definition("cameraPositionFromRawSpherical") + "\n" + definition("applyVideoCameraAtFraction"), ctx);
+  for (const polar of [0, Math.PI / 4, Math.PI / 2, Math.PI, 1.25 * Math.PI]) {
+    ctx.getVideoCameraAnglesAtFraction = () => ({ azimuth: 0.4, polar });
+    ctx.applyVideoCameraAtFraction(0.5);
+    const dir = ctx.camera.position.clone().sub(ctx.videoState.target).normalize();
+    assert.ok(Math.abs(ctx.camera.up.length() - 1) < 1e-12);
+    assert.ok(Math.abs(dir.dot(ctx.camera.up)) < 1e-12, `up must be orthogonal at polar=${polar}`);
+    assert.ok(ctx.camera.matrixWorld.elements.every(Number.isFinite));
+  }
+});
+
+test("slice and gap filler materials enable polygonOffset to prevent coplanar CMB z-fighting", () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  ctx.metadata = { nr: 3, ntheta: 3, nphi: 4, r_inner: 0.35, r_outer: 1, fields: { T: "T.f32" } };
+  ctx.coords = { r: [0.35, 0.7, 1.0], theta: [0.4, 1.5, 2.7], phi: [0, 1.5, 3.0, 4.5] };
+  ctx.colourMap = () => new RealTHREE.Color(1, 0, 0);
+  ctx.getColourStops = () => [[0, [0, 0, 255]], [1, [255, 0, 0]]];
+  for (const name of ["idx", "radiusAtIndex", "thetaAtIndex", "phiAtIndex", "makeGapFillerMaterial",
+    "makeHorizontalSliceMesh", "makeMeridionalSliceMesh"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  const field = new Float32Array(3 * 3 * 4).fill(0.5);
+  const eq = ctx.makeHorizontalSliceMesh(field, 0, 1, 0, 1, "blue-white-red");
+  const mer = ctx.makeMeridionalSliceMesh(field, 0, 1, 0, 1, "blue-white-red", "right");
+  const gap = ctx.makeGapFillerMaterial(1);
+  assert.equal(eq.material.polygonOffset, true);
+  assert.equal(mer.material.polygonOffset, true);
+  assert.equal(gap.polygonOffset, true);
+});
+
+test("rebuildMeridian reuses split meridian geometry on frame updates when phiDeg is unchanged", async () => {
+  const ctx = viewer();
+  ctx.THREE = RealTHREE;
+  ctx.metadata = { nr: 3, ntheta: 3, nphi: 4, r_inner: 0.35, r_outer: 1, fields: { T: "T.f32" } };
+  ctx.coords = { r: [0.35, 0.7, 1.0], theta: [0.4, 1.5, 2.7], phi: [0, 1.5, 3.0, 4.5] };
+  ctx.colourMap = () => new RealTHREE.Color(1, 0, 0);
+  ctx.getColourStops = () => [[0, [0, 0, 255]], [1, [255, 0, 0]]];
+  ctx.meridianRange = () => [0, 1];
+  let value = 0.25;
+  ctx.loadField = async name => {
+    const arr = new Float32Array(3 * 3 * 4).fill(value);
+    return ctx.fieldViewForSource(arr, ctx.resolveFieldSource(name));
+  };
+  for (const name of ["idx", "radiusAtIndex", "thetaAtIndex", "phiAtIndex",
+    "makeMeridionalSliceMesh", "makeSplitMeridionalSliceGroup",
+    "updateMeshColourBuffer", "updateSampledMeshColours", "rebuildMeridian"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  ctx.params.showMeridian = true;
+  ctx.params.meridianField = "T";
+  ctx.params.meridianPhiDeg = 30;
+  await ctx.rebuildMeridian({ reuseGeometry: false });
+  const originalGroup = ctx.meridianMesh;
+  assert.ok(originalGroup);
+  value = 0.75;
+  await ctx.rebuildMeridian({ reuseGeometry: true });
+  assert.equal(ctx.meridianMesh, originalGroup, "split meridian mesh group should be reused without rebuilding geometry");
 });

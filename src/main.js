@@ -111,11 +111,12 @@ async function prepareTubeLinesInBackground(selected, context) {
     radius: Number(context.metadata.r_outer), limitBytes }, "Preparing magnetic tubes");
 }
 
-async function buildTubeGeometriesInBackground(lines, selected, context, tubeReference) {
+async function buildTubeGeometriesInBackground(lines, selected, context, tubeReference, sharedRange = null) {
   const radius = Number(context.metadata.r_outer), settings = context.params;
   const controller = new AbortController(), parentSignal = datasetRequestSignal;
   const progress = workProgress.begin("Preparing tube colours", () => controller.abort());
-  const [vmin, vmax] = withCapturedRenderContext(context, () => getFieldLineRange(lines));
+  const [vmin, vmax] = Array.isArray(sharedRange) && sharedRange.length === 2
+    ? sharedRange : withCapturedRenderContext(context, () => getFieldLineRange(lines));
   const payload = [];
   let lastYield = performance.now();
   try {
@@ -604,7 +605,7 @@ const params = {
   mollweideField: "Br",
   mollweideRadius: 1,
   mollweideLongitude: 0,
-  mollweidePosition: "bottom-left",
+  mollweidePosition: "bottom-right",
   mollweideX: .5,
   mollweideY: .5,
   mollweideWidth: 0.36,
@@ -726,6 +727,7 @@ const videoState = {
   customDescription: "",
   target: new THREE.Vector3(),
   startPosition: new THREE.Vector3(),
+  startUp: new THREE.Vector3(0, 0, 1),
   previousRendererSize: new THREE.Vector2(),
   previousPixelRatio: 1,
   previousAspect: 1,
@@ -1663,7 +1665,7 @@ function getActiveIsoClipOptions() {
       : Number(params.isoClipOffsetMeridian1 || 0.0);
 
   let isoClip = { enabled: false };
-  if (anyMeridianShown && params.cmbClipMode !== "none") {
+  if (anyMeridianShown) {
     if (params.cmbClipMode === "between-meridians-behind" && mer1Shown && mer2Shown) {
       isoClip = {
         enabled: true,
@@ -1868,7 +1870,9 @@ function makeEarthFieldSurfaceMeshOnGrid(fieldObject, radius, opacity, vmin, vma
     for (let ip = 0; ip < np; ip++) {
       const ip1 = (ip + 1) % np;
       const thetaMid = 0.5 * (thetaAtIndex(it) + thetaAtIndex(it + 1));
-      const phiMid = phiAtIndex(ip);
+      const phi0 = phiAtIndex(ip);
+      const phi1 = ip + 1 < np ? phiAtIndex(ip + 1) : phiAtIndex(0) + 2.0 * Math.PI;
+      const phiMid = 0.5 * (phi0 + phi1);
       if (!shouldKeepSurfaceCellForClip(thetaMid, phiMid, clipOptions)) continue;
       const a = it * np + ip;
       const b = it * np + ip1;
@@ -1949,7 +1953,7 @@ async function updateEarthSurface(options = {}) {
     if (earthMesh) earthMesh.visible = false;
     if (attribution) attribution.style.display = "none";
     hideColourbarForSlot("earth");
-    await rebuildGapFillers();
+    if (!options.skipAncillary) await rebuildGapFillers();
     return;
   }
 
@@ -2043,7 +2047,7 @@ async function updateEarthSurface(options = {}) {
       updateSurfaceAttribution(body);
     }
 
-    await rebuildGapFillers();
+    if (!options.skipAncillary) await rebuildGapFillers();
   } catch (err) {
     if (!renderRequestIsCurrent(request)) return;
     console.warn("Could not update outer surface", err);
@@ -2966,6 +2970,15 @@ function roundedCacheNumber(value) {
 function getIsosurfaceObjectCacheKey(basePath = dataBasePath) {
   const source = resolveFieldSource(params.isoField);
   const clip = withFieldGrid({ viewerSource: source }, () => getActiveIsoClipOptions());
+  const axisFingerprint = (arr) => {
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    let sum = 0;
+    for (let i = 0; i < arr.length; i++) sum += (i + 1) * Number(arr[i]);
+    return [arr.length, arr[0], arr[arr.length - 1], Number(sum.toPrecision(12))];
+  };
+  const coordsKey = source.coords
+    ? [axisFingerprint(source.coords.r), axisFingerprint(source.coords.theta), axisFingerprint(source.coords.phi)]
+    : null;
   return JSON.stringify({
     basePath: String(basePath),
     field: params.isoField,
@@ -2981,7 +2994,7 @@ function getIsosurfaceObjectCacheKey(basePath = dataBasePath) {
       Number(source.meta?.ntheta),
       Number(source.meta?.nphi),
     ],
-    coordinates: source.coords,
+    coordinates: coordsKey,
     magneticVolumeDomain: params.magneticVolumeDomain,
     fieldDomain: source.meta?.field_domains?.[source.rawName],
   });
@@ -3103,6 +3116,7 @@ async function buildFieldLineObjectCacheEntry(context = captureRenderContext()) 
 
   const groups = {};
   let allLoadedLines = [];
+  let sharedRange = null;
 
   try {
     const linesByMode = {};
@@ -3126,8 +3140,11 @@ async function buildFieldLineObjectCacheEntry(context = captureRenderContext()) 
     let tubeDetail = null;
     const originalPointCounts = Object.fromEntries(Object.entries(selected).map(([mode, lines]) =>
       [mode, lines.reduce((sum, line) => sum + (line.points?.length || 0), 0)]));
+    const allModeLines = Object.values(linesByMode).flat();
+    sharedRange = allModeLines.length > 0
+      ? withCapturedRenderContext(context, () => getFieldLineRange(allModeLines)) : null;
     const tubeReference = Number(context.params.lineTubeReference) > 0
-      ? Number(context.params.lineTubeReference) : peakLineStrength(Object.values(linesByMode).flat()) || 1;
+      ? Number(context.params.lineTubeReference) : peakLineStrength(allModeLines) || 1;
     if (context.params.lineRenderMode === "b2-tubes") {
       tubeDetail = await prepareTubeLinesInBackground(selected, context);
       selected = tubeDetail.selected;
@@ -3135,11 +3152,11 @@ async function buildFieldLineObjectCacheEntry(context = captureRenderContext()) 
     }
     for (const [mode, lines] of Object.entries(linesByMode)) {
       const geometries = context.params.lineRenderMode === "b2-tubes"
-        ? await buildTubeGeometriesInBackground(lines, selected[mode], context, tubeReference) : null;
+        ? await buildTubeGeometriesInBackground(lines, selected[mode], context, tubeReference, sharedRange) : null;
       let group;
       try {
         checkTubeGeometryBudget(context.params.lineRenderMode === "b2-tubes" ? tubeDetail.bytes : 0, context.params);
-        group = withCapturedRenderContext(context, () => makeFieldLineGroup(lines, mode, selected[mode], tubeReference, geometries));
+        group = withCapturedRenderContext(context, () => makeFieldLineGroup(lines, mode, selected[mode], tubeReference, geometries, sharedRange));
       } catch (error) {
         geometries?.forEach(geometry => geometry?.dispose());
         throw error;
@@ -3161,8 +3178,7 @@ async function buildFieldLineObjectCacheEntry(context = captureRenderContext()) 
 
   return {
     groups,
-    strengthRange: allLoadedLines.length > 0
-      ? withCapturedRenderContext(context, () => getFieldLineRange(allLoadedLines)) : null,
+    strengthRange: allLoadedLines.length > 0 ? sharedRange : null,
     bytes: Object.values(groups).reduce((sum, group) => sum + object3DMemoryBytes(group), 0),
     last: ++cacheAccessCounter,
   };
@@ -4326,16 +4342,18 @@ function radialSurfaceSamplingOnGrid(field = null) {
   }
 
   const domain = field ? fieldDisplayDomain(field) : null;
+  const start = domain ? Math.max(0, Math.min(nr - 1, domain.start)) : 0;
+  const end = domain ? Math.max(start, Math.min(nr - 1, domain.end)) : nr - 1;
   const rMin = domain ? domain.rMin : Math.min(...finiteRadii);
   const rMax = domain ? domain.rMax : Math.max(...finiteRadii);
   const radius = clamp(requestedRadius, rMin, rMax);
   const clampedRadius = Math.abs(radius - requestedRadius) > 1.0e-12 * Math.max(1.0, Math.abs(rMax));
 
-  if (nr === 1) {
-    return { i0: 0, i1: 0, weight: 0.0, requestedRadius, radius: radii[0], clamped: clampedRadius };
+  if (nr === 1 || start === end) {
+    return { i0: start, i1: start, weight: 0.0, requestedRadius, radius: radii[start], clamped: clampedRadius };
   }
 
-  for (let ir = 0; ir < nr - 1; ir++) {
+  for (let ir = start; ir < end; ir++) {
     const ra = radii[ir];
     const rb = radii[ir + 1];
     if (!Number.isFinite(ra) || !Number.isFinite(rb)) continue;
@@ -4346,9 +4364,9 @@ function radialSurfaceSamplingOnGrid(field = null) {
     }
   }
 
-  let nearest = 0;
+  let nearest = start;
   let nearestDistance = Infinity;
-  for (let ir = 0; ir < nr; ir++) {
+  for (let ir = start; ir <= end; ir++) {
     const distance = Math.abs(radii[ir] - radius);
     if (distance < nearestDistance) {
       nearest = ir;
@@ -4359,8 +4377,9 @@ function radialSurfaceSamplingOnGrid(field = null) {
 }
 
 function radialSurfaceValue(field, sampling, it, ip) {
+  if (sampling.i1 === sampling.i0 || sampling.weight <= 0.0) return field[idx(sampling.i0, it, ip)];
+  if (sampling.weight >= 1.0) return field[idx(sampling.i1, it, ip)];
   const value0 = field[idx(sampling.i0, it, ip)];
-  if (sampling.i1 === sampling.i0 || sampling.weight <= 0.0) return value0;
   const value1 = field[idx(sampling.i1, it, ip)];
   return value0 + sampling.weight * (value1 - value0);
 }
@@ -6145,6 +6164,7 @@ function interpolateStops(t, stops) {
 }
 
 function colourMap(value, vmin, vmax, scheme = "blue-white-red") {
+  if (!Number.isFinite(value)) return new THREE.Color(0x808080);
   const t = clamp((value - vmin) / (vmax - vmin || 1.0), 0.0, 1.0);
   const stops = getColourStops(scheme);
   const rgb = interpolateStops(t, stops);
@@ -6320,7 +6340,9 @@ function makeCmbSurfaceMeshOnGrid(fieldObject, radiusIndex, opacity, vmin, vmax,
       const ip1 = (ip + 1) % np;
 
       const thetaMid = 0.5 * (thetaAtIndex(it) + thetaAtIndex(it + 1));
-      const phiMid = phiAtIndex(ip);
+      const phi0 = phiAtIndex(ip);
+      const phi1 = ip + 1 < np ? phiAtIndex(ip + 1) : phiAtIndex(0) + 2.0 * Math.PI;
+      const phiMid = 0.5 * (phi0 + phi1);
       if (!shouldKeepSurfaceCellForClip(thetaMid, phiMid, clipOptions)) continue;
 
       const a = it * np + ip;
@@ -6429,8 +6451,21 @@ function horizontalSliceRawRange(field, z) {
 
 function makeGapFillerMaterial(opacity) {
   const material = params.sliceGapFillerLighting
-    ? new THREE.MeshPhongMaterial({ color: params.sliceGapFillerColor, side: THREE.DoubleSide, shininess: 4 })
-    : new THREE.MeshBasicMaterial({ color: params.sliceGapFillerColor, side: THREE.DoubleSide });
+    ? new THREE.MeshPhongMaterial({
+        color: params.sliceGapFillerColor,
+        side: THREE.DoubleSide,
+        shininess: 4,
+        polygonOffset: true,
+        polygonOffsetFactor: 2,
+        polygonOffsetUnits: 2,
+      })
+    : new THREE.MeshBasicMaterial({
+        color: params.sliceGapFillerColor,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 2,
+        polygonOffsetUnits: 2,
+      });
   applyOpacityAndDepth(material, opacity);
   return material;
 }
@@ -6631,6 +6666,9 @@ function makeHorizontalSliceMeshOnGrid(field, z, opacity, vmin, vmax, colormap) 
   const material = new THREE.MeshBasicMaterial({
     vertexColors: true,
     side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
   });
   applyOpacityAndDepth(material, opacity);
 
@@ -6748,6 +6786,9 @@ function makeMeridionalSliceMeshOnGrid(field, phiDeg, opacity, vmin, vmax, color
   const material = new THREE.MeshBasicMaterial({
     vertexColors: true,
     side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
   });
   applyOpacityAndDepth(material, opacity);
 
@@ -6971,7 +7012,7 @@ async function rebuildCMB(options = {}) {
     cmbMesh.visible = params.showCMB;
     datasetGroup.add(cmbMesh);
     setColourbarForSlot("cmb", params.cmbField, vmin, vmax);
-    await updateEarthSurface();
+    if (!options.skipAncillary) await updateEarthSurface();
   }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`${displayBoundaryName("cmb")}:${params.cmbField}`);
@@ -7075,7 +7116,7 @@ async function rebuildEquator(options = {}) {
     equatorMesh.visible = params.showEquator;
     datasetGroup.add(equatorMesh);
     setColourbarForSlot("equator", params.equatorField, vmin, vmax);
-    await rebuildGapFillers();
+    if (!options.skipAncillary) await rebuildGapFillers();
   }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Equator:${params.equatorField}`);
@@ -7103,7 +7144,7 @@ async function rebuildEquator2(options = {}) {
     equator2Mesh.visible = params.showEquator2;
     datasetGroup.add(equator2Mesh);
     setColourbarForSlot("equator2", params.equator2Field, vmin, vmax);
-    await rebuildGapFillers();
+    if (!options.skipAncillary) await rebuildGapFillers();
   }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Equator2:${params.equator2Field}`);
@@ -7115,6 +7156,7 @@ async function rebuildMeridian(options = {}) {
   // this afterwards makes a field/colour change invalidate its own rebuild.
   syncLinkedMeridianSide("meridian");
   const request = beginRenderRequest("meridian");
+  const reuseGeometry = Boolean(options.reuseGeometry);
   const independent = meridianSidesAreIndependent("meridian");
   const loaded = await loadForRender(request, async () => {
     const rightField = await loadMeridianDisplayField("meridian", request.context);
@@ -7129,18 +7171,37 @@ async function rebuildMeridian(options = {}) {
   const [leftMin, leftMax] = independent
     ? meridianHalfRange(leftField, params.meridianPhiDeg, "left", "meridianLeft")
     : [rightMin, rightMax];
-  const replacement = makeSplitMeridionalSliceGroup(rightField, leftField, params.meridianPhiDeg, {
-    right: { opacity: params.meridianOpacity, vmin: rightMin, vmax: rightMax, colormap: params.meridianColormap },
-    left: { opacity: params.meridianLeftOpacity, vmin: leftMin, vmax: leftMax, colormap: params.meridianLeftColormap },
-  });
-  disposeObject(meridianMesh);
-  meridianMesh = replacement;
-  meridianMesh.visible = params.showMeridian;
-  datasetGroup.add(meridianMesh);
-  setColourbarForSlot("meridian", meridianDisplayLabel("meridian"), rightMin, rightMax);
-  setColourbarForSlot("meridianLeft", meridianDisplayLabel("meridianLeft"), leftMin, leftMax);
-  if (!independent) hideColourbarForSlot("meridianLeft");
-  await rebuildGapFillers();
+  const topologyMatches = reuseGeometry
+    && typeof updateSampledMeshColours === "function"
+    && meridianMesh?.userData?.viewerTopology?.kind === "split-meridian"
+    && Math.abs(Number(meridianMesh.userData.viewerTopology.phiDeg) - params.meridianPhiDeg) < 1.0e-12;
+  const rightChild = topologyMatches ? meridianMesh.children?.find((c) => c.userData?.meridianSide === "right") : null;
+  const leftChild = topologyMatches ? meridianMesh.children?.find((c) => c.userData?.meridianSide === "left") : null;
+  if (
+    rightChild && leftChild
+    && updateSampledMeshColours(rightChild, rightField, "meridian", rightMin, rightMax, params.meridianColormap)
+    && updateSampledMeshColours(leftChild, leftField, "meridian", leftMin, leftMax, params.meridianLeftColormap)
+  ) {
+    meridianMesh.visible = params.showMeridian;
+    applyOpacityAndDepth(rightChild.material, params.meridianOpacity);
+    applyOpacityAndDepth(leftChild.material, params.meridianLeftOpacity);
+    setColourbarForSlot("meridian", meridianDisplayLabel("meridian"), rightMin, rightMax);
+    setColourbarForSlot("meridianLeft", meridianDisplayLabel("meridianLeft"), leftMin, leftMax);
+    if (!independent) hideColourbarForSlot("meridianLeft");
+  } else {
+    const replacement = makeSplitMeridionalSliceGroup(rightField, leftField, params.meridianPhiDeg, {
+      right: { opacity: params.meridianOpacity, vmin: rightMin, vmax: rightMax, colormap: params.meridianColormap },
+      left: { opacity: params.meridianLeftOpacity, vmin: leftMin, vmax: leftMax, colormap: params.meridianLeftColormap },
+    });
+    disposeObject(meridianMesh);
+    meridianMesh = replacement;
+    meridianMesh.visible = params.showMeridian;
+    datasetGroup.add(meridianMesh);
+    setColourbarForSlot("meridian", meridianDisplayLabel("meridian"), rightMin, rightMax);
+    setColourbarForSlot("meridianLeft", meridianDisplayLabel("meridianLeft"), leftMin, leftMax);
+    if (!independent) hideColourbarForSlot("meridianLeft");
+    if (!options.skipAncillary) await rebuildGapFillers();
+  }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Meridian:${meridianFieldSummary("meridian")}`);
 }
@@ -7149,6 +7210,7 @@ async function rebuildMeridian2(options = {}) {
   if (metadata.surface_only && getVolumeFieldNames().length === 0) return;
   syncLinkedMeridianSide("meridian2");
   const request = beginRenderRequest("meridian2");
+  const reuseGeometry = Boolean(options.reuseGeometry);
   const independent = meridianSidesAreIndependent("meridian2");
   const loaded = await loadForRender(request, async () => {
     const rightField = await loadMeridianDisplayField("meridian2", request.context);
@@ -7163,18 +7225,37 @@ async function rebuildMeridian2(options = {}) {
   const [leftMin, leftMax] = independent
     ? meridianHalfRange(leftField, params.meridian2PhiDeg, "left", "meridian2Left")
     : [rightMin, rightMax];
-  const replacement = makeSplitMeridionalSliceGroup(rightField, leftField, params.meridian2PhiDeg, {
-    right: { opacity: params.meridian2Opacity, vmin: rightMin, vmax: rightMax, colormap: params.meridian2Colormap },
-    left: { opacity: params.meridian2LeftOpacity, vmin: leftMin, vmax: leftMax, colormap: params.meridian2LeftColormap },
-  });
-  disposeObject(meridian2Mesh);
-  meridian2Mesh = replacement;
-  meridian2Mesh.visible = params.showMeridian2;
-  datasetGroup.add(meridian2Mesh);
-  setColourbarForSlot("meridian2", meridianDisplayLabel("meridian2"), rightMin, rightMax);
-  setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax);
-  if (!independent) hideColourbarForSlot("meridian2Left");
-  await rebuildGapFillers();
+  const topologyMatches = reuseGeometry
+    && typeof updateSampledMeshColours === "function"
+    && meridian2Mesh?.userData?.viewerTopology?.kind === "split-meridian"
+    && Math.abs(Number(meridian2Mesh.userData.viewerTopology.phiDeg) - params.meridian2PhiDeg) < 1.0e-12;
+  const rightChild = topologyMatches ? meridian2Mesh.children?.find((c) => c.userData?.meridianSide === "right") : null;
+  const leftChild = topologyMatches ? meridian2Mesh.children?.find((c) => c.userData?.meridianSide === "left") : null;
+  if (
+    rightChild && leftChild
+    && updateSampledMeshColours(rightChild, rightField, "meridian", rightMin, rightMax, params.meridian2Colormap)
+    && updateSampledMeshColours(leftChild, leftField, "meridian", leftMin, leftMax, params.meridian2LeftColormap)
+  ) {
+    meridian2Mesh.visible = params.showMeridian2;
+    applyOpacityAndDepth(rightChild.material, params.meridian2Opacity);
+    applyOpacityAndDepth(leftChild.material, params.meridian2LeftOpacity);
+    setColourbarForSlot("meridian2", meridianDisplayLabel("meridian2"), rightMin, rightMax);
+    setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax);
+    if (!independent) hideColourbarForSlot("meridian2Left");
+  } else {
+    const replacement = makeSplitMeridionalSliceGroup(rightField, leftField, params.meridian2PhiDeg, {
+      right: { opacity: params.meridian2Opacity, vmin: rightMin, vmax: rightMax, colormap: params.meridian2Colormap },
+      left: { opacity: params.meridian2LeftOpacity, vmin: leftMin, vmax: leftMax, colormap: params.meridian2LeftColormap },
+    });
+    disposeObject(meridian2Mesh);
+    meridian2Mesh = replacement;
+    meridian2Mesh.visible = params.showMeridian2;
+    datasetGroup.add(meridian2Mesh);
+    setColourbarForSlot("meridian2", meridianDisplayLabel("meridian2"), rightMin, rightMax);
+    setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax);
+    if (!independent) hideColourbarForSlot("meridian2Left");
+    if (!options.skipAncillary) await rebuildGapFillers();
+  }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Meridian2:${meridianFieldSummary("meridian2")}`);
 }
@@ -7250,9 +7331,18 @@ async function ensureMollweideCacheEntry(context) {
     ref: resolveFieldSource(settings.mollweideField), stops: getColourStops(settings.mollweideColormap),
     signature: renderSignature("mollweide"),
   }));
+  const axisFingerprint = (arr) => {
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    let sum = 0;
+    for (let i = 0; i < arr.length; i++) sum += (i + 1) * Number(arr[i]);
+    return [arr.length, arr[0], arr[arr.length - 1], Number(sum.toPrecision(12))];
+  };
+  const coordsKey = ref.coords
+    ? [axisFingerprint(ref.coords.r), axisFingerprint(ref.coords.theta), axisFingerprint(ref.coords.phi)]
+    : null;
   const key = JSON.stringify([ref.basePath, ref.rawName, ref.meta.fields?.[ref.rawName],
     ref.meta.surface_fields?.[ref.rawName], ref.meta.field_domains?.[ref.rawName],
-    ref.meta.r_inner, ref.meta.r_outer, ref.coords, signature, stops]);
+    ref.meta.r_inner, ref.meta.r_outer, coordsKey, signature, stops]);
   let entry = mollweideImageCache.get(key);
   if (entry) { entry.last = ++cacheAccessCounter; return entry; }
   let pending = mollweideBuildPromises.get(key);
@@ -7281,9 +7371,17 @@ async function buildMollweideImage(context, ref, stops, generation) {
     radiusLabel = `${info.surface || "stored"} surface`;
   } else {
     const volume = await withCapturedRenderContext(context, () => loadField(settings.mollweideField));
-    const domain = ref.meta.field_domains?.[ref.rawName] || {};
+    const domain = fieldRadialDomain(
+      ref.meta,
+      ref.coords,
+      volume?.viewerDomain || {
+        ...ref.meta.field_domains?.[ref.rawName],
+        magnetic: /^(Br|Bt|Bp|Babs)(_|$)/.test(ref.rawName),
+      },
+      settings.magneticVolumeDomain
+    );
     const sample = sampleRadialSurface(volume, ref.coords, settings.mollweideRadius * ref.meta.r_outer,
-      domain.r_min ?? ref.meta.r_inner, domain.r_max ?? ref.meta.r_outer);
+      domain.rMin, domain.rMax);
     values = sample.surface;
     radiusLabel = `r/ro = ${Number((sample.radius / ref.meta.r_outer).toPrecision(5))}${sample.clamped ? " (clamped to field domain)" : ""}`;
   }
@@ -7313,21 +7411,24 @@ async function rebuildAllMeshes(options = {}) {
   if (!renderContextIsCurrent(context)) return;
   setStatus(reuseGeometry ? "Updating visible fields..." : "Loading selected fields...");
 
-  if (!visibleOnly || params.showCMB) await rebuildCMB({ reuseGeometry });
+  const subOptions = { reuseGeometry, skipAncillary: true };
+  if (!visibleOnly || params.showCMB) await rebuildCMB(subOptions);
   if (!renderContextIsCurrent(context)) return;
   if (!visibleOnly || params.showICB) await rebuildICB({ reuseGeometry });
   if (!renderContextIsCurrent(context)) return;
   if (!visibleOnly || params.showRadialSurface) await rebuildRadialSurface({ reuseGeometry });
   if (!renderContextIsCurrent(context)) return;
-  if (!visibleOnly || params.showEquator) await rebuildEquator({ reuseGeometry });
+  if (!visibleOnly || params.showEquator) await rebuildEquator(subOptions);
   if (!renderContextIsCurrent(context)) return;
-  if (!visibleOnly || params.showEquator2) await rebuildEquator2({ reuseGeometry });
+  if (!visibleOnly || params.showEquator2) await rebuildEquator2(subOptions);
   if (!renderContextIsCurrent(context)) return;
-  if (!visibleOnly || params.showMeridian) await rebuildMeridian({ reuseGeometry });
+  if (!visibleOnly || params.showMeridian) await rebuildMeridian(subOptions);
   if (!renderContextIsCurrent(context)) return;
-  if (!visibleOnly || params.showMeridian2) await rebuildMeridian2({ reuseGeometry });
+  if (!visibleOnly || params.showMeridian2) await rebuildMeridian2(subOptions);
   if (!renderContextIsCurrent(context)) return;
-  if (!visibleOnly || params.showEarthSurface) await updateEarthSurface({ reuseGeometry });
+  if (!visibleOnly || params.showEarthSurface) await updateEarthSurface(subOptions);
+  if (!renderContextIsCurrent(context)) return;
+  await rebuildGapFillers();
   if (!renderContextIsCurrent(context)) return;
   if (includeHeavy && (!visibleOnly || params.showIsosurfaces)) await rebuildIsosurfaces();
   if (!renderContextIsCurrent(context)) return;
@@ -7542,7 +7643,7 @@ function selectFieldLinesByStride(linesByMode, requestedStride) {
   return selected;
 }
 
-function makeFieldLineGroup(lines, mode, selectedLines = lines, tubeReference = 1, tubeGeometries = null) {
+function makeFieldLineGroup(lines, mode, selectedLines = lines, tubeReference = 1, tubeGeometries = null, sharedRange = null) {
   const group = new THREE.Group();
   group.name = `magnetic-field-lines-${mode}`;
   group.userData.isMagneticFieldLineGroup = true;
@@ -7557,7 +7658,8 @@ function makeFieldLineGroup(lines, mode, selectedLines = lines, tubeReference = 
   group.userData.missingTubeStrengths = 0;
   const loadedLines = [];
 
-  const [vmin, vmax] = getFieldLineRange(lines);
+  const [vmin, vmax] = Array.isArray(sharedRange) && sharedRange.length === 2
+    ? sharedRange : getFieldLineRange(lines);
   group.userData.strengthRange = [vmin, vmax];
 
   try {
@@ -9390,8 +9492,12 @@ function drawExportColourbars(ctx, width, height) {
   }
   if (isoEntries.length) {
     ctx.fillStyle = "rgba(255,255,255,0.88)";
+    ctx.strokeStyle = "rgba(0,0,0,0.22)";
+    ctx.lineWidth = Math.max(1, scale);
     drawRoundedRectPath(ctx, x, y, panelWidth, panelHeight, 8 * scale);
     ctx.fill(); ctx.stroke();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
     ctx.fillStyle = "black";
     ctx.font = `${Math.round(12 * scale)}px system-ui, sans-serif`;
     ctx.fillText("Isosurfaces", x + 9 * scale, y + 6 * scale);
@@ -9407,6 +9513,8 @@ function drawExportColourbars(ctx, width, height) {
   if (polarityLegend) {
     const local = params.lineColourMode === "radial-polarity";
     ctx.fillStyle = "rgba(255,255,255,0.88)";
+    ctx.strokeStyle = "rgba(0,0,0,0.22)";
+    ctx.lineWidth = Math.max(1, scale);
     drawRoundedRectPath(ctx, x, y, panelWidth, panelHeight, 8 * scale);
     ctx.fill(); ctx.stroke(); ctx.textAlign = "left"; ctx.textBaseline = "top";
     ctx.fillStyle = "black"; ctx.font = `${Math.round(12 * scale)}px system-ui, sans-serif`;
@@ -9778,10 +9886,10 @@ function makeSimplePdfFromJpegDataUrl(dataUrl, widthPx, heightPx) {
 async function exportCurrentViewPDF() {
   try {
     setStatus("Preparing PDF export...");
-    const widthPx = Math.round(params.exportWidthPx);
-    const heightPx = Math.round(widthPx / camera.aspect);
-    const dataUrl = exportCanvasDataUrl("image/jpeg", 0.95, widthPx);
-    const blob = makeSimplePdfFromJpegDataUrl(dataUrl, widthPx, heightPx);
+    const requestedWidth = Math.round(Number(params.exportWidthPx));
+    const canvas = makeCompositeExportCanvas(requestedWidth);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.95);
+    const blob = makeSimplePdfFromJpegDataUrl(dataUrl, canvas.width, canvas.height);
     await saveBlob(blob, `deepscope-${Date.now()}.pdf`, "PDF");
   } catch (err) {
     console.error(err);
@@ -9988,7 +10096,11 @@ function applyVideoCameraAtFraction(frac) {
   camera.position.copy(
     cameraPositionFromRawSpherical(videoState.target, videoState.radius, polar, azimuth)
   );
-  camera.up.set(0.0, 0.0, 1.0);
+  camera.up.set(
+    -Math.cos(polar) * Math.cos(azimuth),
+    -Math.cos(polar) * Math.sin(azimuth),
+    Math.sin(polar)
+  );
   camera.lookAt(videoState.target);
 }
 
@@ -10213,6 +10325,7 @@ async function renderBackgroundVideoOffline(options) {
   const totalFrames = Math.max(1, Math.round(durationSec * fps));
   const originalFrame = Math.round(originalFrameBeforeVideo);
   const originalPosition = camera.position.clone();
+  const originalUp = camera.up.clone();
 
   resizeRendererForVideoIfNeeded(true);
   const width = renderer.domElement.width;
@@ -10322,6 +10435,7 @@ async function renderBackgroundVideoOffline(options) {
     setViewportHiddenForExport(false);
     controls.enabled = true;
     camera.position.copy(originalPosition);
+    camera.up.copy(originalUp);
     restoreRendererAfterVideo();
     controls.update();
     syncCameraParamsFromCamera(true);
@@ -10547,6 +10661,7 @@ async function startFullRotationRecording() {
   videoState.customDescription = customMotion?.normalized || "";
   videoState.target.copy(controls.target);
   videoState.startPosition.copy(camera.position);
+  videoState.startUp.copy(camera.up);
   videoState.activatePlayback = activatePlayback;
   videoState.playbackWasPlaying = playbackWasPlaying;
   videoState.playbackStartedByVideo = activatePlayback;
@@ -10583,6 +10698,7 @@ async function startFullRotationRecording() {
       setViewportHiddenForExport(false);
       videoState.active = false;
       camera.position.copy(videoState.startPosition);
+      camera.up.copy(videoState.startUp);
       restoreRendererAfterVideo();
       controls.update();
       syncCameraParamsFromCamera(true);
@@ -10967,10 +11083,11 @@ function bindViewWorkspace() {
 
 function animate(now = performance.now()) {
   requestAnimationFrame(animate);
+  if (videoState.offline) return;
   try {
-    if (videoState.active && !videoState.offline) {
+    if (videoState.active) {
       updateVideoRecordingFrame(now);
-    } else if (!videoState.active) {
+    } else {
       controls.update();
     }
     renderScene();

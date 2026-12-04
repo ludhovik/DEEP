@@ -425,11 +425,15 @@ def synthesize_real_surface(
 ) -> np.ndarray:
     out = np.zeros((len(theta), len(phi)), dtype=np.float64)
     factors = factors or {}
+    nphi = len(phi)
+    nyquist = nphi // 2 if nphi % 2 == 0 else -1
     for (l, m), value in coeff.items():
         value *= factors.get(l, 1.0)
         angular = _ylm_theta(l, m, theta)[:, None]
         if m == 0:
             out += (value.real * angular)
+        elif m == nyquist:
+            out += np.real(value * angular * np.exp(1j * m * phi)[None, :])
         else:
             out += 2.0 * np.real(value * angular * np.exp(1j * m * phi)[None, :])
     return np.ascontiguousarray(out)
@@ -851,7 +855,10 @@ def convert_adapted_snapshot(path, outdir, args, adapted, graph_parameters, *,
     profiles: dict[str, Any] = {"r": coordinates["r"]}
     if N2_full is not None:
         n2_master = radial_remap_to_master(N2_full, r_shell, r_master)
-        profiles["N2"] = [json_number(x) for x in sampling.radial(np.mean(n2_master, axis=(1, 2)))]
+        theta_weights = _angular_weights(theta)
+        theta_weights = theta_weights / float(np.sum(theta_weights))
+        n2_radial = np.sum(np.mean(n2_master, axis=2) * theta_weights[None, :], axis=1)
+        profiles["N2"] = [json_number(x) for x in sampling.radial(n2_radial)]
     with open(outdir / "profiles.json", "w", encoding="utf-8") as stream:
         json.dump(profiles, stream, allow_nan=False)
 

@@ -955,24 +955,23 @@ def convert_xshells(args: argparse.Namespace) -> None:
 
     grad_t = gradients.get("T")
     grad_c = gradients.get("C")
-    can_n2 = np.isfinite(Ek) and (
-        (grad_t is not None and np.isfinite(Pr) and np.isfinite(RaT))
-        or (grad_c is not None and np.isfinite(Sc) and np.isfinite(RaC))
-    )
+    has_thermal_n2 = grad_t is not None and np.isfinite(Pr) and Pr != 0.0 and np.isfinite(RaT)
+    has_comp_n2 = grad_c is not None and np.isfinite(Sc) and Sc != 0.0 and np.isfinite(RaC)
+    can_n2 = np.isfinite(Ek) and (has_thermal_n2 or has_comp_n2)
     n2_native: tuple[np.ndarray, np.ndarray] | None = None
     if can_n2:
         # Use the widest available scalar grid, remapping the other scalar gradient if needed.
-        available = [item for item in (grad_t, grad_c) if item is not None]
+        available = [item for item, enabled in ((grad_t, has_thermal_n2), (grad_c, has_comp_n2)) if enabled]
         n2_ref = max(available, key=lambda item: (item[3][-1] - item[3][0], len(item[3])))
         r_n2 = n2_ref[3]
         shape = (len(r_n2), len(theta), len(phi))
-        N2_full = np.zeros(shape, dtype=np.float32)
-        if grad_t is not None and np.isfinite(Pr) and np.isfinite(RaT):
+        N2_full = np.zeros(shape, dtype=np.float64)
+        if has_thermal_n2:
             grt = radial_remap_to_master(grad_t[0], grad_t[3], r_n2)
-            N2_full += r_n2[:, None, None].astype(np.float32) * np.float32(Ek**2 * RaT / Pr) * grt
-        if grad_c is not None and np.isfinite(Sc) and np.isfinite(RaC):
+            N2_full += r_n2[:, None, None] * (Ek**2 * RaT / Pr) * grt
+        if has_comp_n2:
             grc = radial_remap_to_master(grad_c[0], grad_c[3], r_n2)
-            N2_full += r_n2[:, None, None].astype(np.float32) * np.float32(Ek**2 * RaC / Sc) * grc
+            N2_full += r_n2[:, None, None] * (Ek**2 * RaC / Sc) * grc
         register("N2", N2_full, r_n2, "scalar_shell")
         if not args.no_m0_fields:
             register("N2_nom0", remove_m0_phi(N2_full), r_n2, "scalar_shell")
