@@ -41,3 +41,39 @@ test("proxy refresh retains read-only routes, upstream status and CORS behaviour
   const otherOrigin = await worker.fetch(new Request(recordUrl, { headers: { Origin: "https://unrelated.example" } }));
   assert.equal(otherOrigin.headers.get("Access-Control-Allow-Origin"), null);
 });
+
+test("file fallback follows Figshare's signed R2 redirect server-side and streams bytes with CORS", async (t) => {
+  const route = recordUrl.replace(/articles\/\d+$/, "files/70406592");
+  const storage = "https://test.r2.cloudflarestorage.com/figshare-com-storage/70406592/metadata.json?signature=test";
+  const urls = [];
+  let controller;
+  const body = new ReadableStream({ start(c) { controller = c; } });
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    urls.push(url);
+    assert.equal(opts.redirect, "manual");
+    assert.equal(opts.cache, "no-store");
+    assert.equal(opts.headers, undefined);
+    if (urls.length === 1) return Response.redirect(storage, 302);
+    return new Response(body, { headers: { "Content-Length": "4", "Set-Cookie": "irrelevant" } });
+  });
+  const response = await worker.fetch(new Request(route, { headers: { Origin: origin } }));
+  assert.deepEqual(urls, ["https://ndownloader.figshare.com/files/70406592", storage]);
+  assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
+  assert.equal(response.headers.get("Set-Cookie"), null);
+  assert.equal(response.headers.get("Content-Length"), "4");
+  controller.enqueue(Uint8Array.of(0, 1, 254, 255)); controller.close();
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(0, 1, 254, 255));
+});
+
+test("file relay rejects URL inputs and never follows an unrelated redirect", async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return Response.redirect("https://other.example/public", 302);
+  });
+  assert.equal((await worker.fetch(new Request(recordUrl.replace("articles/33455986", "files/example")))).status, 404);
+  const res = await worker.fetch(new Request(recordUrl.replace("articles/", "files/"), { headers: { Origin: origin } }));
+  assert.equal(res.status, 502);
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), origin);
+  assert.equal(calls, 1);
+});

@@ -72,16 +72,12 @@ The same CORS requirement applies.
 
 ## Figshare proxy
 
-The Figshare record lookup first calls the public Figshare API directly, like
-Zenodo. It only uses the separate Cloudflare Worker in
-`cloudflare/figshare-proxy.js` if the direct metadata request fails. A successful
-direct request requires no Worker access or deployment, which helps on networks
-that block `workers.dev`. Data files continue to download directly from Figshare.
-Transient network failures, timeouts, HTTP 408 and HTTP 5xx responses receive
-one direct retry after 0.5 seconds before the proxy is tried. Each direct attempt
-has a 15-second timeout (or the caller's shorter timeout); cancellation, including
-during the retry delay, stops loading without a fallback. Errors report both routes if
-neither succeeds.
+The viewer reads the record directly from the public v2 article API, with
+`/figshare/articles/ID` as a fallback. It tries each published file URL
+directly first. If the browser cannot read that response because of a network
+or CORS error, it requests `/figshare/files/FILE_ID` from the same Worker.
+The Worker follows the Figshare storage redirect and streams the file with
+CORS permission for DEEPscope. It accepts numeric IDs, not arbitrary URLs.
 
 A GitHub Pages deployment updates this direct-first viewer behaviour;
 deploy Worker changes separately from the repository root:
@@ -94,8 +90,15 @@ The configuration targets the existing `deep-figshare-proxy` Worker and pins a
 compatibility date that supports [`cache: "no-store"`](https://developers.cloudflare.com/changelog/post/2024-11-11-cache-no-store/).
 Record responses bypass existing Cloudflare cache entries and ask browsers not
 to store them. The old Worker cached records for one hour, so deploy this update
-when replacing `view.DTV2` files in published Figshare records. Binary data files
-are still downloaded directly from Figshare.
+when replacing `view.DTV2` files in published Figshare records. To check the file route from a terminal, use a
+current metadata file ID, for example:
+
+```bash
+curl -fsS -D - -o /dev/null -H 'Origin: https://ludhovik.github.io' \
+  https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/70406592
+```
+
+Expect HTTP 200 and `Access-Control-Allow-Origin: https://ludhovik.github.io`.
 
 After updating both deployments, refresh DEEPscope once to load the new code.
 Subsequent saved-view updates need only be published and the dataset reopened.
@@ -118,8 +121,7 @@ sharing 100,000 incoming requests daily, resetting at midnight UTC. The CPU
 allowance is 10 ms per request and isolate memory is 128 MB; waiting for network
 I/O does not consume CPU time. See [Cloudflare's current limits](https://developers.cloudflare.com/workers/platform/limits/).
 
-The existing proxy streams Figshare record listings. Binary files download
-directly from Figshare, so their size does not pass through this Worker. Cloudflare
+The proxy streams record listings and any files for which the direct browser fetch fails. Cloudflare
 does not add a separate Workers bandwidth charge; request/runtime limits still
 apply. See [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/).
 

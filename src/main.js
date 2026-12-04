@@ -2274,7 +2274,7 @@ async function fetchWithTimeout(resource, options = {}, timeoutMs = DATASET_FETC
 async function buildFigshareIndex(articleId, options = {}) {
   // Like Zenodo, try the public API from the browser first. Some networks
   // block workers.dev even when Figshare itself is reachable. Keep the
-  // existing metadata-only proxy as a fallback for CORS/network failures.
+  // record proxy as a fallback for CORS/network failures.
   const urls = [
     `https://api.figshare.com/v2/articles/${articleId}`,
     `https://api.figshare.com/v2/articles/${articleId}`,
@@ -2338,7 +2338,7 @@ async function buildFigshareIndex(articleId, options = {}) {
     // Some uploads include the relative path in the filename as well as in
     // folder_structure. Do not prepend that directory a second time.
     const entryPath = folder && !name.startsWith(`${folder}/`) ? `${folder}/${name}` : name;
-    return [entryPath, file.download_url];
+    return [entryPath, file.download_url && { url: file.download_url, id: file.is_link_only ? null : file.id }];
   });
   return new Map(stripRepositoryDatasetPrefix(entries));
 }
@@ -2358,6 +2358,29 @@ async function buildZenodoIndex(recordId, options = {}) {
     file.links?.content || file.links?.self,
   ]).filter(([, url]) => Boolean(url));
   return new Map(stripRepositoryDatasetPrefix(entries));
+}
+
+// Figshare may redirect a public download to a signed storage URL without
+// browser CORS permission. The worker needs only the public file ID.
+async function fetchFigshareFile(file, options) {
+  const init = { signal: options.signal, cache: options.cache };
+  try {
+    return await fetchWithTimeout(file.url, init, options.timeoutMs);
+  } catch (direct) {
+    if (options.signal?.aborted) throw options.signal.reason;
+    if (direct?.name === "AbortError" || !/^[0-9]+$/.test(String(file.id))) throw direct;
+    const proxy = `https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/${file.id}`;
+    try {
+      const response = await fetchWithTimeout(proxy, init, options.timeoutMs);
+      if (response.ok) return response;
+      releaseDatasetResponse(response);
+      throw new Error(`HTTP ${response.status}`);
+    } catch (fallback) {
+      if (options.signal?.aborted) throw options.signal.reason;
+      if (fallback?.name === "AbortError") throw fallback;
+      throw new Error(`Direct file (${file.url}): ${direct.message}; file proxy (${proxy}): ${fallback.message}`);
+    }
+  }
 }
 
 async function fetchRemoteRepositoryResource(path, options = {}) {
@@ -2384,14 +2407,15 @@ async function fetchRemoteRepositoryResource(path, options = {}) {
   try {
     const index = await indexPromise;
     indexResolved = true;
-    const downloadUrl = index.get(relativePath);
-    if (!downloadUrl) {
+    const file = index.get(relativePath);
+    if (!file) {
       return new Response(`${relativePath} is not present in ${provider} record ${recordId}.`, {
         status: 404,
         statusText: "Not Found",
       });
     }
-    return await fetchWithTimeout(downloadUrl, { signal: options.signal, cache: options.cache }, options.timeoutMs);
+    if (provider === "figshare") return await fetchFigshareFile(file, options);
+    return await fetchWithTimeout(file, { signal: options.signal, cache: options.cache }, options.timeoutMs);
   } catch (error) {
     // Keep a valid file list on a download failure. A late failed lookup must
     // not evict a newer index; a failed optional refresh can reuse the old one.

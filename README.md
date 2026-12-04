@@ -330,14 +330,15 @@ after 0.5 seconds, before trying the proxy. Other HTTP errors and malformed
 record responses go straight to the fallback. Each direct metadata attempt
 waits at most 15 seconds, or the shorter timeout of the requesting operation.
 Cancelling a load does not start a fallback request. If both routes fail, the
-loading error identifies both URLs and failures. Actual data files are always
-downloaded directly from Figshare and must allow browser CORS access.
+loading error identifies both URLs and failures. For dataset files, the viewer also tries the published download URL first.
+If the browser cannot read it (for example, a signed storage redirect lacks
+CORS permission), the viewer requests the public file by ID through the same
+Worker. This applies to JSON, binary fields, and saved views at any folder
+depth. Recognised HTTP responses such as a direct 404 are preserved.
+The Worker follows supported Figshare storage redirects server-side and streams
+the bytes with CORS headers; the viewer never needs the signed URL.
 
-This lets networks that block `workers.dev` load records whenever the direct
-Figshare API is accessible. Root and nested-folder handling is the same on both
-routes. The fallback proxy accepts read-only `GET` and CORS preflight requests,
-does not use a Figshare token, and restricts upstream requests to the Figshare
-article API. Record responses bypass browser and Cloudflare caches so published
+Record responses bypass browser and Cloudflare caches so published
 file replacements can be discovered. See [proxy deployment](GITHUB_PAGES.md#figshare-proxy)
 when updating the Worker; pushing to GitHub Pages does not deploy it.
 

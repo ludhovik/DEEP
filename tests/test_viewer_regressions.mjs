@@ -2503,13 +2503,13 @@ test("view files use existing HTTP, local filesystem, Figshare and Zenodo routin
   const ctx = viewer(), calls = [];
   ctx.remoteRepositoryIndexCache = new Map();
   ctx.normaliseRepositoryPath = value => String(value || "");
-  ctx.buildFigshareIndex = async () => new Map([["view.DTV2", "https://files.example/figshare-view"]]);
+  ctx.buildFigshareIndex = async () => new Map([["view.DTV2", { url: "https://files.example/figshare-view", id: 7 }]]);
   ctx.buildZenodoIndex = async () => new Map([["view.DTV2", "https://files.example/zenodo-view"]]);
   ctx.fetchWithTimeout = async (url, options, timeout) => {
     calls.push({ url, cache: options.cache, timeout });
     return new Response(presetCode(ctx, { cameraDistance: 8 }));
   };
-  for (const name of ["fetchRemoteRepositoryResource", "fetchDatasetResource"]) vm.runInContext(definition(name), ctx);
+  for (const name of ["fetchFigshareFile", "fetchRemoteRepositoryResource", "fetchDatasetResource"]) vm.runInContext(definition(name), ctx);
   for (const root of ["https://example.org/data", "localfs:/tmp/data", "figshare:123", "zenodo:456"]) {
     const loaded = await ctx.loadDatasetViewState(root);
     assert.equal(loaded.snapshot.params.cameraDistance, 8);
@@ -2544,7 +2544,7 @@ function repositoryViewLoader(provider, recordId = "33455986") {
     return new Response(presetCode(ctx, { cameraDistance: revision + 3 }));
   };
   for (const name of ["normaliseRepositoryPath", "stripRepositoryDatasetPrefix", "buildFigshareIndex",
-    "buildZenodoIndex", "fetchRemoteRepositoryResource", "fetchDatasetResource"]) {
+    "buildZenodoIndex", "fetchFigshareFile", "fetchRemoteRepositoryResource", "fetchDatasetResource"]) {
     vm.runInContext(definition(name), ctx);
   }
   return { ctx, calls, state, root, apiUrl };
@@ -2626,8 +2626,8 @@ test("Figshare falls back on API failure and preserves nested folder paths", asy
       });
     };
     const index = await ctx.buildFigshareIndex("33455986");
-    assert.equal(index.get("metadata.json"), "https://files.example/meta");
-    assert.equal(index.get("uploads/mantle/metadata.json"), "https://files.example/meta");
+    assert.equal(index.get("metadata.json").url, "https://files.example/meta");
+    assert.equal(index.get("uploads/mantle/metadata.json").id, 1);
     assert.equal(calls.length, ["network", "timeout"].includes(failure) ? 3 : 2);
     if (failure === "http") assert.deepEqual(released, [403]);
   }
@@ -3679,4 +3679,40 @@ test('CMB linked clipping tracks meridian changes and survives saved views witho
   delete saved.params.cmbFollowMeridians;
   ctx.applyViewStateParams(saved);
   assert.equal(ctx.params.cmbFollowMeridians,false,'older views default to independent sectors');
+});
+
+test("CORS-blocked Figshare downloads use the indexed file ID for each nested resource", async () => {
+  const { ctx, root, apiUrl } = repositoryViewLoader("figshare");
+  const names = ["metadata.json", "view.DTV2", "frames/0/T.f32"];
+  const calls = [], controller = new AbortController();
+  ctx.fetchWithTimeout = async (url, options) => {
+    calls.push(url);
+    assert.equal(options.signal, controller.signal);
+    if (url === apiUrl) return Response.json({
+      files: names.map((name, i) => ({ name, id: 7000+i, download_url: "https://files.example/direct-"+i })),
+      folder_structure: Object.fromEntries(names.map((_, i) => [7000+i, "uploads/data"])),
+    });
+    if (url.startsWith("https://files.example/")) throw new TypeError("Failed to fetch");
+    return new Response(Uint8Array.of(255, 0));
+  };
+  for (const [i, name] of names.entries()) {
+    const response = await ctx.fetchDatasetResource(root+"/"+name, {signal: controller.signal});
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(255, 0));
+    assert.equal(calls.at(-1), "https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/"+(7000+i));
+  }
+  assert.equal(calls.length, 7);
+});
+
+test("Figshare file cancellation never starts a fallback, and two failed routes are identified", async () => {
+  const { ctx } = repositoryViewLoader("figshare");
+  const file = {url:"https://files.example/direct", id:123};
+  let calls = 0;
+  ctx.fetchWithTimeout = async () => { calls++; throw new DOMException("Cancelled","AbortError"); };
+  await assert.rejects(ctx.fetchFigshareFile(file, {}), {name:"AbortError"});
+  assert.equal(calls, 1);
+  ctx.fetchWithTimeout = async url => {
+    if (url === file.url) throw new TypeError("Failed to fetch");
+    return new Response(null, { status: 503 });
+  };
+  await assert.rejects(ctx.fetchFigshareFile(file, {}), /Direct file .*Failed to fetch; file proxy .*files\/123.*HTTP 503/);
 });

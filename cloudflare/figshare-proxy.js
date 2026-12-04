@@ -1,94 +1,67 @@
-const ALLOWED_ORIGINS = new Set([
-  "https://ludhovik.github.io",
-]);
-
 function corsHeaders(origin) {
-  const allowed =
-    ALLOWED_ORIGINS.has(origin) ||
-    origin.startsWith("http://localhost:") ||
-    origin.startsWith("http://127.0.0.1:");
-
-  return {
+  const allowed = origin === "https://ludhovik.github.io" ||
+    /^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(origin);
+  return new Headers({
     ...(allowed ? { "Access-Control-Allow-Origin": origin } : {}),
     "Access-Control-Allow-Methods": "GET, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Max-Age": "86400",
+    "Cache-Control": "no-store",
     "Vary": "Origin",
-  };
+  });
+}
+
+// Only follow redirects issued by the public file service to HTTPS download
+// hosts. Never take a destination URL or credentials from the caller.
+function downloadHost(url) {
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+  return /(^|\.)(figshare\.com|figstatic\.com|r2\.cloudflarestorage\.com)$/.test(url.hostname)
+    || /(^|\.)s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$/.test(url.hostname);
+}
+
+async function publicFile(id, signal) {
+  let url = new URL(`https://ndownloader.figshare.com/files/${id}`);
+  for (let hop = 0; hop <= 5; hop++) {
+    const response = await fetch(url.href, { redirect: "manual", cache: "no-store", signal });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get("Location");
+    await response.body?.cancel();
+    if (!location) break;
+    url = new URL(location, url);
+    if (!downloadHost(url)) break;
+  }
+  throw new Error("Unsupported Figshare download redirect");
 }
 
 export default {
   async fetch(request) {
-    const url = new URL(request.url);
-    const origin = request.headers.get("Origin") || "";
+    const headers = corsHeaders(request.headers.get("Origin") || "");
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
+    if (request.method !== "GET") return new Response("Method not allowed", { status: 405, headers });
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: corsHeaders(origin),
-      });
-    }
-
-    if (request.method !== "GET") {
-      return new Response("Method not allowed", {
-        status: 405,
-        headers: corsHeaders(origin),
-      });
-    }
-
-    const match = url.pathname.match(
-      /^\/figshare\/articles\/([0-9]+)\/?$/
-    );
-
-    if (!match) {
-      return new Response(
-        "Use /figshare/articles/ARTICLE_ID",
-        {
-          status: 404,
-          headers: corsHeaders(origin),
-        }
-      );
-    }
-
-    const articleId = match[1];
-    const upstreamUrl =
-      `https://api.figshare.com/v2/articles/${articleId}`;
-
+    const match = new URL(request.url).pathname.match(/^\/figshare\/(articles|files)\/([0-9]+)\/?$/);
+    if (!match) return new Response("Use /figshare/articles/ID or /figshare/files/ID", { status: 404, headers });
+    const [, route, id] = match;
     try {
-      const upstream = await fetch(upstreamUrl, {
-        headers: {
-          "Accept": "application/json",
-          "User-Agent": "DEEPscope-Figshare-Proxy/1.0",
-        },
-        // Record file IDs change when an author publishes a replacement.
-        // Bypass existing edge entries too, including the old one-hour cache.
-        cache: "no-store",
-      });
-
-      const headers = new Headers(corsHeaders(origin));
-      headers.set(
-        "Content-Type",
-        upstream.headers.get("Content-Type") ||
-          "application/json"
-      );
-      headers.set("Cache-Control", "no-store");
-
-      return new Response(upstream.body, {
-        status: upstream.status,
-        statusText: upstream.statusText,
-        headers,
-      });
-    } catch (error) {
-      return Response.json(
-        {
-          error: "Could not contact Figshare",
-          detail: String(error?.message || error),
-        },
-        {
-          status: 502,
-          headers: corsHeaders(origin),
-        }
-      );
+      const file = route === "files";
+      const upstream = file ? await publicFile(id, request.signal) :
+        await fetch(`https://api.figshare.com/v2/articles/${id}`, {
+          headers: { Accept: "application/json" }, cache: "no-store", signal: request.signal,
+        });
+      if (file) {
+        // Serve public uploads as downloads even if a file contains HTML.
+        headers.set("Content-Type", "application/octet-stream");
+        headers.set("Content-Disposition", "attachment");
+        headers.set("X-Content-Type-Options", "nosniff");
+        const length = upstream.headers.get("Content-Length");
+        if (length && !upstream.headers.has("Content-Encoding")) headers.set("Content-Length", length);
+      } else {
+        headers.set("Content-Type", upstream.headers.get("Content-Type") || "application/json");
+      }
+      return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers });
+    } catch {
+      return new Response("Could not retrieve the public Figshare " + (route === "files" ? "file" : "record"),
+        { status: 502, headers });
     }
   },
 };
