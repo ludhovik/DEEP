@@ -86,11 +86,11 @@ npx wrangler deploy --config cloudflare/wrangler.jsonc
 The configuration targets the `deep-figshare-proxy` Worker and pins a compatibility date that supports [`cache: "no-store"`](https://developers.cloudflare.com/changelog/post/2024-11-11-cache-no-store/). To check the file route from a terminal, use a current metadata file ID, for example:
 
 ```bash
-curl -fsS -D - -o /dev/null -H 'Origin: https://ludhovik.github.io' \
-  https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/70406592
+curl -fsS -D - -o /dev/null -H 'Origin: https://YOUR-USER.github.io' \
+  https://YOUR-WORKER.workers.dev/figshare/files/FILE_ID
 ```
 
-Expect HTTP 200 and `Access-Control-Allow-Origin: https://ludhovik.github.io`.
+Expect HTTP 200 and `Access-Control-Allow-Origin: https://YOUR-USER.github.io`.
 
 After updating both deployments, refresh DEEPscope once to load the new code. Subsequent saved-view updates need only be published and the dataset reopened. Use the exact filename `view.DTV2`; a sequence-root view beside `sequence.json` takes precedence over its initial frame's view.
 

@@ -21,7 +21,7 @@ See **[docs/README.md](docs/README.md)** for the full master index, or jump stra
 | **Mantle & CMB converters** | [ASPECT](ASPECT_CONVERTER.md) · [StagYY](STAGYY_CONVERTER.md) · [Dannberg CMB heat flux](DANNBERG_HEAT_FLUX.md) |
 | **Shared physics** (vorticity `curl(u)` & local vs. CMB field-line polarity) | [VORTICITY_POLARITY.md](VORTICITY_POLARITY.md) |
 | **Worked public examples** (download, extraction & conversion recipes) | [EXAMPLES_DOWNLOAD_AND_CONVERSION.md](EXAMPLES_DOWNLOAD_AND_CONVERSION.md) |
-| **Deployment, `?dataset=` links & Figshare proxy** | [GITHUB_PAGES.md](GITHUB_PAGES.md) |
+| **Hosting & shareable dataset links** | [GITHUB_PAGES.md](GITHUB_PAGES.md) |
 | **Testing, CI & release history** | [BUILD_VALIDATION.md](BUILD_VALIDATION.md) · [CONVERTER_CHANGELOG.md](CONVERTER_CHANGELOG.md) |
 
 ---
@@ -64,10 +64,10 @@ npm run preview
 ## Loading data
 
 - **Local folder:** Open a converted single-frame directory containing `metadata.json`, or a sequence root containing `sequence.json` and `frames/`. Replace the active dataset anytime via **Controls → Dataset → Select primary folder** (or load a second dataset on an independent grid via **Select secondary folder**). During local Vite `dev`/`preview`, you may also enter an absolute filesystem path in **Primary path / URL** (Windows paths such as `C:\...` are automatically mapped to `/mnt/<drive>/...` under WSL).
-- **Figshare:** Paste any public article URL, API URL, DOI (including versioned DOIs such as `https://doi.org/10.6084/m9.figshare.ARTICLE_ID.v2`), or shorthand `figshare:ARTICLE_ID` (append `/subfolder/path` when an article holds multiple datasets). Files must be uploaded individually rather than inside a single `.zip` archive; single nested wrapper folders are detected automatically. DEEPscope queries `api.figshare.com` directly first and falls back to the Cloudflare proxy (`cloudflare/figshare-proxy.js`) automatically on CORS, network, HTTP `403`/`429`, or `5xx` errors.
+- **Figshare:** Paste any public article URL, API URL, DOI (including versioned DOIs such as `https://doi.org/10.6084/m9.figshare.ARTICLE_ID.v2`), or shorthand `figshare:ARTICLE_ID` (append `/subfolder/path` when an article holds multiple datasets). Files must be uploaded individually rather than inside a single `.zip` archive; single nested wrapper folders are detected automatically. DEEPscope queries `api.figshare.com` directly first and falls back to its CORS proxy automatically on CORS, network, HTTP `403`/`429`, or `5xx` errors.
 - **Zenodo:** Paste a record URL (`https://zenodo.org/records/RECORD_ID`), API URL, DOI (`https://doi.org/10.5281/zenodo.RECORD_ID`), or `zenodo:RECORD_ID[/subfolder/path]`. Upload converted files individually while preserving `frames/<id>/...` paths for sequences.
 - **Other public HTTP storage:** Works with any static/object host that serves raw files with CORS `GET` headers and preserves directory structure. Ordinary Google Drive, Dropbox, and OneDrive folder-sharing web pages do not expose CORS-readable raw file trees.
-- **Direct dataset links:** Append `?dataset=<url-or-shorthand>` to the hosted viewer URL (see [GITHUB_PAGES.md](GITHUB_PAGES.md)).
+- **Direct dataset links:** Append `?dataset=<url-or-shorthand>` to the hosted viewer URL to share a direct link to a public dataset (see [GITHUB_PAGES.md](GITHUB_PAGES.md)).
 - **Progress, cancellation & Web Worker:** Heavy operations (isosurface marching, $B^2$ tube simplification/meshing) run off the main thread in `src/geometry-worker.js` and can be cancelled without losing the previously rendered scene.
 
 ---
@@ -332,7 +332,7 @@ The viewer test suite uses test doubles for WebGL and networking; always do a qu
 2. Push to `main` (or trigger the workflow in **Actions**).
 3. Optionally protect `main` under **Settings → Rules → Rulesets** (require pull requests, passing CI checks, and no force pushes).
 
-See **[GITHUB_PAGES.md](GITHUB_PAGES.md)** for privacy guarantees, `?dataset=` sharing links, and Cloudflare Figshare proxy deployment/caching.
+See **[GITHUB_PAGES.md](GITHUB_PAGES.md)** for privacy guarantees, shareable dataset links, and optional Figshare CORS proxy setup.
 
 ---
 

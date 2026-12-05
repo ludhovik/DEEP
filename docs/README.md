@@ -11,7 +11,7 @@ Welcome to the DEEPscope documentation hub. Use this index to jump directly to v
 | [README.md](../README.md) | Overview, quick start, local installation, loading data (local, Figshare, Zenodo, URL), converter setup table, common output format, validation/CI, troubleshooting, and project layout. |
 | [docs/VIEWER_GUIDE.md](VIEWER_GUIDE.md) | Complete interactive 3-D viewer manual: controls, keyboard/mouse shortcuts, local view commands, named views, undo/redo, portable `DTV2` view codes, side-by-side comparison, surfaces & slices, isosurfaces, magnetic field lines & $B^2$ tubes, two-dataset mantle+core placement, sequences, Mollweide maps, and PNG/PDF/WebM export. |
 | [MOBILE_VIEW.md](../MOBILE_VIEW.md) | Responsive phone/tablet layout, bottom tab bar, touch gestures, and manual `Auto / Desktop / Mobile` layout switcher. |
-| [GITHUB_PAGES.md](../GITHUB_PAGES.md) | Hosting on GitHub Pages, `?dataset=` deep links, Figshare/Zenodo publishing, Cloudflare Worker proxy setup & edge caching, and GitHub Actions CI. |
+| [GITHUB_PAGES.md](../GITHUB_PAGES.md) | Hosting on GitHub Pages, shareable `?dataset=` links, Figshare/Zenodo publishing, and GitHub Actions CI. |
 
 ---
 
