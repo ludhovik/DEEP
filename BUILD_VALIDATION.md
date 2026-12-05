@@ -1,5 +1,23 @@
 # Integrated package validation
 
+## Current validation summary
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs three automated checks on every push and pull request:
+
+- **Viewer JavaScript tests (`npm run test-viewer`):** **319 tests** pass across **20** `.mjs` test files (controls, view commands, DTV2 round trips, comparison, mobile/touch layout, Mollweide projection, Gauss polar caps, Chebyshev/non-uniform slice sampling, smooth polar-capped isosurfaces, Figshare proxy & versioned DOIs, on-demand render loop / rAF scheduling guard, WebGL context recovery, and export encoders).
+- **Converter Python tests (`npm run test-converters` / `./run_converter_tests.sh`):** **219 tests** discovered across **19** `test_*.py` files covering all nine converters (Leeds, XSHELLS, MagIC, Calypso, QuICC/EPM, Rayleigh, ASPECT, StagYY, Dannberg), vorticity & polarity, scalar diagnostics, incremental caching, selective `--output`, and Cartesian `r=0` gradients (with optional external-archive tests skipped unless local sample environment variables are set).
+- **Production build (`npm run build`):** Clean, warning-free Vite 8 build with code-split vendor chunks (`three`, `ui`) and static Web Worker asset (`src/geometry-worker.js`).
+- **Integrity checksums (`sha256sum -c --quiet SHA256SUMS`):** Verified for all tracked repository files.
+
+### Recent viewer & converter upgrades (Phases 1–3)
+
+- **Rendering & numerical precision:** On-demand WebGL rendering with single-RAF scheduling (`scheduleRenderFrame()`), WebGL context-loss recovery, per-pixel spherical LUT shaders with Gauss polar caps, Chebyshev/non-uniform equatorial and meridional slice interpolation, smooth vertex-welded polar-capped isosurfaces, physical units on colourbars, Mollweide polar caps and physical graticules, Cartesian `r=0` gradient regularization across 39 polar-axis fields, and SciPy 1.14+ `interp2d` import guard in `modules.py`.
+- **Hosting & CI:** Automated CI workflow (`.github/workflows/ci.yml`), versioned Figshare DOI support, HTTP `403`/`429`/`5xx` proxy fallback, edge caching for immutable Figshare files, and Vite 8 chunk splitting.
+
+---
+
+## Historical validation log (reverse chronological)
+
 ## Explicit thermal-only conversion (`--RaC 0`, 2026-09-11)
 
 - Selection tests verify that composition fields and every composition-gradient
@@ -64,6 +82,80 @@
   coupled curl calculations when adding another vorticity component.
 - Changed Python files compile. No viewer source changed; viewer tests/build
   were not needed for this converter-only change.
+
+## Native parameters and Leeds entry-point rename (2026-09-11)
+
+- Converter suite: 170 tests, 164 passed, 6 optional fixture/backend tests skipped.
+- Native parameter tests cover actual NetCDF4/NetCDF3 global attributes, the
+  h5py/SciPy fallback without netCDF4, aliases including Ra_comp/Pm, ignored
+  folder tokens, CLI precedence, finite input validation, readable prompts,
+  disabled/noninteractive prompts and zero-valued parameters.
+- Sequence tests verify each frame's own attributes, repeated missing-value
+  answers and Leeds subprocess arguments; CLI overrides still apply per frame.
+- Shared export tests verify prompted Pm metadata and N2 availability; Leeds
+  integration verifies unknown Pr omits N2 while retaining vorticity/data output.
+- Existing transform/trace cache reuse tests pass. Calculation identities retain
+  the historical module token so the rename alone does not invalidate them.
+- Python compilation and both direct and npm convert-leeds CLI help passed.
+- NetCDF fixture-writing tests skip when optional netCDF4 is absent; conversion
+  itself can read headers using the existing h5py/SciPy dependencies.
+
+## Polarity colours and endpoint verification (2026-09-11)
+
+- Viewer tests: 143 passed. Added closed-dipole-arc CMB endpoint checks for
+  both point orders, lines and B² tubes, with custom positive/negative colours.
+- Verified custom colours in worker tube geometry after simplification,
+  DOM/export legends, geometry cache keys and validated DTV2 round trips.
+- Shared vorticity/polarity mathematical tests: 8 passed, including signed Br
+  sampling along an arc, reversed storage and field reversal.
+- Production build passed; existing large-chunk advisory remains.
+- No numerical sign reversal was found in the local-Br path. Starting-footpoint
+  mode intentionally retains its colour at the opposite-polarity return. The
+  reported specific scene has not been reproduced without its dataset/view code.
+
+## Vorticity and local radial polarity — 2026-09-11
+
+- Added six relative-vorticity float32 fields through the shared pipeline used
+  by all six converters, with fluid-only domains and documented units/centre limits.
+- Added cached per-point Br sampling after tracing, and local outward-yellow /
+  inward-blue rendering for both lines and worker-built B² tubes. Simplification
+  keeps polarity transitions and matching samples; legacy CMB-polarity view codes
+  retain their original meaning. Unknown local values remain explicitly unknown.
+- Corrected the shared curl's pole fallback to replace only nonfinite samples;
+  a missing centre sample no longer overwrites valid near-pole values at other radii.
+- Converter suite: 158 tests, 152 passed, 6 optional-data tests skipped.
+  Viewer suite: 140 tests passed. Production build passed with the existing
+  large-chunk warning. Analytic curl, polarity, actual Three.js vertex colours,
+  worker geometry, simplification and saved-view/cache behavior were checked.
+- A before/after incremental magnetic-fixture upgrade reused spectral transforms
+  and all three tracing calculations (51 cache hits, 8 computations); it added
+  six vorticity fields and radial-field samples without retracing.
+- The public Rayleigh checkpoint 00040000 converted into a validated 29-field bundle.
+  Native production Leeds/XSHELLS solver runs were not available in this environment;
+  their adapters were exercised by the existing fixture-based regression suite.
+
+## Rayleigh converter — 2026-09-10
+
+- Added a native NumPy/SciPy reader for Rayleigh Spherical_3D fields and
+  single-domain version-2 Chebyshev checkpoints, using the common viewer export
+  and incremental calculation cache. Unsupported checkpoint representations
+  and incomplete vectors fail explicitly.
+- Full converter suite: 150 tests, 144 passed and 6 optional-fixture tests
+  skipped. The 13 Rayleigh tests were also run with the official downloaded
+  benchmark enabled: all 13 passed. These cover byte order/layout, analytic
+  scalar and vector normalization, density scaling, centre limits, spectral
+  truncation, incremental additions, sequences and connected exterior arcs.
+- The official Rayleigh Sample Outputs checkpoint 00040000 was converted into
+  a validated 23-field bundle. Independently integrated kinetic energy was
+  58.3478350673 versus the published case-0 benchmark value 58.348. Native
+  Shell_Slices velocity comparisons differ by less than 0.012% in relative L2;
+  those diagnostics precede the checkpoint by one timestep. The thermal
+  boundary values reconstruct to 1 and 0 within float32/roundoff tolerance.
+- Production viewer build passed after adding Rayleigh to the converter note.
+  The existing large-chunk warning remains. No viewer behavior changed.
+- Scope: the downloaded benchmark is hydrodynamic and a spherical shell.
+  Magnetic and full-sphere checks use analytic fixtures; no claim of validating
+  every Rayleigh model/checkpoint variant is made. See RAYLEIGH_CONVERTER.md.
 
 ## QuICC spherical-shell converter (2026-09-10)
 
@@ -543,79 +635,3 @@ A clean `npm ci && npm run build` was attempted twice. The source build could no
 npm ci
 npm run build
 ```
-
-
-## Rayleigh converter — 2026-09-10
-
-- Added a native NumPy/SciPy reader for Rayleigh Spherical_3D fields and
-  single-domain version-2 Chebyshev checkpoints, using the common viewer export
-  and incremental calculation cache. Unsupported checkpoint representations
-  and incomplete vectors fail explicitly.
-- Full converter suite: 150 tests, 144 passed and 6 optional-fixture tests
-  skipped. The 13 Rayleigh tests were also run with the official downloaded
-  benchmark enabled: all 13 passed. These cover byte order/layout, analytic
-  scalar and vector normalization, density scaling, centre limits, spectral
-  truncation, incremental additions, sequences and connected exterior arcs.
-- The official Rayleigh Sample Outputs checkpoint 00040000 was converted into
-  a validated 23-field bundle. Independently integrated kinetic energy was
-  58.3478350673 versus the published case-0 benchmark value 58.348. Native
-  Shell_Slices velocity comparisons differ by less than 0.012% in relative L2;
-  those diagnostics precede the checkpoint by one timestep. The thermal
-  boundary values reconstruct to 1 and 0 within float32/roundoff tolerance.
-- Production viewer build passed after adding Rayleigh to the converter note.
-  The existing large-chunk warning remains. No viewer behavior changed.
-- Scope: the downloaded benchmark is hydrodynamic and a spherical shell.
-  Magnetic and full-sphere checks use analytic fixtures; no claim of validating
-  every Rayleigh model/checkpoint variant is made. See RAYLEIGH_CONVERTER.md.
-
-
-## Vorticity and local radial polarity — 2026-09-11
-
-- Added six relative-vorticity float32 fields through the shared pipeline used
-  by all six converters, with fluid-only domains and documented units/centre limits.
-- Added cached per-point Br sampling after tracing, and local outward-yellow /
-  inward-blue rendering for both lines and worker-built B² tubes. Simplification
-  keeps polarity transitions and matching samples; legacy CMB-polarity view codes
-  retain their original meaning. Unknown local values remain explicitly unknown.
-- Corrected the shared curl's pole fallback to replace only nonfinite samples;
-  a missing centre sample no longer overwrites valid near-pole values at other radii.
-- Converter suite: 158 tests, 152 passed, 6 optional-data tests skipped.
-  Viewer suite: 140 tests passed. Production build passed with the existing
-  large-chunk warning. Analytic curl, polarity, actual Three.js vertex colours,
-  worker geometry, simplification and saved-view/cache behavior were checked.
-- A before/after incremental magnetic-fixture upgrade reused spectral transforms
-  and all three tracing calculations (51 cache hits, 8 computations); it added
-  six vorticity fields and radial-field samples without retracing.
-- The public Rayleigh checkpoint 00040000 converted into a validated 29-field bundle.
-  Native production Leeds/XSHELLS solver runs were not available in this environment;
-  their adapters were exercised by the existing fixture-based regression suite.
-
-## Polarity colours and endpoint verification (2026-09-11)
-
-- Viewer tests: 143 passed. Added closed-dipole-arc CMB endpoint checks for
-  both point orders, lines and B² tubes, with custom positive/negative colours.
-- Verified custom colours in worker tube geometry after simplification,
-  DOM/export legends, geometry cache keys and validated DTV2 round trips.
-- Shared vorticity/polarity mathematical tests: 8 passed, including signed Br
-  sampling along an arc, reversed storage and field reversal.
-- Production build passed; existing large-chunk advisory remains.
-- No numerical sign reversal was found in the local-Br path. Starting-footpoint
-  mode intentionally retains its colour at the opposite-polarity return. The
-  reported specific scene has not been reproduced without its dataset/view code.
-
-## Native parameters and Leeds entry-point rename (2026-09-11)
-
-- Converter suite: 170 tests, 164 passed, 6 optional fixture/backend tests skipped.
-- Native parameter tests cover actual NetCDF4/NetCDF3 global attributes, the
-  h5py/SciPy fallback without netCDF4, aliases including Ra_comp/Pm, ignored
-  folder tokens, CLI precedence, finite input validation, readable prompts,
-  disabled/noninteractive prompts and zero-valued parameters.
-- Sequence tests verify each frame's own attributes, repeated missing-value
-  answers and Leeds subprocess arguments; CLI overrides still apply per frame.
-- Shared export tests verify prompted Pm metadata and N2 availability; Leeds
-  integration verifies unknown Pr omits N2 while retaining vorticity/data output.
-- Existing transform/trace cache reuse tests pass. Calculation identities retain
-  the historical module token so the rename alone does not invalidate them.
-- Python compilation and both direct and npm convert-leeds CLI help passed.
-- NetCDF fixture-writing tests skip when optional netCDF4 is absent; conversion
-  itself can read headers using the existing h5py/SciPy dependencies.

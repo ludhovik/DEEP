@@ -173,18 +173,23 @@ Mollweide panel and image/video exports can use these bundles.
 - `C` maps an explicit `--composition-field NAME`; other scalar arrays retain
   safe names (`Composition 1` becomes `Composition_1`). No tracer is silently
   assumed to be active composition.
-- Cartesian `velocity` becomes `ur`, `ut`, `up`, with `ut` positive toward
-  increasing colatitude. Also exported: `Uabs`, `us`, `uz`.
+- Cartesian velocity (default `--velocity-field velocity`) becomes `ur`, `ut`,
+  `up`, with `ut` positive toward increasing colatitude. Also exported: `Uabs`,
+  `us`, `uz`. Use `--center X Y Z` (default `0 0 0`) if the spherical mesh is
+  not centred at the origin.
 - Pressure `p` maps to `P`. Available density, viscosity and other scalar arrays
   are retained. Non-velocity vector/tensor arrays are not exported.
 - `T_anomaly` and `C_anomaly` subtract the spherical-surface mean at each radius.
   They are distinct from `_nom0`, which subtracts only the longitude mean.
-- `_phiavg`, `_nom0`, physical scalar gradients, `dthetaT_phiavg`,
-  `dthetaC_phiavg`, `dzup_phiavg`, `advT`, `advC` are included when inputs allow.
-  Advection means **positive** `u dot grad(scalar)`; theta is colatitude, and
-  `dzup_phiavg` is the axial derivative at fixed cylindrical radius.
-- Example selection: `--output T T_anomaly ur viscosity advT`. Dependencies are
-  sampled internally, but only selected volumes are written.
+- `_phiavg` and `_nom0` are exported for `T`, `C`, `ur`, `ut`, and `up` (not
+  for gradient fields). Physical scalar gradients (`grad_r/theta/phi/s/z` for
+  `T` and `C`), `dthetaT_phiavg`, `dthetaC_phiavg`, `dzup_phiavg`, `advT`, and
+  `advC` are included when inputs allow. Advection means **positive**
+  `u dot grad(scalar)`; theta is colatitude, and `dzup_phiavg` is the axial
+  derivative at fixed cylindrical radius.
+- Example selection: `--output T T_anomaly ur viscosity advT`. VTK sampling and
+  derived calculations still run on the sampled grid, and `--output` filters
+  which `.f32` volumes are written to the bundle.
 - `--no-gradients` disables gradients/advection/mean derivatives;
   `--no-m0-fields` disables longitude means/fluctuations and mean derivatives.
 - No magnetic field, field lines, core dynamo Rayleigh numbers or dynamo `N2`
@@ -210,8 +215,10 @@ claim the mantle dataset contains an inner core or magnetic core values.
 
 Conversion is staged and validated before replacing an existing bundle. Failed
 conversions preserve the previous output. `--incremental` fingerprints the input,
-all referenced PVTU pieces, options and converter code, then skips a complete
-unchanged output. It does not currently cache individual VTK interpolation jobs.
+all referenced PVTU pieces, options and converter code in
+`conversion_manifest.json`, then skips a complete unchanged output (whole-bundle
+skip; pass `--force` to recompute unconditionally). It does not cache individual
+VTK interpolation jobs.
 
 ## Published CMB heat-flux coefficients
 

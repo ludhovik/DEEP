@@ -1,4 +1,6 @@
-# v0.4.0 — static hosted/local-data viewer
+# v0.4.0 — static hosted/local-data viewer (release notes)
+
+> **Note:** For the complete current viewer manual (including on-demand rendering, WebGL recovery, per-pixel spherical LUT shaders, Gauss polar caps, Chebyshev equatorial slices, smooth polar-capped isosurfaces, and Vite 8 builds), see [docs/VIEWER_GUIDE.md](docs/VIEWER_GUIDE.md) and [BUILD_VALIDATION.md](BUILD_VALIDATION.md).
 
 ## Canonical scalar field names (2026-09-11)
 

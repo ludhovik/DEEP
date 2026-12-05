@@ -1,7 +1,10 @@
+# Shared scientific dependencies for the Leeds Dynamo Code and XSHELLS converters.
 numpy
 scipy
 h5py
 matplotlib
+# pyxshells is required only for tools/convert_xshells_to_viewer.py (not Leeds).
 pyxshells
 # shtns must also be installed and importable in the runtime environment.
-# cartopy is optional and is used only by plotting helpers in modules.py.
+# netCDF4 is optional (improves NetCDF4 attribute reading; h5py/scipy fallbacks exist).
+# cartopy is optional and is used only by legacy plotting helpers in modules.py.

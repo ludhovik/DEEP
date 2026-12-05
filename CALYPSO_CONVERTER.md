@@ -80,14 +80,22 @@ physical-field export pipeline. Run `--help` for the complete list.
 
 - Native spectral truncation, with `--spectral-lmax 0` retaining everything;
   radial/colatitude/longitude downsampling preserves physical boundaries.
-- Velocity `ur`, `ut`, `up`, cylindrical `us`, `uz`, speed and helicity.
-- Magnetic `Br`, `Bt`, `Bp`, strength, azimuthal means and fluctuations.
-- Temperature/codensity as `T`, composition as `C`, and pressure as `P` when
-  present. Unsuffixed scalar diagnostics retain `m=0`; `_nom0` removes it.
+- Velocity & vorticity: `ur`, `ut`, `up`, cylindrical `us`, `uz`, `Uabs`,
+  kinetic `helicity`, and `vort_r`, `vort_theta`, `vort_phi`, `vort_s`,
+  `vort_z`, `vort_abs`.
+- Magnetic `Br`, `Bt`, `Bp`, `Babs`, azimuthal means (`*_phiavg`), and
+  fluctuations (`*_nom0`).
+- Native `temperature` as `T`, `composition` as `C`, and `pressure` as `P`
+  when present, plus spherical and cylindrical scalar gradients
+  (`grad_r/theta/phi/s/z` and `*_nom0`), mean derivatives (`dthetaT_phiavg`,
+  `dthetaC_phiavg`, `dzup_phiavg`), and scalar advection (`advT`, `advC`).
+  Unsuffixed scalar diagnostics retain `m=0`; `_nom0` removes it.
 - `N2` and `N2_nom0` when buoyancy and rotation coefficients can be resolved.
-- Optional `--emf` and `--induction`, CMB/Earth magnetic maps, internal and
-  exterior field lines with connected return branches, pairing identifiers
-  and field strengths usable by the viewer's B² tubes.
+- Optional `--emf` (7 fields) and `--induction` (5 fields), CMB/Earth magnetic
+  maps, internal and exterior field lines with connected return branches,
+  pairing identifiers, and field strengths usable by the viewer's B² tubes.
+- Selective field export via `--output FIELD [FIELD ...]` (skips unused
+  transforms, diagnostics, maps, and field lines).
 - `--incremental`, `--cache-dir`, `--force`, sequences, validated atomic
   publication and previous-output backups.
 - Full-sphere centre handling and resolved inner-core magnetic volumes.
@@ -102,8 +110,9 @@ fixed by the analytic formula; `--external-btheta-sign` is accepted only for
 command compatibility. `--modules-dir` is a compatibility option; this reader does not use `modules.py`.
 Missing dimensionless parameters are prompted interactively, as in the other
 converters; `--no-parameter-prompt` disables these prompts. Native momentum
-coefficients retain their N2 convention; answers only fill absent factors, while
-explicit Rayleigh CLI overrides retain their documented overriding behaviour.
+coefficients retain their `N2` convention unless explicitly overridden; CLI
+overrides (`--Ek`, `--Pr`, `--Sc`, `--RaT`, `--RaC`) also inject into the
+`N2` coefficient calculation when supplied.
 
 Outputs include little-endian float32 volumes in `(r, theta, phi)` order,
 `metadata.json`, `coordinates.json`, `profiles.json`, requested surface maps

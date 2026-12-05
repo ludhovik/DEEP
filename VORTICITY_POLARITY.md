@@ -113,8 +113,11 @@ then reopen the dataset in the viewer.
 
 The shared curl's pole fallback now replaces only nonfinite samples. Previously,
 a missing centre value could cause a valid near-pole angular column at other radii
-to be overwritten. This correction applies to the shared physical-space induction
-curl as well as the new vorticity output.
+to be overwritten. This correction applies to the shared physical-space curl
+used for vorticity across all six dynamo converters (Leeds, XSHELLS, MagIC,
+Calypso, QuICC, and Rayleigh — mantle converters ASPECT and StagYY do not export
+vorticity) and for induction in MagIC, Calypso, QuICC, and Rayleigh (Leeds and
+XSHELLS compute induction via `modules.curl_spat`).
 
 ## Validation
 
@@ -128,7 +131,9 @@ curl as well as the new vorticity output.
 - Incremental upgrade from the previous converter: spectral synthesis, internal
   lines, external lines and return branches reused; six vorticity fields and
   local radial samples added without changing the traced paths.
-- The public Rayleigh convection example converts to a validated 29-field bundle.
+- The public Rayleigh convection example converts to a validated **36-field**
+  bundle (29 fields when vorticity was first added, plus the 7 cylindrical
+  gradient and scalar-diagnostic fields added subsequently).
 
 Run `python3 tests/test_vorticity_polarity.py`, `bash run_converter_tests.sh`,
 `npm run test-viewer` and `npm run build` from the repository.

@@ -38,9 +38,10 @@ python3 tools/convert_rayleigh_to_viewer.py \
 ```
 
 Open `public/data_rayleigh_benchmark` with the viewer's folder picker. The
-converter exports 29 volume fields from this checkpoint, including velocity,
-thermal fields, pressure, helicity, vorticity and scalar gradients. N2 is omitted by
-default because its nondimensionalization is model-dependent.
+converter exports **36 volume fields** from this checkpoint, including velocity,
+vorticity, helicity, thermal fields, pressure, spherical and cylindrical scalar
+gradients, and scalar diagnostics (`dthetaT_phiavg`, `dzup_phiavg`, `advT`).
+N2 is omitted by default because its nondimensionalization is model-dependent.
 
 The reconstructed volume-averaged kinetic energy is **58.3478351**, within
 0.0003% of the published benchmark value **58.348**. An independent comparison
@@ -116,11 +117,13 @@ when this bundle validates. Updating the viewer fixes existing converted
 bundles without reconversion; if a saved view still places the camera inside the shell, use
 **Point of view → Reset / fit view**.
 
-Reference density must be present in `equation_coefficients`. If it is absent,
-`--constant-density 1` is available **only when a unit reference density is
-physically correct for the simulation**. It is never assumed silently. The
-reader accepts ordinary version-1 (10 constants) and version-2 reference files;
-unrecognized layouts fail rather than guessing a density.
+Reference density is read from `equation_coefficients`. Passing
+`--constant-density VALUE` explicitly overrides `equation_coefficients` (use it
+**only** when a constant reference density is physically correct for the
+simulation, such as Boussinesq runs without a reference file); it is never
+assumed silently. The reader accepts ordinary version-1 (10 constants) and
+version-2 reference files; unrecognized layouts fail rather than guessing a
+density.
 
 ### Spherical_3D physical snapshots
 
@@ -157,19 +160,26 @@ omitted. EMF and induction require both velocity and magnetism.
 
 Spherical_3D headers contain the iteration number but **no physical time**.
 The converter records unknown time as JSON `null`, or accepts `--time VALUE`
-for a single snapshot. It never treats an iteration number as a physical time.
+for a single snapshot (if passed on a checkpoint, `--time VALUE` overrides the
+checkpoint's stored time). It never treats an iteration number as a physical time.
 
 ## Shared options and incremental additions
 
 The converter uses the existing export pipeline for:
 
+- selective volume export via `--output FIELD [FIELD ...]` (prunes unused
+  transforms, diagnostics, surface maps, and field lines);
 - radial/angular downsampling and `--spectral-lmax` (default 0 keeps all);
-- vector magnitudes, cylindrical velocity, azimuthal means/fluctuations,
-  helicity and scalar gradients;
+- vector magnitudes, cylindrical velocity, vorticity (`vort_r/theta/phi/s/z/abs`),
+  azimuthal means/fluctuations, helicity, spherical and cylindrical scalar
+  gradients (`grad_r/theta/phi/s/z` and `*_nom0`), mean derivatives
+  (`dthetaT_phiavg`, `dthetaC_phiavg`, `dzup_phiavg`), and scalar advection
+  (`advT`, `advC`);
 - `--emf` and `--induction`, with the same definitions as the other converters;
 - low-degree CMB/Earth maps, internal/external magnetic field lines and connected
   return branches, line strength for B² tubes, and pairing identifiers for stride;
-- geometry selection, physical-parameter overrides and optional N2;
+- geometry selection, physical-parameter overrides, `--no-parameter-prompt`,
+  and optional N2;
 - sequences, validated atomic bundle publication, preservation of `view.DTV2`,
   and `--incremental` with optional `--cache-dir`.
 

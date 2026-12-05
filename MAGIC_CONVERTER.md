@@ -6,11 +6,23 @@ contract used by the Leeds and XSHELLS converters.
 
 ## Supported inputs
 
-The converter uses MagIC's official `MagicGraph` reader. It therefore supports
-the graphic-file variants supported by that reader, including record-marker and
+The converter uses MagIC's official `MagicGraph` reader, plus a built-in
+DEEPscope compatibility reader for complete **Version 9** fluid shells whose
+declared inner-core records are absent. It therefore supports record-marker and
 stream files, endian detection, thermal convection, composition/double
 diffusion, magnetic dynamos, pressure, phase field, and inner-core magnetic
 arrays when those quantities are present in the source file.
+
+- Archived names such as `G_a60.TAG` are accepted directly via `--graph` (no
+  rename or symbolic link is required; `a60` is preserved as an identifier and
+  does not imply time averaging). Folder/sequence discovery matches numeric
+  `G_<number>.TAG` files only.
+- When a Version 9 archive declares an inner radial grid but ends immediately
+  after the complete fluid shell, DEEPscope validates the exact shell markers
+  and reads the available shell fields without inventing inner-core data
+  (`inner_core.available = false` in `metadata.json`). Normal files (including
+  those with inner-core records) continue to use `MagicGraph`. Match the file's
+  precision with `--precision float32|float64`.
 
 This converter does not read MagIC movie, checkpoint, `B_coeff`, or radial
 profile files. Produce a `G_#.TAG` graphic snapshot from MagIC for a complete 3-D
@@ -59,14 +71,11 @@ If `--ivar` is omitted, the highest numbered matching graphic is selected. Use
 
 Add `--incremental` to retain native calculation results for later reuse,
 including when adding diagnostics or extending a sequence. The first run
-populates the cache. See [Incremental conversion](README.md#incremental-conversion)
+populates the cache. See [Shared converter options](README.md#shared-converter-options)
 for cache placement, validation and `--force`.
 
-After conversion, start DEEPscope and load:
-
-```text
-/data_magic
-```
+After conversion, open `public/data_magic` using the viewer's folder picker (or
+enter `/data_magic` during local Vite development).
 
 ## Convert a sequence
 
@@ -89,28 +98,37 @@ This writes `sequence.json` and one viewer dataset per frame below
 
 When their source quantities exist, the MagIC converter writes:
 
-- velocity: `ur`, `ut`, `up`, `us`, `uz`, `Uabs`, and kinetic `helicity`;
+- velocity & vorticity: `ur`, `ut`, `up`, `us`, `uz`, `Uabs`, kinetic
+  `helicity`, and `vort_r`, `vort_theta`, `vort_phi`, `vort_s`, `vort_z`,
+  `vort_abs`;
 - magnetic field: `Br`, `Bt`, `Bp`, and `Babs`;
 - entropy/temperature or codensity: `T`;
 - composition: `C` from MagIC `xi`;
 - MagIC-only quantities: `P` (pressure) and `Phase`;
-- azimuthal averages and `m=0`-removed variants;
-- full and `m=0`-removed scalar gradients;
+- azimuthal averages (`*_phiavg`) and `m=0`-removed variants (`*_nom0`);
+- full and `m=0`-removed spherical and cylindrical scalar gradients
+  (`grad_r/theta/phi/s/z` for `T` and `C`);
+- mean derivatives and scalar advection (`dthetaT_phiavg`, `dthetaC_phiavg`,
+  `dzup_phiavg`, `advT`, `advC`);
 - `N2` and `N2_nom0` when the required control parameters and scalar fields
   exist;
-- optional motional EMF and induction through `--emf` and `--induction`;
+- optional motional EMF (7 fields) and induction (5 fields) through `--emf` and
+  `--induction`;
 - CMB and Earth-surface radial magnetic maps;
 - shell and reconstructed exterior magnetic field lines;
 - explicit shell, full-sphere, and conducting-inner-core metadata;
-- spatial downsampling and sequence playback metadata.
+- selective field export (`--output FIELD [FIELD ...]`), spatial downsampling,
+  and sequence playback metadata.
 
-`--spectral-lmax L` removes degrees above `L` and synthesizes a smaller angular
-grid before diagnostics and line tracing. The default `0` keeps all native
-samples. Velocity and magnetic fields use vector spherical harmonics; scalar
-means are preserved. This projection requires the native Gauss latitude grid
-and still reads the full graphic snapshot first. See
-[angular spectral truncation](README.md#angular-spectral-truncation) for grid
-sizes, memory limits and the separate exterior/map cutoffs.
+`--spectral-lmax L` filters angular harmonics above degree `L` before
+diagnostics and line tracing while **preserving the original angular grid**
+(cutoff alone does not shrink `.f32` file sizes; use `--downsample-theta` and
+`--downsample-phi` separately to coarsen the exported grid). The default `0`
+keeps all native samples. Velocity and magnetic fields use vector spherical
+harmonics; scalar means are preserved. This projection requires the native Gauss
+latitude grid and still reads the full graphic snapshot first. See
+[Shared converter options](README.md#shared-converter-options) for filtering,
+downsampling, and exterior/map cutoffs (`--external-lmax`, default `32`).
 
 With `--field-line-mode both`, closed exterior arcs also seed internal return
 branches at their second CMB footpoint. The viewer retains all three connected
@@ -128,26 +146,36 @@ reconstructed potential. `--ivar 1` matches `G_1.*`, never `G_10.*`.
 Downsampling preserves radial boundaries and low-passes angular fields before
 reducing their sample counts. The CLI validates a staged bundle (or complete
 sequence) before publishing and retains the previous output as a backup. See
-[sampling and output safety](README.md#sampling-and-output-safety) for the
-backup locations, invalid-value policy, and working-grid line tracing.
+[Shared converter options](README.md#shared-converter-options) for backup
+locations, invalid-value policy, and working-grid line tracing.
 
-Useful options include:
+Useful options include (run `--help` for the complete list):
 
 ```bash
+--output ur Br T vort_z advT
+--precision float32|float64
 --spectral-lmax 128
 --downsample-r 2 --downsample-theta 2 --downsample-phi 2
+--geometry auto|full-sphere|shell|conducting-inner-core
+--fluid-inner-radius R
 --no-gradients
 --no-m0-fields
+--no-parameter-prompt
 --emf --induction
 --cmb-br-ltrunc 13
 --earth-br-ltrunc 13
+--external-lmax 32
 --field-line-mode both
 --line-seeds 360
 --skip-field-lines
+--incremental --cache-dir "$HOME/.cache/deepscope" --force
+--inner-core-only
 ```
 
-MagIC header values are used for `Ek`, `Pr`, `Sc`, `RaT`, and `RaC`. The common
-CLI overrides (`--Ek`, `--Pr`, `--Sc`, `--RaT`, and `--RaC`) remain available.
+MagIC header and log values are used for `Ek`, `Pr`, `Sc`, `RaT`, `RaC`, and
+`Pm`. Explicit CLI overrides (`--Ek`/`--E`, `--Pr`, `--Sc`, `--RaT`/`--Ra`,
+`--RaC`/`--Ra_comp`, `--Pm`) take precedence; missing values prompt
+interactively unless `--no-parameter-prompt` is passed.
 
 ## Coordinate and inner-core handling
 

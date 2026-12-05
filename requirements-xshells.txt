@@ -1,3 +1,7 @@
 numpy
 scipy
+h5py
+matplotlib
 pyxshells==2.8
+# shtns must also be installed and importable in the runtime environment
+# (required by pyxshells and modules.py).

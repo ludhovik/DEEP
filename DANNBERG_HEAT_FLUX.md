@@ -46,10 +46,12 @@ python3 -m pip install -r requirements-dannberg.txt
 python3 tools/convert_dannberg_to_viewer.py \
   --input "$ASPECT_DATA/thermochemical" --inspect
 
+DEEP_PUBLIC="${DEEP_PUBLIC:-$PWD/public}"
+
 # Last frame (nominal present day), first try:
 python3 tools/convert_dannberg_to_viewer.py \
   --input "$ASPECT_DATA/thermochemical" \
-  --out "/mnt/c/Users/wgdh881/Desktop/public/data_aspect_dannberg_present" \
+  --out "$DEEP_PUBLIC/data_aspect_dannberg_present" \
   --frame -1 --nominal-age-schedule --lmax 128 \
   --title "Dannberg 2024 — thermochemical CMB heat flux" \
   --incremental --cache-dir "$HOME/.cache/deepscope"
@@ -57,7 +59,7 @@ python3 tools/convert_dannberg_to_viewer.py \
 # Sequence, keeping one frame every 10 Myr:
 python3 tools/convert_dannberg_to_viewer.py \
   --input "$ASPECT_DATA/thermochemical" \
-  --out "/mnt/c/Users/wgdh881/Desktop/public/data_aspect_dannberg_sequence" \
+  --out "$DEEP_PUBLIC/data_aspect_dannberg_sequence" \
   --all-frames --frame-step 10 --nominal-age-schedule --lmax 128 \
   --title "Dannberg 2024 — thermochemical CMB heat flux" \
   --incremental --cache-dir "$HOME/.cache/deepscope"
@@ -65,22 +67,26 @@ python3 tools/convert_dannberg_to_viewer.py \
 
 Use `--frame-step 1` for every published frame. Use `--lmax 256` to retain
 the archived spectral bandwidth; 128 reduces resolution and file size.
-At lmax 128 each frame contains two 258 x 516 float32 surface maps (~1.1 MB).
+At lmax 128 each frame contains two 258 × 516 float32 surface maps (~1.1 MB).
+Add `--force` to recompute even when `--incremental` sees a matching
+`conversion_manifest.json` (incremental mode uses whole-bundle manifest skip
+rather than a per-field cache).
 
 ## Meaning of the exported fields
 
 - `q_CMB`: W/m², positive **out of the core into the mantle** by default.
-- `q_CMB_anomaly`: q_CMB minus its exact spherical mean (degree zero).
+- `q_CMB_anomaly`: `q_CMB` minus its exact spherical mean (degree zero).
 - `--sign archive` retains the original ASPECT bottom-boundary outward-normal
   convention, which is negative for heat entering the mantle from the core.
 - `--longitude geographic` (default) undoes the 180-degree longitude shift in
   the archived `SPH_scripts/analyze_heatflux_mpi_gmt.py`; `--longitude archive`
   retains the authors' stored longitude coordinate.
-- Schmidt normalization and Condon–Shortley phase -1 are read from the NetCDF
-  metadata and preserved during synthesis by pyshtools.
-- CMB radius is 3,481,000 m. The viewer normalizes display coordinates. The
-  two radial coordinates required by the bundle schema are display bounds;
-  **no volume field is written or implied**.
+- Schmidt normalization and Condon–Shortley phase −1 are read from the NetCDF
+  metadata and preserved during synthesis by `pyshtools`.
+- CMB radius defaults to `3481000` m and can be overridden with `--radius VALUE`
+  (in metres). The viewer normalizes display coordinates. The two radial
+  coordinates required by the bundle schema are display bounds; **no volume
+  field is written or implied**.
 
 Filenames contain **solver step numbers**, not times. The source description
 specifies a 1 Myr output schedule from model start to present day. The optional

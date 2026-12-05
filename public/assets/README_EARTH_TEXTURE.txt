@@ -1,6 +1,6 @@
 Bundled Earth texture: earth_blue_marble.png
 
-Select this image in Planet / moon surface > Image body > Earth. Other planets
+Select this image in Sun / planet / moon surface > Image body > Earth. Other planets
 and moons are documented in surfaces/CREDITS.txt. Image selection, longitude,
 radius and opacity are included in view codes.
 

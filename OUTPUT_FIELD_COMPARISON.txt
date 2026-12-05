@@ -1,53 +1,60 @@
 Leeds and XSHELLS converter output parity check
 ===============================================
+(See LEEDS_CONVERTER.md and XSHELLS_CONVERTER.md for complete current guides.)
 
-Shared field names after this patch
------------------------------------
-Velocity:
+Shared field names
+------------------
+Velocity & vorticity:
   ur, ut, up, us, uz, Uabs, helicity
+  vort_r, vort_theta, vort_phi, vort_s, vort_z, vort_abs
 
-Velocity phi averages / m0 helpers:
+Velocity phi averages / m=0 helpers (unless --no-m0-fields is used):
   ur_phiavg, ut_phiavg, up_phiavg
-  XSHELLS also keeps ur_nom0, ut_nom0, up_nom0 unless --no-m0-fields is used.
+  ur_nom0, ut_nom0, up_nom0
 
 Magnetic:
   Br, Bt, Bp, Babs
 
-Magnetic phi averages / m0 helpers:
+Magnetic phi averages / m=0 helpers (unless --no-m0-fields is used):
   Br_phiavg, Bt_phiavg, Bp_phiavg
-  XSHELLS also keeps Br_nom0, Bt_nom0, Bp_nom0 unless --no-m0-fields is used.
+  Br_nom0, Bt_nom0, Bp_nom0
 
-Optional EMF, with --emf:
+Optional EMF, with --emf (7 fields):
   EMFr, EMFt, EMFp, EMFabs
-  EMFr_fluct, EMFt_fluct, EMFp_fluct, EMFabs_fluct
+  EMFr_fluct, EMFt_fluct, EMFp_fluct
 
-Optional induction, with --induction:
+Optional induction, with --induction (5 fields):
   Ir, It, Ip, Iz, Iabs
 
 Buoyancy:
   N2, N2_nom0
 
-Scalars:
-  Leeds: T, C
-  XSHELLS: T, C
+Scalars, gradients & transport diagnostics:
+  Canonical scalars: T (temperature/codensity), C (composition)
+  T_phiavg, T_nom0, C_phiavg, C_nom0
+  grad_r/theta/phi/s/zT, grad_r/theta/phi/s/zT_nom0 (and C equivalents)
+  dthetaT_phiavg, dthetaC_phiavg, dzup_phiavg, advT, advC
 
-Reason for the scalar-name difference:
-  Leeds native C is codensity and is exported as T.
-  XSHELLS fieldT is temperature; composition is exported as C.
+Scalar mapping note:
+  Leeds native C (codensity) and XSHELLS fieldT (temperature) export as T.
+  Leeds native Comp and XSHELLS fieldC (composition) export as C.
 
 Conducting inner core logic for Leeds
 -------------------------------------
-The Leeds converter no longer uses r[0] == 0 by itself as a full-sphere test.
+The Leeds converter does not use r[0] == 0 by itself as a full-sphere test.
 If r[0] == 0, velocity coefficients are zero over a leading radial block, and
 magnetic coefficients are finite in that same block, the file is treated as:
 
   spherical_shell_conducting_inner_core
 
-Velocity/scalars are transformed on the fluid shell and embedded as zero inside
-r < r_icb. Magnetic field is allowed to occupy the conducting inner core.
+rather than full_fluid_sphere. Velocity/scalars are transformed on the fluid
+shell and masked in the solid core; magnetic fields occupy the conducting inner
+core.
 
 Manual override options:
-  --full-sphere
+  --geometry auto|full-sphere|shell|conducting-inner-core
+  --full-sphere (alias: --no-inner-core)
   --conducting-inner-core
   --fluid-inner-radius <R>
-  --inner-core-velocity-tol <tol>
+  --flow-zero-rel-tol <tol>
+  --flow-zero-abs-tol <tol>

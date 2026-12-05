@@ -41,10 +41,12 @@ support; remote record URLs provide an alternative to local folder selection.
 
 ## Validation
 
-- `npm run test-viewer`: 135 tests pass, including phone/landscape detection and
-  both manual overrides, separated touch zoom/pan, release/cancellation,
-  double-tap filtering and recentering that preserves camera distance and angle.
-- `npm run build`: succeeds; the existing large-bundle advisory remains.
+- `npm run test-viewer`: **319 tests** pass across 20 test files, including
+  phone/landscape detection and both manual overrides, separated touch zoom/pan,
+  release/cancellation, double-tap filtering, and recentering that preserves
+  camera distance and angle.
+- `npm run build`: succeeds cleanly with Vite 8 chunk splitting (no large-bundle
+  warning).
 - Chromium with a touch viewport and the bundled dataset: inspected the phone
   view and Fields panel, exercised all five tabs, landscape orientation and
   return to desktop. Reloading the dataset and reopening panels left one controls

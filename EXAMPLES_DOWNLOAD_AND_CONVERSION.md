@@ -1,39 +1,42 @@
-# DEEP: download and convert the six selected examples
+# Worked Examples: Download & Conversion Guide
 
-Checked on 13 September 2026. Run these commands in **WSL/Bash**, starting in your
-DEEP repository: the directory containing `tools/` and `requirements-rayleigh.txt`.
+This guide provides reproducible **Linux / WSL / macOS (Bash)** commands to download, verify, extract, and convert published open simulation datasets into DEEPscope bundles. Run all commands from the root of your `DEEP` checkout (the directory containing `tools/` and `requirements-*.txt`).
 
-The Ganymede motional-induction example by **Cabanes, Gastine and Fournier** is
-already your `Weber22_deep_T0` case. “Weber22” names the imposed magnetic-field
-model, not the authors of the ocean simulation. The original and symlinked
-Duarte commands also describe one example. There are therefore **six distinct
-examples** in your list.
+For converter installation details across all nine supported codes, see [README.md → Converter setup](README.md#converter-setup) and [docs/README.md](docs/README.md).
 
-| Example | Published source | Download | Output folder under Desktop/public |
-|---|---|---|---|
-| Rayleigh solar tachocline MHD | [Matilsky et al., Zenodo 7117669](https://zenodo.org/records/7117669) | `MHD_Case.zip`, 1.25 GB | `data_rayleigh_tachocline` |
-| Rayleigh hydrodynamic benchmark | [Rayleigh Sample Outputs, Zenodo 13376792](https://zenodo.org/records/13376792) | `benchmark_outputs.zip`, 9.02 MB | `data_rayleigh_benchmark` |
-| Wu: `pm2ra10e7` | [Wu, Zenodo 8036223](https://zenodo.org/records/8036223) | `pub_data.zip`, 3.64 GB; shared with the next case | `data_magic_Wu24_2` |
-| Wu: `pm2ra200e7` | [Wu, Zenodo 8036223](https://zenodo.org/records/8036223) | Same ZIP, downloaded once | `data_magic_Wu24` |
-| Ganymede: `Flow_Rm1p77_Weber22_deep_T0` | [Cabanes, Gastine and Fournier, Zenodo 16612142](https://zenodo.org/records/16612142) | `MI_Gany.tgz`, 19.10 GB, containing another `.tgz` | `data_magic_Weber22` |
-| Duarte18 Jupiter snapshot | [MagIC Jupiter, Edmond, DOI 10.17617/3.1Q](https://doi.org/10.17617/3.1Q) | Original `G_a60.vcondInteriorModelRa6e7a13sig02rat090Pm2Pr01ag` binary | `data_magic_Duarte18` |
+## Overview of published examples (11)
 
-Sizes above are decimal bytes rounded for display. Your Wu24 output labels are
-preserved; the archive itself is named `pub_data_Wu2023`.
+| # | Example | Code | Published source | Download | Default output folder |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | Hydrodynamic benchmark (`00040000`) | Rayleigh | [Rayleigh Sample Outputs, Zenodo 13376792](https://zenodo.org/records/13376792) | `benchmark_outputs.zip` (9.02 MB) | `data_rayleigh_benchmark` |
+| 2 | Solar tachocline MHD (`50200000`) | Rayleigh | [Matilsky et al., Zenodo 7117669](https://zenodo.org/records/7117669) | `MHD_Case.zip` (1.25 GB) | `data_rayleigh_tachocline` |
+| 3 | Hemispherical dynamo (`pm2ra10e7`) | MagIC | [Wu, Zenodo 8036223](https://zenodo.org/records/8036223) | `pub_data.zip` (3.64 GB; shared with #4) | `data_magic_Wu24_2` |
+| 4 | Hemispherical dynamo (`pm2ra200e7`) | MagIC | [Wu, Zenodo 8036223](https://zenodo.org/records/8036223) | Same ZIP as #3 | `data_magic_Wu24` |
+| 5 | Ganymede ocean (`Flow_Rm1p77_Weber22_deep_T0`) | MagIC | [Cabanes, Gastine & Fournier, Zenodo 16612142](https://zenodo.org/records/16612142) | `MI_Gany.tgz` (19.10 GB; nested `.tgz`) | `data_magic_Weber22` |
+| 6 | Jupiter dynamo (`G_a60.*`, Duarte18) | MagIC | [MagIC Jupiter, Edmond, DOI 10.17617/3.1Q](https://doi.org/10.17617/3.1Q) | Direct binary download from Edmond | `data_magic_Duarte18` |
+| 7 | Mantle initial condition (`_t00035`) | StagYY | [Langemeyer, Lowman & Tackley (2021), CC0](STAGYY_CONVERTER.md#verified-dataset) | ~153 MB via `download_stagyy_example.py` | `data_stagyy_Langemeyer21` |
+| 8 | Tectonic mantle (`PJB6_YS1`, 10 frames) | StagYY | [Mallard et al. (2016), Zenodo 20728077](https://doi.org/10.5281/zenodo.20728077) | `PJB6_YS1.tar.gz` (1.34 GB) | `data_stagyy_Mallard16` |
+| 9 | World Builder 3-D plume (initial condition) | ASPECT | [ASPECT GitHub `3d_sphere_plume.vtu`](ASPECT_CONVERTER.md#small-tested-example-a-3-d-mantle-plume-initial-condition) | Single `.vtu` file | `data_aspect_plume` |
+| 10 | 3-D spherical-shell convection benchmark | ASPECT | [Euen et al. (2023), DOI 10.7294/22803335](https://doi.org/10.7294/22803335) | `3Dsphericalshell_paper_ASPECT.tar.gz` (7.50 GB) | `data_aspect_A1` |
+| 11 | Plate-driven CMB heat-flux history | Dannberg (2024) | [Dannberg et al. (2024), Zenodo 10642097](https://doi.org/10.5281/zenodo.10642097) | `data_package.zip` (3.54 GB) | `data_aspect_dannberg_present` |
 
-## 1. Common setup
+*(For verified Calypso and QuICC/EPM dynamo benchmark examples, see [CALYPSO_CONVERTER.md](CALYPSO_CONVERTER.md) and [QUICC_CONVERTER.md](QUICC_CONVERTER.md). File sizes above are decimal bytes rounded for display.)*
 
-Run this once in the terminal you will use for the following commands:
+---
+
+## 1. Common setup (Examples 1–6: Rayleigh & MagIC)
+
+Set portable workspace variables once in your shell session (override `DEEP_PUBLIC` to write bundles anywhere outside the repository if you prefer):
 
 ```bash
 DEEP_ROOT="$PWD"
-DEEP_PUBLIC="/mnt/c/Users/wgdh881/Desktop/public"
-DEEP_INPUT="$DEEP_PUBLIC/input"
-DEEP_CACHE="$HOME/.cache/deepscope"
+DEEP_PUBLIC="${DEEP_PUBLIC:-$DEEP_ROOT/public}"
+DEEP_INPUT="${DEEP_INPUT:-$HOME/Downloads/deepscope_inputs}"
+DEEP_CACHE="${DEEP_CACHE:-$HOME/.cache/deepscope}"
 MAGIC_ROOT="$DEEP_ROOT/../magic"
 MAGIC_PYTHON="$MAGIC_ROOT/python"
 
-mkdir -p "$DEEP_INPUT" "$DEEP_CACHE"
+mkdir -p "$DEEP_PUBLIC" "$DEEP_INPUT" "$DEEP_CACHE"
 
 python3 -m pip install -r requirements-rayleigh.txt -r requirements-magic.txt
 
@@ -42,28 +45,25 @@ if [ ! -d "$MAGIC_PYTHON/magic" ]; then
 fi
 ```
 
-MagIC conversion uses its Python reader; you do not need to compile or run the
-MagIC solver. Rayleigh conversion uses the reader included in DEEP.
+- MagIC conversion uses MagIC's pure-Python `MagicGraph` reader (no compiled Fortran solver build is required).
+- Rayleigh conversion uses the pure-Python reader bundled in `DEEP`.
+- For Examples 7–11, install the converter-specific requirements file (`requirements-stagyy.txt`, `requirements-aspect.txt`, or `requirements-dannberg.txt`) as shown in each converter's guide.
 
-### Check Rayleigh support
-
-This repository includes the Rayleigh reader update needed for the solar
-checkpoint's three radial domains. Check the converter options:
+Verify Rayleigh multi-domain checkpoint support:
 
 ```bash
 python3 tools/convert_rayleigh_to_viewer.py --help
 ```
 
-The help should include `--radial-interface-tolerance`. The commands below use
-this option explicitly for the solar case; the default remains strict for
-other datasets. No separate patch is needed with this version of DEEP.
+The help output includes `--radial-interface-tolerance`, used below for the three-domain solar tachocline checkpoint (default tolerance remains strict for single-domain datasets).
+
+---
 
 ## 2. Rayleigh hydrodynamic benchmark
 
-Source: [Rayleigh Sample Outputs](https://zenodo.org/records/13376792).
-The case has velocity, a thermal scalar and pressure, with no magnetic field.
+Source: [Rayleigh Sample Outputs (Zenodo 13376792)](https://zenodo.org/records/13376792). Contains velocity, temperature, and pressure (no magnetic field).
 
-Download, verify and extract:
+Download, verify checksum, and extract:
 
 ```bash
 curl -fL --retry 5 --continue-at - \
@@ -91,23 +91,15 @@ python3 tools/convert_rayleigh_to_viewer.py \
   --no-earth-br
 ```
 
-This exact conversion was run successfully with the updated reader: 33 volume
-fields on a `48 × 64 × 128` grid. The official benchmark kinetic-energy test
-also passed. No angular truncation is needed for this small example.
+Expected output: **36 volume fields** on a `48 × 64 × 128` grid (velocity, vorticity, helicity, `T`, `P`, spherical & cylindrical `T` gradients, and scalar diagnostics `dthetaT_phiavg`, `dzup_phiavg`, `advT`). No angular truncation or downsampling is needed for this small dataset.
+
+---
 
 ## 3. Rayleigh solar tachocline MHD
 
-Source: [Confinement of the Solar Tachocline by Dynamo Action in the Radiative
-Interior](https://zenodo.org/records/7117669).
+Source: [Confinement of the Solar Tachocline by Dynamo Action in the Radiative Interior (Zenodo 7117669)](https://zenodo.org/records/7117669).
 
-**You already downloaded and extracted this case successfully.** Reuse it:
-
-```bash
-RAYLEIGH_MHD_CASE="$HOME/Downloads/rayleigh_7117669/Case_M"
-```
-
-For a fresh download in the common input folder instead, run this optional
-block and then use its `RAYLEIGH_MHD_CASE` value:
+Download, verify checksum, and extract:
 
 ```bash
 mkdir -p "$DEEP_INPUT/rayleigh-tachocline"
@@ -127,7 +119,7 @@ curl -fL --retry 5 --continue-at - \
 RAYLEIGH_MHD_CASE="$DEEP_INPUT/rayleigh-tachocline/Case_M"
 ```
 
-Convert using the included reader:
+Convert checkpoint `50200000`:
 
 ```bash
 python3 tools/convert_rayleigh_to_viewer.py \
@@ -144,33 +136,18 @@ python3 tools/convert_rayleigh_to_viewer.py \
   --no-earth-br
 ```
 
-The `W`, `Z`, `A`, `C`, `T`, `P`, `grid_etc`, `equation_coefficients` and
-`main_input` files must remain together. The density is taken from the supplied
-reference file; do not replace it with unit density. Native `C` is a magnetic
-potential, not a composition field.
+Notes:
+- Keep `W`, `Z`, `A`, `C`, `T`, `P`, `grid_etc`, `equation_coefficients`, and `main_input` together in the checkpoint folder. Reference density is read from `equation_coefficients` (do not pass `--constant-density`). Native `C` is a magnetic potential, not composition.
+- The three radial domains are reconstructed independently. At degree 128, the largest discontinuity across domain interfaces is **0.743% of max `|Bp|`**; `--radial-interface-tolerance 0.01` accepts differences up to 1% and averages duplicated interface rows for visualization (`rayleigh.radial_domains` in `metadata.json` records the measured differences). Gradients and curls right at the interface depend on this averaging.
+- Expected output: **58 volume fields** and **364 internal field lines** (the requested 360 seeds snap to a regular `13 × 28` grid). Note that `--spectral-lmax 128` filters angular harmonics from degree 255 to 128 while **retaining the native angular grid** (`190 × 384 × 768`); add `--downsample-theta 3 --downsample-phi 3` (or `2`) if you want smaller exported `.f32` files.
 
-The three radial domains are reconstructed independently. This source has
-small differences between reconstructed values on the two sides of an
-interface: at degree 128, the largest is **0.743% of the maximum absolute Bp
-field**. The explicit tolerance `0.01` permits differences up to 1% and averages
-each duplicated interface pair for visualization. Every other radial sample is
-preserved. The measured differences and tolerance are saved under
-`rayleigh.radial_domains` in `metadata.json`. Gradients and curls near those
-interfaces depend on this averaging and should not be treated as exact native
-interface diagnostics.
+---
 
-This command was run successfully: **55 fields**, a `190 × 130 × 260` grid,
-and **364 internal field lines**. The requested 360 seeds are adjusted to a
-regular seed grid. The angular degree is reduced from 255 to 128. The archive
-does not contain a same-time native physical snapshot for an independent
-pointwise comparison; validation includes analytic multidomain fields and the
-official separate benchmark.
+## 4. MagIC hemispherical dynamo waves (Wu, Zenodo 8036223)
 
-## 4. Download and extract both Wu cases once
+Source: [Yifan Wu's hemispherical dynamo-wave dataset (Zenodo 8036223)](https://zenodo.org/records/8036223).
 
-Source: [Yifan Wu's hemispherical dynamo-wave dataset](https://zenodo.org/records/8036223).
-Both exact graphic filenames and their matching logs were verified in the ZIP
-directory. Download the shared archive:
+Download the shared archive once and selectively extract only the two graphic files and their matching logs (~448 MB extracted):
 
 ```bash
 curl -fL --retry 5 --continue-at - \
@@ -190,9 +167,7 @@ curl -fL --retry 5 --continue-at - \
 )
 ```
 
-This extracts about 448 MB instead of unpacking all of the unrelated outputs.
-
-### Wu: `pm2ra10e7`
+### Case A: `pm2ra10e7`
 
 ```bash
 python3 tools/convert_magic_to_viewer.py \
@@ -211,7 +186,7 @@ python3 tools/convert_magic_to_viewer.py \
   --line-max-steps 4000
 ```
 
-### Wu: `pm2ra200e7`
+### Case B: `pm2ra200e7`
 
 ```bash
 python3 tools/convert_magic_to_viewer.py \
@@ -230,22 +205,15 @@ python3 tools/convert_magic_to_viewer.py \
   --line-max-steps 4000
 ```
 
-These preserve your chosen exterior and low-degree field settings. Exterior
-radii are in the simulation's length units. Earth-scaled maps are a display
-assumption for these generic spherical-shell dynamos.
+Exterior radii (`--external-rmax 40`) are in the simulation's length units. Earth-scaled surface maps (`earth_Br`) represent an Earth-radius display assumption for these generic spherical-shell dynamos; pass `--no-earth-br` if not desired.
 
-## 5. Ganymede motional induction: the Weber22 deep-ocean case
+---
 
-Source: [Cabanes, Gastine and Fournier, Data and software for: Motional induction
-in Ganymede's ocean](https://zenodo.org/records/16612142).
-The [paper's Open Research statement](https://arxiv.org/html/2603.06305v1)
-links this record and explains the Weber22 magnetic model.
+## 5. MagIC Ganymede motional induction (`Weber22_deep_T0`)
 
-If you already have the extracted `data/E1e5Ra2e9/Weber22_deep_T0` directory in
-Windows Downloads, skip the large download and extraction and use the existing
-path shown after the extraction commands.
+Source: [Cabanes, Gastine & Fournier, Data and software for: Motional induction in Ganymede's ocean (Zenodo 16612142)](https://zenodo.org/records/16612142) (see [arXiv:2603.06305](https://arxiv.org/html/2603.06305v1); "Weber22" names the imposed magnetic-field model).
 
-Download the **19.10 GB** archive:
+Download the **19.10 GB** archive and verify its MD5 checksum:
 
 ```bash
 mkdir -p "$DEEP_INPUT/ganymede"
@@ -262,9 +230,7 @@ curl -fL --retry 5 --continue-at - \
 )
 ```
 
-This is a gzip-compressed TAR containing **another gzip-compressed TAR**.
-First extract the deep-ocean archive (3.91 GB compressed), then its Weber22 T0
-directory. The two archive levels were verified directly:
+`MI_Gany.tgz` contains a nested gzip-compressed tarball (`data/E1e5Ra2e9.tgz`, 3.91 GB). Extract the `Weber22_deep_T0` directory (selective `tar` extraction still scans the full archive):
 
 ```bash
 tar -xzf "$DEEP_INPUT/MI_Gany.tgz" \
@@ -278,15 +244,7 @@ tar -xzf "$DEEP_INPUT/ganymede/data/E1e5Ra2e9.tgz" \
 GANYMEDE_CASE="$DEEP_INPUT/ganymede/data/E1e5Ra2e9/Weber22_deep_T0"
 ```
 
-Selective TAR extraction still scans the compressed archive; allow it to
-finish. If you are reusing the files from your original command, set this
-instead:
-
-```bash
-GANYMEDE_CASE="/mnt/c/Users/wgdh881/Downloads/data/E1e5Ra2e9/Weber22_deep_T0"
-```
-
-Convert your selected `G_7` snapshot:
+Convert snapshot `G_7`:
 
 ```bash
 python3 tools/convert_magic_to_viewer.py \
@@ -301,49 +259,28 @@ python3 tools/convert_magic_to_viewer.py \
   --no-earth-br
 ```
 
-The graph filename is the one you supplied. The complete 19 GB archive was not
-downloaded or converted in this session. Your existing extracted path can be
-used immediately.
+Notes:
+- This converts the total magnetic field stored in the snapshot. It does **not** subtract the motionless-ocean background field (which the paper uses to isolate the ocean's induced signal), and `--induction` exports `curl(u × B)` rather than the full time derivative.
+- Shell-only field lines and `--no-earth-br` are appropriate because the simulation combines imposed internal and external magnetic sources.
 
-This exports the magnetic field stored in that snapshot. It does **not** isolate
-the ocean's motional signal, which the paper defines as the difference between
-the matched moving-ocean and motionless-ocean solutions. Likewise, `--induction`
-exports `curl(u × B)`, not that difference or the full magnetic time derivative.
-Shell-only field lines and `--no-earth-br` preserve your choice for this model
-with imposed internal and external magnetic sources.
+---
 
-## 6. Duarte18 Jupiter graphic snapshot
+## 6. MagIC Jupiter snapshot (`Duarte18`, Edmond DOI `10.17617/3.1Q`)
 
-Source: [MagIC Jupiter, Edmond, DOI 10.17617/3.1Q](https://doi.org/10.17617/3.1Q).
-The [official DOI metadata](https://api.datacite.org/dois/10.17617/3.1q)
-identifies the collection, the `G_a60.*` graphic and its use in the Wicht et al.
-Jupiter analysis. Your `Duarte18` label is retained.
+Source: [MagIC Jupiter collection on Edmond (DOI 10.17617/3.1Q)](https://doi.org/10.17617/3.1Q) (used in Wicht et al. Jupiter analyses; DataCite metadata at [api.datacite.org/dois/10.17617/3.1q](https://api.datacite.org/dois/10.17617/3.1q)).
 
-**Edmond blocks automated access from this session.** I could verify the source
-record through its DOI metadata but not retrieve the current per-file download
-ID. Consequently, there is no guessed `curl` file URL here.
+Because Edmond's web interface does not expose a static unauthenticated `curl` URL for individual files, download the file in a browser:
 
-For a fresh download:
+1. Open [https://doi.org/10.17617/3.1Q](https://doi.org/10.17617/3.1Q) in your browser.
+2. Download the individual binary file `G_a60.vcondInteriorModelRa6e7a13sig02rat090Pm2Pr01ag` (no decompression needed; if you use "Download ZIP", unpack it first).
+3. Save it into `$DEEP_INPUT/duarte18/`.
 
-1. Open the source record in your normal browser.
-2. Select the original binary named
-   `G_a60.vcondInteriorModelRa6e7a13sig02rat090Pm2Pr01ag`.
-3. Save it in `C:\Users\wgdh881\Desktop\public\input\duarte18`.
-   Create that directory with the command below first if necessary.
-
-The original `G_a60…` file is already a graphic binary and needs **no
-decompression**. If you choose the website's “Download ZIP” option, unpack that
-ZIP and locate the graphic inside it; the individual-file route avoids that
-extra wrapper.
+Convert directly (DEEPscope accepts `G_a60.*` names natively — no rename or symlink is required; see [MAGIC_CONVERTER.md](MAGIC_CONVERTER.md)):
 
 ```bash
 mkdir -p "$DEEP_INPUT/duarte18"
 DUARTE_TAG="vcondInteriorModelRa6e7a13sig02rat090Pm2Pr01ag"
 DUARTE_GRAPH="$DEEP_INPUT/duarte18/G_a60.$DUARTE_TAG"
-
-if [ ! -f "$DUARTE_GRAPH" ]; then
-    DUARTE_GRAPH="/mnt/c/Users/wgdh881/Downloads/G_a60.$DUARTE_TAG"
-fi
 
 python3 tools/convert_magic_to_viewer.py \
   --graph "$DUARTE_GRAPH" \
@@ -357,25 +294,37 @@ python3 tools/convert_magic_to_viewer.py \
   --no-earth-br
 ```
 
-This automatically reuses your existing Windows Downloads file if the common
-input copy does not exist. Current DEEP accepts `G_a60…` directly: **no
-`G_60…` symbolic link is needed**. See the [current MagIC converter
-instructions](https://github.com/ludhovik/DEEP/blob/main/README.md#magic-converter).
-The available graphic is converted as stored; missing inner-core records are
-not reconstructed or invented by the compatibility reader.
+If this Version 9 archive omits inner-core records after the fluid shell, DEEPscope's built-in compatibility reader validates the complete fluid shell and exports it without inventing missing inner-core data (`inner_core.available = false` in `metadata.json`).
 
-## 7. Open and check the results
+---
 
-Open each `data_…` folder from the source table using the DEEP viewer's folder
-picker. Select the folder containing `metadata.json`, rather than the original
-archive or checkpoint directory.
+## 7. Mantle convection & CMB heat-flux examples (Examples 7–11)
 
-Rerunning a conversion with identical inputs and options uses `--incremental`
-to skip a validated unchanged bundle. Cache files stay under
-`$HOME/.cache/deepscope`, outside the published data directories.
+Each mantle/boundary converter guide contains full, checksum-verified download and conversion commands:
 
-After converting all six cases, validate their output bundles from the DEEP
-repository:
+### StagYY 3-D mantle convection → [STAGYY_CONVERTER.md](STAGYY_CONVERTER.md)
+
+- **Langemeyer, Lowman & Tackley (2021)** (CC0): genuine `128 × 384 × 64 × 2`-patch mantle initial-condition snapshot (`_t00035`, `_eta00035`, `_vp00035`; ~153 MB). Download with `python3 tools/download_stagyy_example.py --out <dir>` (verifies MD5 checksums, no unzip) and convert with `tools/convert_stagyy_to_viewer.py` (27 volume fields at `64 × 128 × 256` by default, ~227 MB).
+- **Mallard et al. (2016) `PJB6_YS1`** ([Zenodo 20728077](https://doi.org/10.5281/zenodo.20728077), CC BY 4.0): ten full 3-D Yin–Yang snapshots (`1.34 GB` archive, MD5 verified) convertible as single frames or a 10-frame sequence. Converter v1.1+ excludes redundant Yin–Yang corners (reconvert older outputs with `--force`).
+
+### ASPECT mantle convection → [ASPECT_CONVERTER.md](ASPECT_CONVERTER.md)
+
+- **World Builder 3-D plume** (LGPL-2.1, pinned commit in the official ASPECT repository): small, directly downloadable `.vtu` initial-condition mesh for quick end-to-end testing.
+- **Euen et al. (2023) 3-D spherical-shell convection benchmark** ([DOI 10.7294/22803335](https://doi.org/10.7294/22803335), CC0 1.0): `3Dsphericalshell_paper_ASPECT.tar.gz` (7.50 GB, MD5 verified in the public file index; inspect extracted `.pvd`/`.pvtu` volume paths with `--inspect` before converting).
+
+### Dannberg et al. (2024) CMB heat-flux history → [DANNBERG_HEAT_FLUX.md](DANNBERG_HEAT_FLUX.md)
+
+- **Dannberg et al. (2024)** ([Zenodo 10642097](https://doi.org/10.5281/zenodo.10642097), CC BY 4.0): plate-driven global mantle models providing spherical-harmonic CMB heat-flux maps (`q_CMB`, `q_CMB_anomaly`) over 1000–0 Ma. See [DANNBERG_HEAT_FLUX.md](DANNBERG_HEAT_FLUX.md) for selective extraction of `heat_flux/sph_thermochemical.tar.gz` (and the other 5 models) plus single-frame and `--all-frames` sequence conversion commands. No mantle volume is inferred from these surface maps.
+
+---
+
+## 8. Validate and open converted bundles
+
+Open any converted `data_*` directory (the folder containing `metadata.json` or `sequence.json`, not the raw archive or checkpoint directory) using DEEPscope's **Select primary folder** button.
+
+Rerunning any command with identical inputs and options uses `--incremental` to skip validated unchanged outputs while keeping cached intermediates under `$DEEP_CACHE` (outside published folders).
+
+Validate converted bundles from the `DEEP` repository root:
 
 ```bash
 python3 - "$DEEP_PUBLIC" <<'PY'
@@ -386,62 +335,20 @@ from tools.viewer_bundle import validate_bundle
 
 root = Path(sys.argv[1])
 names = [
-    'data_rayleigh_tachocline',
-    'data_rayleigh_benchmark',
-    'data_magic_Wu24_2',
-    'data_magic_Wu24',
-    'data_magic_Weber22',
-    'data_magic_Duarte18',
+    "data_rayleigh_benchmark",
+    "data_rayleigh_tachocline",
+    "data_magic_Wu24_2",
+    "data_magic_Wu24",
+    "data_magic_Weber22",
+    "data_magic_Duarte18",
 ]
 for name in names:
     folder = root / name
+    if not folder.exists():
+        print(name, "SKIPPED (not present)")
+        continue
     validate_bundle(folder)
-    metadata = json.loads((folder / 'metadata.json').read_text())
-    print(name, 'OK', len(metadata['fields']), 'fields')
+    metadata = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+    print(name, "OK", len(metadata["fields"]), "fields")
 PY
 ```
-
-Validation performed here: both real Rayleigh conversions, all 16 Rayleigh
-tests including the downloaded benchmark, and archive/CLI checks described
-above. The four MagIC conversions were not rerun in this session.
-
-
-## StagYY 3-D mantle convection
-
-[STAGYY_CONVERTER.md](STAGYY_CONVERTER.md) provides download and conversion
-commands for the CC0 Langemeyer, Lowman & Tackley (2021) dataset: a genuine
-128 × 384 × 64 × 2-patch mantle initial-condition snapshot with temperature,
-viscosity, velocity and pressure. Download the individual binaries with
-`tools/download_stagyy_example.py` (checksums verified; no unzip), then use
-`tools/convert_stagyy_to_viewer.py`. The default output has 27 volume fields
-at 64 × 128 × 256, with saved simulation time and native radii. This is not a
-published final-state sequence or an imposed plate reconstruction.
-
-The same guide now includes the **Mallard et al. (2016) PJB6_YS1** model:
-[ten full 3-D snapshots, CC BY 4.0](https://doi.org/10.5281/zenodo.20728077),
-with temperature, viscosity, velocity and pressure (1.34 GB archive). Version
-1.1 of the converter fixes meridional bands caused by including redundant
-Yin–Yang corners. Reconvert older outputs with `--force`.
-
-## ASPECT mantle convection
-
-[ASPECT_CONVERTER.md](ASPECT_CONVERTER.md) contains full commands for two examples:
-
-- A small, tested 3-D World Builder plume initial-condition mesh from the official
-  ASPECT repository (download directly as VTU; not an evolved simulation).
-- Euen et al. (2023), the public 3-D spherical-shell ASPECT/CitcomS convection
-  benchmark, [DOI 10.7294/22803335](https://doi.org/10.7294/22803335). Its separate
-  ASPECT archive is 7.50 GB, with verified download URL and MD5. Internal volume
-  file paths and conversion of this archive remain unverified here because the
-  file download returned HTTP 403.
-
-The converter handles VTU/PVTU volumes and PVD time sequences with physical
-radii and available times, including volume fields for the viewer's Mollweide
-map and longitude-average calculator. It requires `requirements-aspect.txt`.
-
-## ASPECT: plate-reconstruction-driven CMB heat-flux history
-
-The Dannberg et al. (2024) dataset provides CMB heat-flux spherical harmonics
-from plate-driven global mantle models. See [DANNBERG_HEAT_FLUX.md](DANNBERG_HEAT_FLUX.md)
-for verified download paths, selective extraction, and surface/sequence
-conversion commands. No mantle volume is inferred from these maps.

@@ -1,4 +1,6 @@
-# Leeds full-sphere v2 release
+# Leeds full-sphere v2 release (historical)
+
+> **Historical release notes:** Documents the v2.0 Leeds full-sphere transform integration into `modules.py`. For current Leeds converter usage, see [LEEDS_CONVERTER.md](LEEDS_CONVERTER.md).
 
 This package combines the latest converter and viewer with the corrected Leeds
 `modules.py` implementation.

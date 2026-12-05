@@ -9,7 +9,7 @@ This release is designed to be used as a static website. End users do **not** ne
 3. Push to `main` (or run the `Deploy DEEPscope to GitHub Pages` workflow manually).
 4. Open the URL reported by the deployment job.
 
-The workflow in `.github/workflows/deploy-pages.yml` runs `npm ci`, builds the Vite application, uploads `dist/`, and deploys it to GitHub Pages.
+The workflow in `.github/workflows/deploy-pages.yml` runs `npm ci`, builds the Vite application, uploads `dist/`, and deploys it to GitHub Pages. A companion CI workflow (`.github/workflows/ci.yml`) runs the full viewer JS test suite (`npm run test-viewer`), converter Python tests (`npm run test-converters`), and production Vite build on every push and pull request.
 
 `vite.config.js` uses `base: "./"`, so the same build works for both:
 
@@ -72,26 +72,18 @@ The same CORS requirement applies.
 
 ## Figshare proxy
 
-The viewer reads the record directly from the public v2 article API, with
-`/figshare/articles/ID` as a fallback. It tries each published file URL
-directly first. If the browser cannot read that response because of a network
-or CORS error, it requests `/figshare/files/FILE_ID` from the same Worker.
-The Worker follows the Figshare storage redirect and streams the file with
-CORS permission for DEEPscope. It accepts numeric IDs, not arbitrary URLs.
+The viewer reads the record directly from the public v2 article API (including versioned Figshare DOIs such as `10.6084/m9.figshare.ID.v2` via `/v2/articles/ID/versions/V`), with `/figshare/articles/ID` (and `/figshare/articles/ID/versions/V`) on the Worker as a fallback. It tries each published file URL directly first. If the browser cannot read a response because of a CORS error, network error, timeout, HTTP `403`, `429`, or `5xx`, it requests `/figshare/files/FILE_ID` from the same Worker. The Worker follows the Figshare storage redirect and streams the file with CORS permission for DEEPscope. It accepts numeric IDs, not arbitrary URLs.
 
-A GitHub Pages deployment updates this direct-first viewer behaviour;
-deploy Worker changes separately from the repository root:
+- **Caching:** Article listing endpoints (`/figshare/articles/*`) use `Cache-Control: no-store` so published `view.DTV2` or file-ID replacements are discovered immediately. File endpoints (`/figshare/files/*`) are immutable by numeric Figshare file ID and served with `Cache-Control: public, max-age=86400, immutable`.
+- **CORS allowlist:** `cloudflare/figshare-proxy.js` allows `https://ludhovik.github.io` plus `localhost` / `127.0.0.1` origins. If you deploy DEEPscope on a fork or custom domain, add that origin to `ALLOWED_ORIGINS` before deploying your own Worker.
+
+A GitHub Pages deployment updates this direct-first viewer behaviour; deploy Worker changes separately from the repository root:
 
 ```bash
 npx wrangler deploy --config cloudflare/wrangler.jsonc
 ```
 
-The configuration targets the existing `deep-figshare-proxy` Worker and pins a
-compatibility date that supports [`cache: "no-store"`](https://developers.cloudflare.com/changelog/post/2024-11-11-cache-no-store/).
-Record responses bypass existing Cloudflare cache entries and ask browsers not
-to store them. The old Worker cached records for one hour, so deploy this update
-when replacing `view.DTV2` files in published Figshare records. To check the file route from a terminal, use a
-current metadata file ID, for example:
+The configuration targets the `deep-figshare-proxy` Worker and pins a compatibility date that supports [`cache: "no-store"`](https://developers.cloudflare.com/changelog/post/2024-11-11-cache-no-store/). To check the file route from a terminal, use a current metadata file ID, for example:
 
 ```bash
 curl -fsS -D - -o /dev/null -H 'Origin: https://ludhovik.github.io' \
@@ -100,10 +92,7 @@ curl -fsS -D - -o /dev/null -H 'Origin: https://ludhovik.github.io' \
 
 Expect HTTP 200 and `Access-Control-Allow-Origin: https://ludhovik.github.io`.
 
-After updating both deployments, refresh DEEPscope once to load the new code.
-Subsequent saved-view updates need only be published and the dataset reopened.
-Use the exact filename `view.DTV2`; a sequence-root view beside `sequence.json`
-takes precedence over its initial frame's view.
+After updating both deployments, refresh DEEPscope once to load the new code. Subsequent saved-view updates need only be published and the dataset reopened. Use the exact filename `view.DTV2`; a sequence-root view beside `sequence.json` takes precedence over its initial frame's view.
 
 ## Privacy model
 

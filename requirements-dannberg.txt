@@ -1,4 +1,5 @@
 numpy
+scipy
 pyshtools>=4.10
 xarray
 netCDF4

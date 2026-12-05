@@ -60,9 +60,10 @@ printf '%s  %s\n' "10f8a6ce4a4229bd45739e5f052495e1" \
   "$STAGYY_MALLARD/PJB6_YS1.tar.gz" | md5sum -c - &&
 tar -xzf "$STAGYY_MALLARD/PJB6_YS1.tar.gz" -C "$STAGYY_MALLARD"
 
+DEEP_PUBLIC="${DEEP_PUBLIC:-$PWD/public}"
 python3 tools/convert_stagyy_to_viewer.py \
   --input "$STAGYY_MALLARD/PJB6_YS1/PJB6_YS1_Rh32_t00039" \
-  --out "/mnt/c/Users/wgdh881/Desktop/public/data_stagyy_Mallard16" \
+  --out "$DEEP_PUBLIC/data_stagyy_Mallard16" \
   --title "StagYY — Mallard et al. 2016, PJB6_YS1" \
   --source-url "https://doi.org/10.5281/zenodo.20728077" \
   --incremental --cache-dir "$HOME/.cache/deepscope"
@@ -73,7 +74,7 @@ For the full ten-frame sequence instead:
 ```bash
 python3 tools/convert_stagyy_to_viewer.py \
   --input "$STAGYY_MALLARD"/PJB6_YS1/PJB6_YS1_Rh32_t0003[0-9] \
-  --out "/mnt/c/Users/wgdh881/Desktop/public/data_stagyy_Mallard16_sequence" \
+  --out "$DEEP_PUBLIC/data_stagyy_Mallard16_sequence" \
   --source-url "https://doi.org/10.5281/zenodo.20728077" \
   --incremental --cache-dir "$HOME/.cache/deepscope"
 ```
@@ -119,12 +120,11 @@ Common filename prefix: `3Dsph_f0.547_Ra2e8_Ea3.2e5_H30_J30_Pd2e7`.
 Total: about **153 MB** (146 MiB). Other parameter files in the archive are
 not required for conversion.
 
-## Download and convert in WSL
+## Download and convert (Linux / WSL / macOS)
 
-From the DEEP repository, install into an isolated Python 3.10+ environment:
+From the root of your `DEEP` checkout, install into an isolated Python 3.10+ environment:
 
 ```bash
-cd "/mnt/c/Users/wgdh881/OneDrive - University of Leeds/DEEP"
 python3 -m venv "$HOME/.venvs/deep-stagyy"
 source "$HOME/.venvs/deep-stagyy/bin/activate"
 python3 -m pip install -r requirements-stagyy.txt
@@ -145,7 +145,7 @@ Inspect and convert:
 STAGYY_T="$STAGYY_DATA/3Dsph_f0.547_Ra2e8_Ea3.2e5_H30_J30_Pd2e7_t00035"
 python3 tools/convert_stagyy_to_viewer.py --input "$STAGYY_T" --inspect
 
-DEEP_PUBLIC="/mnt/c/Users/wgdh881/Desktop/public"
+DEEP_PUBLIC="${DEEP_PUBLIC:-$PWD/public}"
 python3 tools/convert_stagyy_to_viewer.py \
   --input "$STAGYY_T" \
   --out "$DEEP_PUBLIC/data_stagyy_Langemeyer21" \
@@ -176,12 +176,16 @@ dataset has no magnetic field.
 - `--composition-suffix c` explicitly maps a scalar `STEM_cNNNNN` to `C`,
   adding its anomaly/gradients/averages, `advC` and `dthetaC_phiavg`.
   The verified example has no composition file; C is not synthesized.
-- `--output T T_anomaly log10_eta ur advT` limits exported fields.
+- `--output T T_anomaly log10_eta ur advT` filters which `.f32` volumes are
+  written to disk after Yin–Yang interpolation and derived calculations.
   `--no-velocity`, `--no-viscosity`, `--no-gradients`, `--no-m0-fields`
   disable inputs/products. Unavailable requested fields cause an error.
 - Saved time comes from binary-header `ti_ad`, and solver step from `ti_step`.
   Here **t = 0.003811195492744446**, step **8750**, in native simulation units,
-  not Ma or years. Units flags label values; they do not rescale them.
+  not Ma or years. Optional unit-label flags (`--time-units`, `--length-units`,
+  `--velocity-units`) label values in metadata; they do not rescale data.
+- `--incremental` uses whole-bundle manifest skip via `conversion_manifest.json`
+  (no per-field calculation cache); pass `--force` to recompute unconditionally.
 
 For another run with multiple snapshots:
 

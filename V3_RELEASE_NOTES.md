@@ -1,4 +1,6 @@
-# DEEPscope 0.3.0 — converter parity release
+# DEEPscope 0.3.0 — converter parity release (historical)
+
+> **Historical release notes:** Documents v0.3.0 / converter v3.0.0 parity between Leeds and XSHELLS. For current converter guides and test status, see [docs/README.md](docs/README.md) and [BUILD_VALIDATION.md](BUILD_VALIDATION.md).
 
 This release integrates the Leeds and XSHELLS converter package v3.0.0 into the complete Three.js viewer.
 

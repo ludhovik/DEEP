@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased — separate spectral cutoff and sampling
+## Current converter versions
+
+Each converter records its own `converter_version` in `metadata.json`:
+
+| Converter | Script | `converter_version` |
+| --- | --- | --- |
+| Leeds Dynamo Code | `tools/convert_leeds_to_viewer.py` | `3.6.0` |
+| XSHELLS | `tools/convert_xshells_to_viewer.py` | `3.6.0` |
+| MagIC | `tools/convert_magic_to_viewer.py` | `3.6.0` |
+| Calypso | `tools/convert_calypso_to_viewer.py` | `3.7.2` |
+| QuICC / EPMDynamoCode | `tools/convert_quicc_to_viewer.py` | `1.1.0` |
+| Rayleigh | `tools/convert_rayleigh_to_viewer.py` | `1.1.0` |
+| StagYY | `tools/convert_stagyy_to_viewer.py` | `1.1.0` |
+| ASPECT | `tools/convert_aspect_to_viewer.py` | `1.0.0` |
+| Dannberg et al. (2024) CMB heat flux | `tools/convert_dannberg_to_viewer.py` | `1.0.0` |
+
+## Recent additions (post-3.8.0)
+
+- **New converters:** Added pure-Python/VTK/StagPy converters for **QuICC / EPMDynamoCode** (`WLFl`/`WLFm` full sphere & `SLFl`/`SLFm` shell), **Rayleigh** (`Spherical_3D` & single-/multi-domain v2 Chebyshev checkpoints), **ASPECT** (3-D spherical `.vtu`/`.pvtu`/`.pvd`), **StagYY** (legacy binary Yin–Yang mantle volumes, v1.1 redundant-corner removal), and **Dannberg et al. (2024)** CMB heat-flux spherical-harmonic maps.
+- **Vorticity & local field-line polarity:** Added 6 relative-vorticity fields (`vort_r/theta/phi/s/z/abs`) across all 6 dynamo converters and per-vertex `radial_field` polarity sampling along traced field lines (`VORTICITY_POLARITY.md`).
+- **Cylindrical gradients, mean derivatives & scalar advection:** Added `grad_s*`, `grad_z*` (and `_nom0`), `dthetaT/C_phiavg`, `dzup_phiavg`, `advT`, and `advC` across the 6 dynamo converters (and mantle equivalents in ASPECT/StagYY), plus Cartesian `r=0` gradient handling on full spheres.
+- **Selective export & native parameters:** Added `--output FIELD [FIELD ...]` across all 8 volume converters, native metadata parameter reading with `--no-parameter-prompt`, and Leeds `--skip-inner-core-data`.
+- **MagIC compatibility & CI:** Added direct `G_a<N>.TAG` support, Version 9 fluid-shell compatibility reader (when IC records are absent), SciPy 1.14+ `interp2d` import guard in `modules.py`, and GitHub Actions CI running all 219 converter tests (`npm run test-converters`).
+
+## Separate spectral cutoff and sampling
 
 - Keep the no-cutoff reconstruction grid when applying `--spectral-lmax` in
   Leeds, XSHELLS, MagIC, Calypso, QuICC and both Rayleigh input paths.

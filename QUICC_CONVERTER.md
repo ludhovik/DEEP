@@ -53,10 +53,14 @@ converters; every requested index must exist. Output publication is staged
 and validated; a failed conversion keeps the previously published bundle.
 
 The output includes `.f32` fields, explicit coordinates, amplitudes,
-cylindrical velocity components, azimuthal means and fluctuations, helicity,
-scalar gradients, optional motional EMF and induction, CMB/surface maps and
-paired internal/exterior lines with return branches. View files, viewer line
-stride pairing and B² tubes use the ordinary DEEPscope bundle format.
+cylindrical velocity components, vorticity (`vort_r/theta/phi/s/z/abs`),
+azimuthal means and fluctuations, helicity, spherical and cylindrical scalar
+gradients (`grad_r/theta/phi/s/z` and `*_nom0`), mean derivatives and scalar
+advection (`dthetaT/C_phiavg`, `dzup_phiavg`, `advT`, `advC`), optional motional
+EMF and induction, CMB/surface maps, and paired internal/exterior lines with
+return branches. Pass `--output FIELD [FIELD ...]` to export only a specific
+subset of volume fields. View files, viewer line stride pairing and B² tubes use
+the ordinary DEEPscope bundle format.
 
 `--spectral-lmax 0` (default) retains every native mode. A positive cutoff
 removes higher degrees before vector/scalar synthesis and keeps the original
@@ -178,10 +182,14 @@ gradients are still exported. Select the convention appropriate to the model:
   absent conductive background.
 - `--n2-convention none`: omit N2 (default).
 
-CLI parameter overrides apply to these calculations. Missing factors leave the
-corresponding contribution absent; metadata records native parameters and the
-chosen convention. Other quantities retain native simulation units. Conversion
-alone does not make amplitudes from different nondimensional models comparable.
+CLI parameter overrides (`--Ek`, `--Pr`, `--Sc`, `--RaT`, `--RaC`, `--Pm`)
+apply to these calculations. Interactive terminals prompt for missing
+dimensionless parameters (even when `--n2-convention none` is active) unless
+`--no-parameter-prompt` is passed or the command runs non-interactively.
+Missing factors leave the corresponding contribution absent; metadata records
+native parameters and the chosen convention. Other quantities retain native
+simulation units. Conversion alone does not make amplitudes from different
+nondimensional models comparable.
 
 ## Verified online dynamo example
 
@@ -221,7 +229,7 @@ Archive size: 8,901,643 bytes. SHA-256:
 
 ## Verified spherical-shell example
 
-The user's [BoussinesqShellDynamo Explicit v0.8.0 archive](https://gitlab.ethz.ch/quicc/test-benchmarks/-/raw/v0.8.0/ref/BoussinesqShellDynamo/Explicit.tar.gz)
+The [BoussinesqShellDynamo Explicit v0.8.0 archive](https://gitlab.ethz.ch/quicc/test-benchmarks/-/raw/v0.8.0/ref/BoussinesqShellDynamo/Explicit.tar.gz)
 is supported. Extract it, then use the same conversion options:
 
 ```bash
@@ -238,7 +246,8 @@ python3 tools/convert_quicc_to_viewer.py \
 
 This state is SLFl, N=23, L=M=47, \(r_i=0.5384615384615384\),
 \(r_o=1.5384615384615383\), E=0.0005, Pm=5, Pr=1, Ra=50.
-A complete export with 36 tracing seeds produced 46 volumes and 36 exterior
+A complete export with 36 tracing seeds produces **59 volumes** (including
+vorticity, cylindrical gradients, and scalar diagnostics) and 36 exterior
 arcs with all return branches connected. Native `state0000` energy comparison:
 
 | Quantity | Native reference | Reconstructed |

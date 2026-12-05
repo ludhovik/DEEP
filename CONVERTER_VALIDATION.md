@@ -1,4 +1,6 @@
-# Validation report
+# Validation report (historical v3.0–v3.5)
+
+> **Historical record:** This file archives converter validation checks from releases v3.0.0–v3.5.0 (Leeds, XSHELLS, and MagIC). For current test counts across all nine converters (**219 Python tests** across 19 files and **319 JS viewer tests** across 20 files) and GitHub Actions CI status, see [BUILD_VALIDATION.md](BUILD_VALIDATION.md).
 
 ## Incremental calculation reuse (3.5.0, 2026-09-07)
 
