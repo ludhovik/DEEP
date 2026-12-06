@@ -67,7 +67,7 @@ npm run preview
 - **Figshare:** Paste any public article URL, API URL, DOI (including versioned DOIs such as `https://doi.org/10.6084/m9.figshare.ARTICLE_ID.v2`), or shorthand `figshare:ARTICLE_ID` (append `/subfolder/path` when an article holds multiple datasets). Files must be uploaded individually rather than inside a single `.zip` archive; single nested wrapper folders are detected automatically. DEEPscope queries `api.figshare.com` directly first and falls back to its CORS proxy automatically on CORS, network, HTTP `403`/`429`, or `5xx` errors.
 - **Zenodo:** Paste a record URL (`https://zenodo.org/records/RECORD_ID`), API URL, DOI (`https://doi.org/10.5281/zenodo.RECORD_ID`), or `zenodo:RECORD_ID[/subfolder/path]`. Upload converted files individually while preserving `frames/<id>/...` paths for sequences.
 - **Other public HTTP storage:** Works with any static/object host that serves raw files with CORS `GET` headers and preserves directory structure. Ordinary Google Drive, Dropbox, and OneDrive folder-sharing web pages do not expose CORS-readable raw file trees.
-- **Direct & comparison links:** Append `?dataset=<url-or-shorthand>` (plus optional `&secondary=<url-or-shorthand>` for dual-dataset views), or open `compare.html?a=<datasetA>&b=<datasetB>` for pre-loaded side-by-side comparison. The **Copy link** button generates shareable URLs automatically (and the launcher includes one-click published Figshare examples). See [GITHUB_PAGES.md](GITHUB_PAGES.md).
+- **Direct & comparison links:** Append `?dataset=<url-or-shorthand>` (plus optional `&secondary=<url-or-shorthand>` for dual-dataset views), or open `compare.html?a=<datasetA>&b=<datasetB>` for pre-loaded side-by-side comparison. The **Copy link** button generates shareable URLs automatically. See [GITHUB_PAGES.md](GITHUB_PAGES.md).
 - **Progress, cancellation & Web Worker:** Heavy operations (isosurface marching, $B^2$ tube simplification/meshing) run off the main thread in `src/geometry-worker.js` and can be cancelled without losing the previously rendered scene.
 
 ---
@@ -304,7 +304,7 @@ See **[EXAMPLES_DOWNLOAD_AND_CONVERSION.md](EXAMPLES_DOWNLOAD_AND_CONVERSION.md)
 
 GitHub Actions (`.github/workflows/ci.yml`) runs three jobs on every push and pull request:
 
-1. **Viewer JS tests (337 tests across 24 files):**
+1. **Viewer JS tests (338 tests across 24 files):**
    ```bash
    npm run test-viewer
    ```
@@ -376,7 +376,7 @@ DEEP/
 │   ├── convert_dannberg_to_viewer.py        # Dannberg et al. (2024) CMB heat-flux converter
 │   ├── make_demo_data.py                    # Bundled demonstration generator
 │   └── ...                                  # Shared readers, caching, staging, diagnostics
-├── tests/                                   # 24 JS viewer test files (337 tests) & 19 Python files (219 tests)
+├── tests/                                   # 24 JS viewer test files (338 tests) & 19 Python files (219 tests)
 ├── index.html                               # Main viewer entry point
 ├── compare.html                             # Side-by-side comparison entry point
 ├── modules.py                               # Leeds/XSHELLS spectral helper module

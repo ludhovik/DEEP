@@ -2301,6 +2301,7 @@ async function updateEarthSurface(options = {}) {
         datasetGroup.add(earthMesh);
       }
 
+      if (earthMesh?.userData) delete earthMesh.userData.probeInfo;
       hideColourbarForSlot("earth");
       updateSurfaceAttribution(body);
     }
@@ -2595,14 +2596,6 @@ function bindDatasetLauncher() {
   openDemoDatasetButtonEl?.addEventListener("click", () => loadBundledDemoDataset());
   openUrlDatasetButtonEl?.addEventListener("click", () => loadRemoteDatasetFromLauncher());
   datasetUrlInputEl?.addEventListener("keydown", (event) => { if (event.key === "Enter") loadRemoteDatasetFromLauncher(); });
-  datasetLauncherEl?.querySelectorAll("[data-example-dataset]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const ref = button.getAttribute("data-example-dataset");
-      if (!ref) return;
-      if (datasetUrlInputEl) datasetUrlInputEl.value = ref;
-      void loadRemoteDatasetFromLauncher();
-    });
-  });
 }
 
 function getDatasetPathFromQuery() {
@@ -2654,23 +2647,28 @@ const probePointerNdc = new THREE.Vector2();
 let lastProbeMoveAt = 0;
 let lastProbeReadout = null;
 
-function tagMeshProbeInfo(mesh, {
-  slot,
-  fieldLabel,
-  sourceFieldName = null,
-  fieldObject = null,
-  field = null,
-  fixedRadius = null,
-}) {
+function tagMeshProbeInfo(mesh, options = {}) {
+  const {
+    slot,
+    fieldLabel,
+    sourceFieldName = null,
+    fieldObject = null,
+    field = null,
+    fixedRadius = null,
+    fixedRadialIndex = null,
+    clampToDomain = false,
+  } = options;
   if (!mesh) return;
   const sourceRef = fieldObject
     ? fieldSourceGrid(fieldObject)
     : (field ? fieldSourceGrid(field) : resolveFieldSource(sourceFieldName || fieldLabel));
-  const isSurface = fieldObject?.kind === "surface";
+  const isSurface = fieldObject?.kind === "cmb_surface"
+    || fieldObject?.kind === "earth_surface"
+    || fieldObject?.kind === "surface";
   const volumeField = isSurface ? null : (fieldObject?.data || field || null);
   const surfaceData = isSurface ? fieldObject.data : null;
-  const domain = volumeField && sourceRef
-    ? fieldDisplayDomain(volumeField, sourceRef)
+  const domain = volumeField && sourceRef?.coords?.r?.length
+    ? fieldDisplayDomain(volumeField)
     : null;
   if (!mesh.userData) mesh.userData = {};
   mesh.userData.probeInfo = {
@@ -2685,6 +2683,8 @@ function tagMeshProbeInfo(mesh, {
     surfaceData,
     domain,
     fixedRadius,
+    fixedRadialIndex,
+    clampToDomain,
   };
 }
 
@@ -5960,7 +5960,8 @@ async function rebuildCMB(options = {}) {
       fieldLabel: params.cmbField,
       sourceFieldName: params.cmbField,
       fieldObject,
-      fixedRadius: fieldSourceGrid(fieldObject).coords.r[radialIndex],
+      fixedRadius: withFieldGrid(fieldObject, () => radiusAtIndex(radialIndex)),
+      fixedRadialIndex: fieldObject?.kind === "volume" ? radialIndex : null,
     });
   }
   if (!renderRequestIsCurrent(request)) return;
@@ -6000,7 +6001,8 @@ async function rebuildICB(options = {}) {
       fieldLabel: params.icbField,
       sourceFieldName: params.icbField,
       field,
-      fixedRadius: fieldSourceGrid(field).coords.r[radialIndex],
+      fixedRadius: withFieldGrid(field, () => radiusAtIndex(radialIndex)),
+      fixedRadialIndex: radialIndex,
     });
   }
   setStatusSummary(`${displayBoundaryName("icb")}:${params.icbField}`);
@@ -6053,6 +6055,7 @@ async function rebuildRadialSurface(options = {}) {
       sourceFieldName: params.radialField,
       field,
       fixedRadius: sampling.radius,
+      clampToDomain: true,
     });
   }
 
@@ -6091,6 +6094,7 @@ async function rebuildEquator(options = {}) {
       fieldLabel: params.equatorField,
       sourceFieldName: params.equatorField,
       field,
+      clampToDomain: true,
     });
   }
   if (!renderRequestIsCurrent(request)) return;
@@ -6127,6 +6131,7 @@ async function rebuildEquator2(options = {}) {
       fieldLabel: params.equator2Field,
       sourceFieldName: params.equator2Field,
       field,
+      clampToDomain: true,
     });
   }
   if (!renderRequestIsCurrent(request)) return;
@@ -6193,12 +6198,14 @@ async function rebuildMeridian(options = {}) {
       fieldLabel: meridianDisplayLabel("meridian"),
       sourceFieldName: params.meridianField,
       field: rightField,
+      clampToDomain: true,
     });
     tagMeshProbeInfo(lMesh, {
       slot: independent ? "meridianLeft" : "meridian",
       fieldLabel: meridianDisplayLabel(independent ? "meridianLeft" : "meridian"),
       sourceFieldName: independent ? params.meridianLeftField : params.meridianField,
       field: leftField,
+      clampToDomain: true,
     });
   }
   if (!renderRequestIsCurrent(request)) return;
@@ -6263,12 +6270,14 @@ async function rebuildMeridian2(options = {}) {
       fieldLabel: meridianDisplayLabel("meridian2"),
       sourceFieldName: params.meridian2Field,
       field: rightField,
+      clampToDomain: true,
     });
     tagMeshProbeInfo(lMesh, {
       slot: independent ? "meridian2Left" : "meridian2",
       fieldLabel: meridianDisplayLabel(independent ? "meridian2Left" : "meridian2"),
       sourceFieldName: independent ? params.meridian2LeftField : params.meridian2Field,
       field: leftField,
+      clampToDomain: true,
     });
   }
   if (!renderRequestIsCurrent(request)) return;

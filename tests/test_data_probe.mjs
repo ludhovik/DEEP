@@ -70,6 +70,39 @@ test("sampleFieldAtPoint evaluates both 3-D volume fields and 2-D surface fields
     fixedRadius: 1.0,
   });
   assert.ok(Math.abs(surfRes.value - 3.25) < 1e-6);
+
+  // Uniform-grid dataset without coordinates.json (coords.{r,theta,phi} === null)
+  const uniformRes = sampleFieldAtPoint({ x: 1.0, y: 0, z: 0 }, {
+    coords: { r: null, theta: null, phi: null },
+    meta: { nr: 3, ntheta: 3, nphi: 4, r_inner: 0.35, r_outer: 1.0 },
+    surfaceData: surface,
+    rawName: "cmb_Br",
+    fixedRadius: 1.0,
+  });
+  assert.ok(Math.abs(uniformRes.value - 3.25) < 1e-6);
+
+  // Fixed radial shell (e.g. CMB/ICB volume display) samples that exact shell regardless of 3-D domain
+  const shellRes = sampleFieldAtPoint({ x: 1.0, y: 0, z: 0 }, {
+    coords: { r, theta, phi },
+    meta: { nr, ntheta: nt, nphi: np, r_inner: 0.35, r_outer: 1.0 },
+    field: vol,
+    rawName: "Br",
+    fixedRadius: 1.0,
+    fixedRadialIndex: nr - 1,
+  });
+  assert.ok(Math.abs(shellRes.value - (10.0 + Math.PI / 2)) < 1e-5);
+
+  // Inner-rim polygonal chord sagitta (r slightly below domain.rMin) clamps cleanly when clampToDomain=true
+  const chordRes = sampleFieldAtPoint({ x: 0.3492, y: 0, z: 0 }, {
+    coords: { r, theta, phi },
+    meta: { nr, ntheta: nt, nphi: np, r_inner: 0.35, r_outer: 1.0 },
+    field: vol,
+    domain: { start: 0, end: nr - 1, rMin: 0.35, rMax: 1.0, empty: false },
+    rawName: "T",
+    clampToDomain: true,
+  });
+  assert.ok(Math.abs(chordRes.rNorm - 0.35) < 1e-6);
+  assert.ok(Math.abs(chordRes.value - (3.5 + Math.PI / 2)) < 1e-5);
 });
 
 test("formatProbeValue, formatProbeReadout, and clampTooltipPosition format units and keep tooltip on screen", () => {

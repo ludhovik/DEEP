@@ -58,6 +58,7 @@ import {
   buildShareableViewerUrl,
   isShareableDatasetRoot,
 } from "../src/export-pipeline.js";
+import { sampleFieldAtPoint } from "../src/data-probe.js";
 
 const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 function definition(name) {
@@ -4415,4 +4416,70 @@ test("simulationTime defaults to top-center, data probe stays transient, and sec
   assert.equal(ctx.getSecondaryDatasetPathFromQuery(), "10.5518/34718712");
   ctx.window.location = { search: "?dataset=figshare:34718586" };
   assert.equal(ctx.getSecondaryDatasetPathFromQuery(), null);
+});
+
+test("tagMeshProbeInfo samples cmb_surface, earth_surface, and CMB volume fields cleanly without NaN", () => {
+  const ctx = viewer();
+  vm.runInContext(constant("displayNames") + "\nglobalThis.displayNames = displayNames;", ctx);
+  ctx.metadata = { nr: 3, ntheta: 3, nphi: 4, r_inner: 0.35, r_outer: 1.0, has_inner_core: true };
+  ctx.coords = { r: null, theta: null, phi: null };
+  vm.runInContext(definition("tagMeshProbeInfo"), ctx);
+
+  const cmbSurface = new Float32Array(3 * 4).fill(2.75);
+  const cmbMeshObj = { userData: {} };
+  ctx.tagMeshProbeInfo(cmbMeshObj, {
+    slot: "cmb",
+    fieldLabel: "cmb_Br_trunc",
+    sourceFieldName: "cmb_Br_trunc",
+    fieldObject: {
+      kind: "cmb_surface",
+      name: "cmb_Br_trunc",
+      data: cmbSurface,
+      nphi: 4,
+      viewerSource: { source: "primary", rawName: "cmb_Br_trunc", meta: ctx.metadata, coords: ctx.coords },
+    },
+    fixedRadius: 1.0,
+  });
+  assert.equal(cmbMeshObj.userData.probeInfo.surfaceData, cmbSurface);
+  assert.equal(cmbMeshObj.userData.probeInfo.field, null);
+  const cmbSample = sampleFieldAtPoint({ x: 1.0, y: 0, z: 0 }, cmbMeshObj.userData.probeInfo);
+  assert.ok(Math.abs(cmbSample.value - 2.75) < 1e-6);
+
+  const earthSurface = new Float32Array(3 * 4).fill(-0.45);
+  const earthMeshObj = { userData: {} };
+  ctx.tagMeshProbeInfo(earthMeshObj, {
+    slot: "earth",
+    fieldLabel: "earth_Br",
+    sourceFieldName: "earth_Br",
+    fieldObject: {
+      kind: "earth_surface",
+      name: "earth_Br",
+      data: earthSurface,
+      nphi: 4,
+      viewerSource: { source: "primary", rawName: "earth_Br", meta: ctx.metadata, coords: ctx.coords },
+    },
+    fixedRadius: 1.83,
+  });
+  const earthSample = sampleFieldAtPoint({ x: 1.83, y: 0, z: 0 }, earthMeshObj.userData.probeInfo);
+  assert.ok(Math.abs(earthSample.value - (-0.45)) < 1e-6);
+  assert.ok(Math.abs(earthSample.rNorm - 1.83) < 1e-6);
+
+  const vol = new Float32Array(3 * 3 * 4);
+  vol.fill(9.5, 2 * 3 * 4, 3 * 3 * 4);
+  const cmbVolMesh = { userData: {} };
+  ctx.tagMeshProbeInfo(cmbVolMesh, {
+    slot: "cmb",
+    fieldLabel: "Br",
+    sourceFieldName: "Br",
+    fieldObject: {
+      kind: "volume",
+      name: "Br",
+      data: vol,
+      viewerSource: { source: "primary", rawName: "Br", meta: ctx.metadata, coords: ctx.coords },
+    },
+    fixedRadius: 1.0,
+    fixedRadialIndex: 2,
+  });
+  const volSample = sampleFieldAtPoint({ x: 1.0, y: 0, z: 0 }, cmbVolMesh.userData.probeInfo);
+  assert.ok(Math.abs(volSample.value - 9.5) < 1e-6);
 });

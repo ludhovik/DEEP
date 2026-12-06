@@ -60,7 +60,7 @@ The `public/data/` dataset is built into the deployed website and can be used im
 
 ### Load dataset from URL
 
-Enter the URL (or Figshare/Zenodo DOI or shorthand) of a converted dataset root, or click one of the published Figshare example buttons on the launcher. Custom remote hosts must allow browser cross-origin (CORS) reads for `metadata.json`, `.f32`, and other dataset files.
+Enter the URL (or Figshare/Zenodo DOI or shorthand) of a converted dataset root. Custom remote hosts must allow browser cross-origin (CORS) reads for `metadata.json`, `.f32`, and other dataset files.
 
 The viewer can also be opened directly with shareable query parameters (or generated via **Copy link** in Quick export, **Views & comparison**, or the comparison toolbar):
 

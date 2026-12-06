@@ -31,11 +31,43 @@ export function cartesianToSpherical(x, y, z) {
   return { r, theta, phi, thetaDeg, latDeg, phiDeg };
 }
 
-export function sampleSurfaceAtAngles(surfaceData, thetaAxis, phiAxis, theta, phi) {
-  if (!surfaceData || !thetaAxis?.length || !phiAxis?.length) return NaN;
+export function resolveGridAxes(meta, coords) {
+  const nr = Math.max(0, Number(meta?.nr) || 0);
+  const nt = Math.max(0, Number(meta?.ntheta) || 0);
+  const np = Math.max(0, Number(meta?.nphi) || 0);
+  const rInner = Number.isFinite(Number(meta?.r_inner)) ? Number(meta.r_inner) : 0;
+  const rOuter = Number.isFinite(Number(meta?.r_outer)) ? Number(meta.r_outer) : 1;
+
+  const r = coords?.r?.length && (!nr || coords.r.length === nr)
+    ? coords.r
+    : (nr === 1
+      ? [rOuter]
+      : (nr > 1
+        ? Array.from({ length: nr }, (_, i) => rInner + ((rOuter - rInner) * i) / (nr - 1))
+        : []));
+  const theta = coords?.theta?.length && (!nt || coords.theta.length === nt)
+    ? coords.theta
+    : (nt === 1
+      ? [Math.PI / 2]
+      : (nt > 1
+        ? Array.from({ length: nt }, (_, i) => (Math.PI * i) / (nt - 1))
+        : []));
+  const phi = coords?.phi?.length && (!np || coords.phi.length === np)
+    ? coords.phi
+    : (np > 0
+      ? Array.from({ length: np }, (_, i) => (TWO_PI * i) / np)
+      : []);
+  return { r, theta, phi };
+}
+
+export function sampleSurfaceAtAngles(surfaceData, thetaAxis, phiAxis, theta, phi, readAt = null) {
+  if ((!surfaceData && typeof readAt !== "function") || !thetaAxis?.length || !phiAxis?.length) return NaN;
   const nt = thetaAxis.length;
   const np = phiAxis.length;
-  if (surfaceData.length < nt * np) return NaN;
+  if (!readAt && surfaceData.length < nt * np) return NaN;
+  const getCell = typeof readAt === "function"
+    ? readAt
+    : (it, ip) => surfaceData[it * np + ip];
 
   const p = phi >= phiAxis[0] && phi < phiAxis[0] + TWO_PI
     ? phi
@@ -45,8 +77,8 @@ export function sampleSurfaceAtAngles(surfaceData, thetaAxis, phiAxis, theta, ph
     : bracketAxis(phiAxis, p);
 
   const ringSample = (it) => {
-    const v0 = surfaceData[it * np + ip0];
-    const v1 = surfaceData[it * np + ip1];
+    const v0 = getCell(it, ip0);
+    const v1 = getCell(it, ip1);
     if (!Number.isFinite(v0) || !Number.isFinite(v1)) return NaN;
     return v0 + fp * (v1 - v0);
   };
@@ -56,7 +88,7 @@ export function sampleSurfaceAtAngles(surfaceData, thetaAxis, phiAxis, theta, ph
     let sum = 0;
     let wsum = 0;
     for (let ip = 0; ip < np; ip++) {
-      const v = surfaceData[it * np + ip];
+      const v = getCell(it, ip);
       if (!Number.isFinite(v)) continue;
       sum += weights[ip] * v;
       wsum += weights[ip];
@@ -92,25 +124,44 @@ export function sampleFieldAtPoint(point, {
   domain = null,
   rawName = "",
   fixedRadius = null,
+  fixedRadialIndex = null,
+  clampToDomain = false,
 } = {}) {
-  if (!point || !coords?.r?.length || !coords?.theta?.length || !coords?.phi?.length) return null;
+  if (!point) return null;
+  const axes = resolveGridAxes(meta, coords);
+  if (!axes.theta.length || !axes.phi.length) return null;
   const sph = cartesianToSpherical(point.x, point.y, point.z);
-  const sampleRadius = Number.isFinite(fixedRadius) ? fixedRadius : sph.r;
+  let sampleRadius = Number.isFinite(fixedRadius) ? fixedRadius : sph.r;
   let value = NaN;
   if (surfaceData) {
-    value = sampleSurfaceAtAngles(surfaceData, coords.theta, coords.phi, sph.theta, sph.phi);
-  } else if (field) {
+    value = sampleSurfaceAtAngles(surfaceData, axes.theta, axes.phi, sph.theta, sph.phi);
+  } else if (field && Number.isInteger(fixedRadialIndex) && fixedRadialIndex >= 0) {
+    const nt = axes.theta.length;
+    const np = axes.phi.length;
+    const baseOffset = fixedRadialIndex * nt * np;
+    value = sampleSurfaceAtAngles(
+      null,
+      axes.theta,
+      axes.phi,
+      sph.theta,
+      sph.phi,
+      (it, ip) => volumeDisplayValue(field, baseOffset + it * np + ip)
+    );
+  } else if (field && axes.r.length) {
     const effectiveDomain = domain || {
       start: 0,
-      end: coords.r.length - 1,
-      rMin: coords.r[0],
-      rMax: coords.r[coords.r.length - 1],
+      end: axes.r.length - 1,
+      rMin: axes.r[0],
+      rMax: axes.r[axes.r.length - 1],
       empty: false,
     };
+    if (clampToDomain && !effectiveDomain.empty) {
+      sampleRadius = Math.max(effectiveDomain.rMin, Math.min(effectiveDomain.rMax, sampleRadius));
+    }
     const sampler = createPolarSliceSampler(
-      coords.r,
-      coords.theta,
-      coords.phi,
+      axes.r,
+      axes.theta,
+      axes.phi,
       effectiveDomain,
       (idx) => volumeDisplayValue(field, idx),
       regularPoleField(rawName)
@@ -118,7 +169,7 @@ export function sampleFieldAtPoint(point, {
     const entries = sampler(sampleRadius, sph.theta, sph.phi);
     value = stencilValue(entries, sampler.valueAt);
   }
-  const rOuter = Number(meta?.r_outer) || coords.r[coords.r.length - 1] || 1;
+  const rOuter = Number(meta?.r_outer) || axes.r[axes.r.length - 1] || 1;
   return {
     ...sph,
     r: sampleRadius,
