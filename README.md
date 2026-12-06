@@ -67,7 +67,7 @@ npm run preview
 - **Figshare:** Paste any public article URL, API URL, DOI (including versioned DOIs such as `https://doi.org/10.6084/m9.figshare.ARTICLE_ID.v2`), or shorthand `figshare:ARTICLE_ID` (append `/subfolder/path` when an article holds multiple datasets). Files must be uploaded individually rather than inside a single `.zip` archive; single nested wrapper folders are detected automatically. DEEPscope queries `api.figshare.com` directly first and falls back to its CORS proxy automatically on CORS, network, HTTP `403`/`429`, or `5xx` errors.
 - **Zenodo:** Paste a record URL (`https://zenodo.org/records/RECORD_ID`), API URL, DOI (`https://doi.org/10.5281/zenodo.RECORD_ID`), or `zenodo:RECORD_ID[/subfolder/path]`. Upload converted files individually while preserving `frames/<id>/...` paths for sequences.
 - **Other public HTTP storage:** Works with any static/object host that serves raw files with CORS `GET` headers and preserves directory structure. Ordinary Google Drive, Dropbox, and OneDrive folder-sharing web pages do not expose CORS-readable raw file trees.
-- **Direct dataset links:** Append `?dataset=<url-or-shorthand>` to the hosted viewer URL to share a direct link to a public dataset (see [GITHUB_PAGES.md](GITHUB_PAGES.md)).
+- **Direct & comparison links:** Append `?dataset=<url-or-shorthand>` (plus optional `&secondary=<url-or-shorthand>` for dual-dataset views), or open `compare.html?a=<datasetA>&b=<datasetB>` for pre-loaded side-by-side comparison. The **Copy link** button generates shareable URLs automatically (and the launcher includes one-click published Figshare examples). See [GITHUB_PAGES.md](GITHUB_PAGES.md).
 - **Progress, cancellation & Web Worker:** Heavy operations (isosurface marching, $B^2$ tube simplification/meshing) run off the main thread in `src/geometry-worker.js` and can be cancelled without losing the previously rendered scene.
 
 ---
@@ -77,8 +77,8 @@ npm run preview
 Full documentation of every panel, shader, command, and export setting lives in **[docs/VIEWER_GUIDE.md](docs/VIEWER_GUIDE.md)** (and touch/mobile layouts in **[MOBILE_VIEW.md](MOBILE_VIEW.md)**). Highlights include:
 
 - **Scientific spherical rendering:** Per-pixel spherical LUT shaders with Gauss polar caps and Chebyshev/non-uniform equatorial & meridional interpolation, smooth vertex-welded polar-capped isosurfaces, physical units on colourbars, on-demand WebGL rendering with automatic context-loss recovery, and zero-padding exclusion for solid inner cores.
-- **Multi-layer 3-D displays:** CMB and ICB spherical surfaces, an arbitrary-radius spherical slice, two equatorial and two meridional slices (with independent halves and an on-the-fly φ-average calculator), eight-sector independent surface cutouts, positive/negative isosurfaces with swatch legends, resolved conducting inner-core magnetic slices/isosurfaces, internal & exterior magnetic field lines and energy-scaled $B^2$ tubes, and 14 bundled Sun/planet/moon reference textures.
-- **Two-dataset composites & comparison:** Overlay two datasets on completely different grids (e.g. an Earth core + mantle composite with explicit physical radii in km), or open **Side-by-side comparison** (`compare.html`) with independent camera, frame-index, and colour-scale linking.
+- **Multi-layer 3-D displays & data probe:** CMB and ICB spherical surfaces, an arbitrary-radius spherical slice, two equatorial and two meridional slices (with independent halves and an on-the-fly φ-average calculator), eight-sector independent surface cutouts, positive/negative isosurfaces with swatch legends, resolved conducting inner-core magnetic slices/isosurfaces, internal & exterior magnetic field lines and energy-scaled $B^2$ tubes, 14 bundled Sun/planet/moon reference textures, and an interactive **3-D data probe** (`Shift`+hover or **Controls → Other visualisation → Data probe**) reporting exact $(r/r_o, \theta, \text{lat}, \phi)$ and interpolated field values with units.
+- **Two-dataset composites & comparison:** Overlay two datasets on completely different grids (e.g. an Earth core + mantle composite with explicit physical radii in km), or open shareable **Side-by-side comparison** (`compare.html?a=...&b=...`) with independent camera, frame-index, and colour-scale linking.
 - **Workflow tools:** Local JavaScript **View commands** interpreter with autocomplete and searchable **All settings** catalogue, **Undo/Redo** (up to 50 states), browser-saved **Named views**, portable `DTV2:` view codes and automatic `view.DTV2` defaults, time-sequence playback with bounded LRU caching, draggable **Mollweide map** and **Simulation time** overlays, and **PNG**, **PDF**, **WebM**, and **PNG-sequence** exports.
 
 ### Mouse & keyboard quick reference
@@ -90,6 +90,7 @@ Full documentation of every panel, shader, command, and export setting lives in 
 | Pan | Right-drag (or middle-drag) |
 | Zoom | Mouse wheel / pinch |
 | Re-centre on point | Double-click (or two-finger double-tap on touch) |
+| 3-D data probe (readout / pin) | `Shift` + hover (`Shift` + click to pin) |
 | Undo / Redo | `Ctrl`/`Cmd`+`Z` · `Ctrl`/`Cmd`+`Shift`+`Z` or `Ctrl`+`Y` |
 | Camera roll / fit | `Q` / `E` (roll), `R` (reset/fit view) |
 
@@ -303,7 +304,7 @@ See **[EXAMPLES_DOWNLOAD_AND_CONVERSION.md](EXAMPLES_DOWNLOAD_AND_CONVERSION.md)
 
 GitHub Actions (`.github/workflows/ci.yml`) runs three jobs on every push and pull request:
 
-1. **Viewer JS tests (319 tests across 20 files):**
+1. **Viewer JS tests (337 tests across 24 files):**
    ```bash
    npm run test-viewer
    ```
@@ -362,7 +363,7 @@ DEEP/
 ├── public/
 │   ├── assets/                              # Bundled Sun, planet & moon textures + credits
 │   └── data/                                # Bundled demonstration dataset
-├── src/                                     # Modular ES/Three.js viewer, shaders, worker & comparison UI
+├── src/                                     # Modular ES/Three.js viewer (colourmaps, data-probe, dataset-sources, export-pipeline, worker, comparison UI)
 ├── tools/
 │   ├── convert_leeds_to_viewer.py           # Leeds Dynamo Code converter
 │   ├── convert_xshells_to_viewer.py         # XSHELLS converter
@@ -375,7 +376,7 @@ DEEP/
 │   ├── convert_dannberg_to_viewer.py        # Dannberg et al. (2024) CMB heat-flux converter
 │   ├── make_demo_data.py                    # Bundled demonstration generator
 │   └── ...                                  # Shared readers, caching, staging, diagnostics
-├── tests/                                   # 20 JS viewer test files (319 tests) & 19 Python files (219 tests)
+├── tests/                                   # 24 JS viewer test files (337 tests) & 19 Python files (219 tests)
 ├── index.html                               # Main viewer entry point
 ├── compare.html                             # Side-by-side comparison entry point
 ├── modules.py                               # Leeds/XSHELLS spectral helper module

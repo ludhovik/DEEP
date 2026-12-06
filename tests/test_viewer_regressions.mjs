@@ -36,6 +36,28 @@ import {
   stripRepositoryDatasetPrefix,
   createRemoteRepositoryClient,
 } from "../src/dataset-sources.js";
+import {
+  CUSTOM_COLOURMAP,
+  colourMapNames,
+  colourStops,
+  cssHexToRgb,
+  getColourStops as getBuiltinOrCustomStops,
+  interpolateStops,
+  colourMapColor,
+  colourbarCssGradient,
+} from "../src/colourmaps.js";
+import {
+  resolveExportBackground as resolveExportBgColor,
+  isLightHexColor,
+  exportIncludesOverlays as shouldCompositeExportOverlays,
+  drawRoundedRectPath,
+  drawColourbarGradient as drawExportGradient,
+  drawExportColourbars as renderExportColourbars,
+  drawExportAxesOverlay as renderExportAxesOverlay,
+  compositeExportFrame as renderCompositeExportFrame,
+  buildShareableViewerUrl,
+  isShareableDatasetRoot,
+} from "../src/export-pipeline.js";
 
 const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 function definition(name) {
@@ -82,6 +104,10 @@ class Mesh {
 function viewer() {
   const ctx = vm.createContext({
     createSliceSampler, createPolarSliceSampler, regularPoleField, stencilValue, appendSliceStencil, cachedSliceValue, setSliceColours,
+    CUSTOM_COLOURMAP, colourMapNames, colourStops, cssHexToRgb, getBuiltinOrCustomStops, interpolateStops, colourMapColor, colourbarCssGradient,
+    resolveExportBgColor, isLightHexColor, shouldCompositeExportOverlays, drawRoundedRectPath,
+    drawExportGradient, drawColourbarGradient: drawExportGradient, renderExportColourbars, renderExportAxesOverlay, renderCompositeExportFrame,
+    buildShareableViewerUrl, isShareableDatasetRoot,
     getColourStops: () => [[0, [0,0,0]], [1, [255,255,255]]],
     datasetPlacement, placementSummary, fieldSourceViews: new WeakMap(),
     simulationTimeLabel, TIME_BOX_POSITIONS, simulationTimeOverlay: { render() {} },
@@ -92,6 +118,7 @@ function viewer() {
     LongitudeAverageCache, longitudeDisplayField, volumeDisplayValue, longitudeFieldLabel,
     longitudeAverageCache: new LongitudeAverageCache(), meridianFieldControllers: [],
     fieldRadialDomain, isosurfaceLegendEntries, updateIsosurfaceLegend, isoLegendEl: null,
+    colourbars: {}, URLSearchParams,
     console, DOMException, Response, Blob, AbortController, performance, TextEncoder, Float32Array, btoa, atob,
     SURFACE_TEXTURES, peakLineStrength, estimateTubeBytes, makeMagneticTubeGeometry, simplifyMagneticLine,
     viewerStatus: { clear: () => {}, version: 0 },
@@ -3526,8 +3553,7 @@ function attachColourbar(ctx, slot) {
   const bar = { title: {}, min: {}, mid: {}, max: {}, gradient: {style:{}}, row: {style:{display:"none"}} };
   ctx.colourbars[slot] = bar;
   ctx.displaySlots = Object.keys(ctx.colourbars);
-  ctx.colourStops = { "blue-white-red": [[0,[0,0,255]],[1,[255,0,0]]], viridis: [[0,[25,50,75]],[1,[125,150,175]]] };
-  for (const name of ["formatNumber", "cssHexToRgb", "getColourStops", "colourbarCssGradient",
+  for (const name of ["formatNumber", "getColourStops",
     "setColourbarForSlot", "hideColourbarForSlot", "refreshColourbarGradients", "setFieldLineColourbar",
     "getLineColourbarState", "fieldLineQuantityLabel"])
     vm.runInContext(definition(name),ctx);
@@ -3601,7 +3627,7 @@ test("slow superseded reads cannot change the committed field legend or export p
   const canvas={save(){},restore(){},fill(){},stroke(){},fillText(){},fillRect(){}};
   ctx.drawExportColourbars(canvas,1000,700);
   assert.equal(exported,bar.committedStops);
-  assert.deepEqual(Array.from(exported[0][1]),[25,50,75]);
+  assert.deepEqual(Array.from(exported[0][1]),Array.from(colourStops.viridis[0][1]));
 });
 
 test("linked meridian colourbars stay hidden and failed split geometry retains both legends", async () => {
@@ -3627,7 +3653,7 @@ test("linked meridian colourbars stay hidden and failed split geometry retains b
 test("palette RGB values are converted from sRGB for vertex colours", () => {
   const ctx=viewer();ctx.THREE=RealTHREE;
   ctx.getColourStops=()=>[[0,[128,64,32]],[1,[128,64,32]]];
-  for(const name of ["interpolateStops","colourMap"]) vm.runInContext(definition(name),ctx);
+  vm.runInContext(definition("colourMap"),ctx);
   const actual=ctx.colourMap(.5,0,1),expected=new RealTHREE.Color("rgb(128,64,32)");
   for(const component of ["r","g","b"]) assert.ok(Math.abs(actual[component]-expected[component])<1e-12);
 });
@@ -3874,7 +3900,7 @@ test("shell and exterior field lines share one combined strength range matching 
     ? [{ points: [[0, 0, 0.5], [0, 0, 0.9]], strength: [10, 100], polarity: 1 }]
     : [{ points: [[0, 0, 1.0], [0, 0, 1.5]], strength: [1, 10], polarity: 1 }];
   for (const name of ["strengthRangeFromLines", "getFieldLineRange", "transformFieldLineStrength", "getFieldLineVertexColor",
-    "makeLineMaterial", "colourMap", "interpolateStops", "makeFieldLineGroup"]) {
+    "makeLineMaterial", "colourMap", "makeFieldLineGroup"]) {
     vm.runInContext(definition(name), ctx);
   }
   const entry = await ctx.buildFieldLineObjectCacheEntry();
@@ -3896,7 +3922,7 @@ test("radialSurfaceSampling stays inside field domain with NaN core and colourMa
     fields: { T: "T.f32" }, field_domains: { T: { r_min: 0.5, r_max: 1 } } };
   ctx.coords = { r: [0, 0.25, 0.5, 1.0], theta: [0.5, 2.5], phi: [0, Math.PI] };
   for (const name of ["idx", "radiusAtIndex", "radialSurfaceSampling", "radialSurfaceValue",
-    "colourMap", "getColourStops", "interpolateStops"]) {
+    "colourMap", "getColourStops"]) {
     vm.runInContext(definition(name), ctx);
   }
   const field = new Float32Array(16).fill(42);
@@ -4254,7 +4280,7 @@ test("drawExportAxesOverlay renders crisp high-res axes with X/Y/Z labels and li
     updateAxesOverlay() { calls.push("updateAxesOverlay"); },
     drawRoundedRectPath() { calls.push("roundedRect"); },
   });
-  for (const name of ["resolveExportBackground", "isLightHexColor", "exportIncludesOverlays", "drawExportAxesOverlay"]) {
+  for (const name of ["resolveExportBackground", "exportIncludesOverlays", "drawExportAxesOverlay"]) {
     vm.runInContext(definition(name), ctx);
   }
 
@@ -4372,4 +4398,21 @@ test("on-demand animate never queues duplicate requestAnimationFrame callbacks a
   assert.equal(maxQueued, 1, "At most one animation frame may ever be queued at a time");
   assert.equal(renders, 12, "Each moving frame renders exactly once");
   assert.equal(queued.length, 0, "Render loop must stop once camera motion settles");
+});
+
+test("simulationTime defaults to top-center, data probe stays transient, and secondary URL queries parse", () => {
+  const ctx = viewer();
+  assert.equal(ctx.params.simulationTimePosition, "top-center");
+  assert.equal(ctx.params.showDataProbe, false);
+  ctx.params.showDataProbe = true;
+  const saved = ctx.collectViewState();
+  assert.equal(saved.params.showDataProbe, undefined, "showDataProbe is a live inspection toggle, not persisted view state");
+
+  vm.runInContext(definition("getSecondaryDatasetPathFromQuery"), ctx);
+  ctx.window.location = { search: "?dataset=figshare:34718586&secondary=figshare:34718742" };
+  assert.equal(ctx.getSecondaryDatasetPathFromQuery(), "figshare:34718742");
+  ctx.window.location = { search: "?dataset=figshare:34718586&d2=10.5518/34718712" };
+  assert.equal(ctx.getSecondaryDatasetPathFromQuery(), "10.5518/34718712");
+  ctx.window.location = { search: "?dataset=figshare:34718586" };
+  assert.equal(ctx.getSecondaryDatasetPathFromQuery(), null);
 });

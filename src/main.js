@@ -42,6 +42,29 @@ import {
   fileFromDirectoryHandle,
   createRemoteRepositoryClient,
 } from "./dataset-sources.js";
+import {
+  CUSTOM_COLOURMAP,
+  colourMapNames,
+  getColourStops as getBuiltinOrCustomStops,
+  interpolateStops,
+  colourMapColor,
+  colourbarCssGradient,
+} from "./colourmaps.js";
+import {
+  resolveExportBackground as resolveExportBgColor,
+  exportIncludesOverlays as shouldCompositeExportOverlays,
+  drawColourbarGradient as drawExportGradient,
+  drawExportColourbars as renderExportColourbars,
+  drawExportAxesOverlay as renderExportAxesOverlay,
+  compositeExportFrame as renderCompositeExportFrame,
+  buildShareableViewerUrl,
+  isShareableDatasetRoot,
+} from "./export-pipeline.js";
+import {
+  sampleFieldAtPoint,
+  formatProbeReadout,
+  clampTooltipPosition,
+} from "./data-probe.js";
 
 document.documentElement.classList.toggle("comparison-view", new URLSearchParams(window.location.search).get("comparison") === "1");
 const mobileLayout = createMobileLayout();
@@ -56,6 +79,7 @@ const DEFAULT_SECONDARY_DATASET_ROOT = appPublicUrl("data2").replace(/\/+$/, "")
 
 const statusEl = document.getElementById("status");
 const axesOverlayEl = document.getElementById("axes-overlay");
+const dataProbeEl = document.getElementById("data-probe-readout");
 const datasetLauncherEl = document.getElementById("dataset-launcher");
 const datasetLauncherStatusEl = document.getElementById("dataset-launcher-status");
 const datasetUrlInputEl = document.getElementById("dataset-url-input");
@@ -477,6 +501,7 @@ const params = {
   showFieldLines: true,
   fieldLineDisplay: "shell",
   showAxes: false,
+  showDataProbe: false,
 
   meridianPhiDeg: 0,
   meridian2PhiDeg: 90,
@@ -686,10 +711,11 @@ const params = {
   selectSecondaryDatasetFolder: () => selectDatasetFolder("secondary"),
   loadSecondaryDataset: () => loadSecondaryDatasetFromParams(),
   clearSecondaryDataset: () => clearSecondaryDataset(),
+  copyShareLink: () => copyShareableViewerLink(),
 
   sequenceFrame: 0,
   showSimulationTime: true,
-  simulationTimePosition: "bottom-left",
+  simulationTimePosition: "top-center",
   simulationTimeX: .5,
   simulationTimeY: .5,
   simulationTimePrecision: 7,
@@ -2232,6 +2258,15 @@ async function updateEarthSurface(options = {}) {
         datasetGroup.add(earthMesh);
       }
 
+      if (typeof tagMeshProbeInfo === "function") {
+        tagMeshProbeInfo(earthMesh, {
+          slot: "earth",
+          fieldLabel: params.earthField,
+          sourceFieldName: params.earthField,
+          fieldObject,
+          fixedRadius: radius,
+        });
+      }
       setColourbarForSlot("earth", params.earthField, vmin, vmax);
       if (attribution) attribution.style.display = "none";
     } else {
@@ -2560,6 +2595,14 @@ function bindDatasetLauncher() {
   openDemoDatasetButtonEl?.addEventListener("click", () => loadBundledDemoDataset());
   openUrlDatasetButtonEl?.addEventListener("click", () => loadRemoteDatasetFromLauncher());
   datasetUrlInputEl?.addEventListener("keydown", (event) => { if (event.key === "Enter") loadRemoteDatasetFromLauncher(); });
+  datasetLauncherEl?.querySelectorAll("[data-example-dataset]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const ref = button.getAttribute("data-example-dataset");
+      if (!ref) return;
+      if (datasetUrlInputEl) datasetUrlInputEl.value = ref;
+      void loadRemoteDatasetFromLauncher();
+    });
+  });
 }
 
 function getDatasetPathFromQuery() {
@@ -2568,6 +2611,193 @@ function getDatasetPathFromQuery() {
   } catch {
     return null;
   }
+}
+
+function getSecondaryDatasetPathFromQuery() {
+  try {
+    const query = new URLSearchParams(window.location.search);
+    return query.get("secondary") || query.get("d2");
+  } catch {
+    return null;
+  }
+}
+
+async function copyShareableViewerLink() {
+  const url = buildShareableViewerUrl(window.location.href, {
+    dataset: datasetRootPath,
+    secondary: secondaryDataset?.basePath || null,
+  });
+  if (!url) {
+    setStatus(
+      "Cannot build a shareable link for a local folder/filesystem dataset. Load a public Figshare, Zenodo, or HTTPS dataset first.",
+      { level: "warning" }
+    );
+    return null;
+  }
+  const skippedLocalSecondary = Boolean(secondaryDataset?.basePath && !isShareableDatasetRoot(secondaryDataset.basePath));
+  const suffix = skippedLocalSecondary ? " (local secondary folder omitted)" : "";
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url);
+      setStatus(`Copied shareable link${suffix}: ${url}`);
+    } else {
+      setStatus(`Shareable link${suffix}: ${url}`);
+    }
+  } catch {
+    setStatus(`Shareable link${suffix}: ${url}`);
+  }
+  return url;
+}
+
+const probeRaycaster = new THREE.Raycaster();
+const probePointerNdc = new THREE.Vector2();
+let lastProbeMoveAt = 0;
+let lastProbeReadout = null;
+
+function tagMeshProbeInfo(mesh, {
+  slot,
+  fieldLabel,
+  sourceFieldName = null,
+  fieldObject = null,
+  field = null,
+  fixedRadius = null,
+}) {
+  if (!mesh) return;
+  const sourceRef = fieldObject
+    ? fieldSourceGrid(fieldObject)
+    : (field ? fieldSourceGrid(field) : resolveFieldSource(sourceFieldName || fieldLabel));
+  const isSurface = fieldObject?.kind === "surface";
+  const volumeField = isSurface ? null : (fieldObject?.data || field || null);
+  const surfaceData = isSurface ? fieldObject.data : null;
+  const domain = volumeField && sourceRef
+    ? fieldDisplayDomain(volumeField, sourceRef)
+    : null;
+  if (!mesh.userData) mesh.userData = {};
+  mesh.userData.probeInfo = {
+    slot,
+    slotLabel: displayBoundaryName(slot),
+    fieldLabel: String(fieldLabel || ""),
+    sourceFieldName: sourceFieldName || fieldLabel,
+    rawName: sourceRef?.rawName || String(sourceFieldName || fieldLabel || ""),
+    meta: sourceRef?.meta || metadata,
+    coords: sourceRef?.coords || coords,
+    field: volumeField,
+    surfaceData,
+    domain,
+    fixedRadius,
+  };
+}
+
+function hideDataProbe() {
+  lastProbeReadout = null;
+  if (dataProbeEl) dataProbeEl.hidden = true;
+}
+
+function getProbeableObjects() {
+  const roots = [
+    cmbMesh,
+    icbMesh,
+    radialSurfaceMesh,
+    earthMesh,
+    equatorMesh,
+    equator2Mesh,
+    meridianMesh,
+    meridian2Mesh,
+  ];
+  const targets = [];
+  for (const obj of roots) {
+    if (!obj || !obj.visible) continue;
+    if (obj.userData?.probeInfo) {
+      targets.push(obj);
+    } else if (Array.isArray(obj.children) && obj.children.length > 0) {
+      for (const child of obj.children) {
+        if (child?.visible && child.userData?.probeInfo) targets.push(child);
+      }
+    }
+  }
+  return targets;
+}
+
+function probeAtClientPoint(clientX, clientY) {
+  if (!metadata || !renderer?.domElement) return null;
+  const targets = getProbeableObjects();
+  if (targets.length === 0) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  probePointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  probePointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  probeRaycaster.setFromCamera(probePointerNdc, camera);
+  const hits = probeRaycaster.intersectObjects(targets, false);
+  for (const hit of hits) {
+    const info = hit.object?.userData?.probeInfo;
+    if (!info) continue;
+    const localPoint = hit.object.worldToLocal(hit.point.clone());
+    const sampled = sampleFieldAtPoint(localPoint, info);
+    if (!sampled) continue;
+    const unit = resolveFieldUnit(info.fieldLabel, info.sourceFieldName);
+    return formatProbeReadout({
+      slotLabel: info.slotLabel,
+      fieldLabel: info.fieldLabel,
+      rNorm: sampled.rNorm,
+      thetaDeg: sampled.thetaDeg,
+      latDeg: sampled.latDeg,
+      phiDeg: sampled.phiDeg,
+      value: sampled.value,
+      unit,
+    });
+  }
+  return null;
+}
+
+function renderDataProbeTooltip(readout, clientX, clientY) {
+  if (!dataProbeEl || !readout) {
+    hideDataProbe();
+    return;
+  }
+  lastProbeReadout = readout;
+  const headerEl = dataProbeEl.querySelector(".probe-header");
+  const valueEl = dataProbeEl.querySelector(".probe-value");
+  const coordsEl = dataProbeEl.querySelector(".probe-coords");
+  if (headerEl) headerEl.textContent = readout.header;
+  if (valueEl) valueEl.textContent = readout.valueLine;
+  if (coordsEl) coordsEl.textContent = readout.coordsLine;
+  dataProbeEl.hidden = false;
+  const boxW = dataProbeEl.offsetWidth || 260;
+  const boxH = dataProbeEl.offsetHeight || 68;
+  const pos = clampTooltipPosition(clientX, clientY, boxW, boxH, window.innerWidth, window.innerHeight);
+  dataProbeEl.style.left = `${pos.left}px`;
+  dataProbeEl.style.top = `${pos.top}px`;
+}
+
+function bindDataProbe() {
+  if (!renderer?.domElement) return;
+  renderer.domElement.addEventListener("pointermove", (event) => {
+    if (videoState.active || controlsInteracting || event.buttons || !(params.showDataProbe || event.shiftKey)) {
+      if (lastProbeReadout) hideDataProbe();
+      return;
+    }
+    const now = performance.now();
+    if (now - lastProbeMoveAt < 28) return;
+    lastProbeMoveAt = now;
+    const readout = probeAtClientPoint(event.clientX, event.clientY);
+    renderDataProbeTooltip(readout, event.clientX, event.clientY);
+  }, { passive: true });
+  renderer.domElement.addEventListener("pointerdown", (event) => {
+    if (videoState.active || event.button !== 0 || !(params.showDataProbe || event.shiftKey)) {
+      hideDataProbe();
+      return;
+    }
+    const readout = probeAtClientPoint(event.clientX, event.clientY);
+    if (readout) {
+      renderDataProbeTooltip(readout, event.clientX, event.clientY);
+      setStatus(readout.statusText);
+    }
+  });
+  renderer.domElement.addEventListener("pointerleave", hideDataProbe, { passive: true });
+  window.addEventListener("keyup", (event) => {
+    if (event.key === "Shift" && !params.showDataProbe) hideDataProbe();
+    if (event.key === "Escape") hideDataProbe();
+  });
 }
 
 function askForDatasetRoot(message = null) {
@@ -4601,1511 +4831,12 @@ function meridianDisplayLabel(slot) {
   return getMeridianFieldLabel(field);
 }
 
-const colourStops = {
-  "blue-white-red": [
-    [
-      0.0,
-      [
-        40,
-        60,
-        180
-      ]
-    ],
-    [
-      0.5,
-      [
-        255,
-        255,
-        255
-      ]
-    ],
-    [
-      1.0,
-      [
-        180,
-        40,
-        40
-      ]
-    ]
-  ],
-  "red-white-blue": [
-    [
-      0.0,
-      [
-        180,
-        40,
-        40
-      ]
-    ],
-    [
-      0.5,
-      [
-        255,
-        255,
-        255
-      ]
-    ],
-    [
-      1.0,
-      [
-        40,
-        60,
-        180
-      ]
-    ]
-  ],
-  "viridis": [
-    [
-      0.0,
-      [
-        68,
-        1,
-        84
-      ]
-    ],
-    [
-      0.25,
-      [
-        59,
-        82,
-        139
-      ]
-    ],
-    [
-      0.5,
-      [
-        33,
-        145,
-        140
-      ]
-    ],
-    [
-      0.75,
-      [
-        94,
-        201,
-        98
-      ]
-    ],
-    [
-      1.0,
-      [
-        253,
-        231,
-        37
-      ]
-    ]
-  ],
-  "plasma": [
-    [
-      0.0,
-      [
-        13,
-        8,
-        135
-      ]
-    ],
-    [
-      0.25,
-      [
-        126,
-        3,
-        168
-      ]
-    ],
-    [
-      0.5,
-      [
-        204,
-        71,
-        120
-      ]
-    ],
-    [
-      0.75,
-      [
-        248,
-        149,
-        64
-      ]
-    ],
-    [
-      1.0,
-      [
-        240,
-        249,
-        33
-      ]
-    ]
-  ],
-  "inferno": [
-    [
-      0.0,
-      [
-        0,
-        0,
-        4
-      ]
-    ],
-    [
-      0.25,
-      [
-        87,
-        15,
-        109
-      ]
-    ],
-    [
-      0.5,
-      [
-        187,
-        55,
-        84
-      ]
-    ],
-    [
-      0.75,
-      [
-        249,
-        142,
-        8
-      ]
-    ],
-    [
-      1.0,
-      [
-        252,
-        255,
-        164
-      ]
-    ]
-  ],
-  "gray": [
-    [
-      0.0,
-      [
-        20,
-        20,
-        20
-      ]
-    ],
-    [
-      1.0,
-      [
-        245,
-        245,
-        245
-      ]
-    ]
-  ],
-  "batlow": [
-    [
-      0.0,
-      [
-        1,
-        25,
-        89
-      ]
-    ],
-    [
-      0.125,
-      [
-        17,
-        67,
-        96
-      ]
-    ],
-    [
-      0.25,
-      [
-        34,
-        96,
-        97
-      ]
-    ],
-    [
-      0.375,
-      [
-        77,
-        115,
-        77
-      ]
-    ],
-    [
-      0.5,
-      [
-        130,
-        130,
-        49
-      ]
-    ],
-    [
-      0.625,
-      [
-        192,
-        144,
-        54
-      ]
-    ],
-    [
-      0.75,
-      [
-        242,
-        157,
-        109
-      ]
-    ],
-    [
-      0.875,
-      [
-        253,
-        180,
-        182
-      ]
-    ],
-    [
-      1.0,
-      [
-        250,
-        204,
-        250
-      ]
-    ]
-  ],
-  "bamako": [
-    [
-      0.0,
-      [
-        0,
-        59,
-        71
-      ]
-    ],
-    [
-      0.125,
-      [
-        16,
-        69,
-        62
-      ]
-    ],
-    [
-      0.25,
-      [
-        37,
-        82,
-        49
-      ]
-    ],
-    [
-      0.375,
-      [
-        65,
-        100,
-        31
-      ]
-    ],
-    [
-      0.5,
-      [
-        99,
-        122,
-        10
-      ]
-    ],
-    [
-      0.625,
-      [
-        139,
-        137,
-        0
-      ]
-    ],
-    [
-      0.75,
-      [
-        181,
-        161,
-        36
-      ]
-    ],
-    [
-      0.875,
-      [
-        222,
-        197,
-        103
-      ]
-    ],
-    [
-      1.0,
-      [
-        255,
-        229,
-        173
-      ]
-    ]
-  ],
-  "broc": [
-    [
-      0.0,
-      [
-        44,
-        26,
-        76
-      ]
-    ],
-    [
-      0.125,
-      [
-        41,
-        75,
-        125
-      ]
-    ],
-    [
-      0.25,
-      [
-        91,
-        130,
-        169
-      ]
-    ],
-    [
-      0.375,
-      [
-        165,
-        187,
-        208
-      ]
-    ],
-    [
-      0.5,
-      [
-        235,
-        238,
-        236
-      ]
-    ],
-    [
-      0.625,
-      [
-        211,
-        211,
-        167
-      ]
-    ],
-    [
-      0.75,
-      [
-        153,
-        153,
-        96
-      ]
-    ],
-    [
-      0.875,
-      [
-        91,
-        91,
-        44
-      ]
-    ],
-    [
-      1.0,
-      [
-        38,
-        38,
-        0
-      ]
-    ]
-  ],
-  "cork": [
-    [
-      0.0,
-      [
-        44,
-        25,
-        76
-      ]
-    ],
-    [
-      0.125,
-      [
-        40,
-        75,
-        126
-      ]
-    ],
-    [
-      0.25,
-      [
-        86,
-        127,
-        166
-      ]
-    ],
-    [
-      0.375,
-      [
-        158,
-        181,
-        204
-      ]
-    ],
-    [
-      0.5,
-      [
-        230,
-        237,
-        236
-      ]
-    ],
-    [
-      0.625,
-      [
-        166,
-        196,
-        166
-      ]
-    ],
-    [
-      0.75,
-      [
-        91,
-        146,
-        91
-      ]
-    ],
-    [
-      0.875,
-      [
-        31,
-        97,
-        29
-      ]
-    ],
-    [
-      1.0,
-      [
-        15,
-        41,
-        3
-      ]
-    ]
-  ],
-  "davos": [
-    [
-      0.0,
-      [
-        0,
-        5,
-        74
-      ]
-    ],
-    [
-      0.125,
-      [
-        20,
-        50,
-        119
-      ]
-    ],
-    [
-      0.25,
-      [
-        47,
-        90,
-        150
-      ]
-    ],
-    [
-      0.375,
-      [
-        78,
-        121,
-        157
-      ]
-    ],
-    [
-      0.5,
-      [
-        108,
-        142,
-        147
-      ]
-    ],
-    [
-      0.625,
-      [
-        140,
-        163,
-        136
-      ]
-    ],
-    [
-      0.75,
-      [
-        189,
-        201,
-        149
-      ]
-    ],
-    [
-      0.875,
-      [
-        240,
-        241,
-        205
-      ]
-    ],
-    [
-      1.0,
-      [
-        254,
-        254,
-        254
-      ]
-    ]
-  ],
-  "devon": [
-    [
-      0.0,
-      [
-        44,
-        26,
-        76
-      ]
-    ],
-    [
-      0.125,
-      [
-        41,
-        56,
-        106
-      ]
-    ],
-    [
-      0.25,
-      [
-        41,
-        88,
-        143
-      ]
-    ],
-    [
-      0.375,
-      [
-        66,
-        114,
-        188
-      ]
-    ],
-    [
-      0.5,
-      [
-        126,
-        143,
-        221
-      ]
-    ],
-    [
-      0.625,
-      [
-        176,
-        171,
-        238
-      ]
-    ],
-    [
-      0.75,
-      [
-        203,
-        198,
-        244
-      ]
-    ],
-    [
-      0.875,
-      [
-        229,
-        227,
-        250
-      ]
-    ],
-    [
-      1.0,
-      [
-        255,
-        255,
-        255
-      ]
-    ]
-  ],
-  "hawaii": [
-    [
-      0.0,
-      [
-        140,
-        2,
-        115
-      ]
-    ],
-    [
-      0.125,
-      [
-        146,
-        46,
-        85
-      ]
-    ],
-    [
-      0.25,
-      [
-        151,
-        78,
-        62
-      ]
-    ],
-    [
-      0.375,
-      [
-        155,
-        111,
-        40
-      ]
-    ],
-    [
-      0.5,
-      [
-        156,
-        150,
-        28
-      ]
-    ],
-    [
-      0.625,
-      [
-        137,
-        189,
-        74
-      ]
-    ],
-    [
-      0.75,
-      [
-        107,
-        212,
-        142
-      ]
-    ],
-    [
-      0.875,
-      [
-        103,
-        233,
-        213
-      ]
-    ],
-    [
-      1.0,
-      [
-        179,
-        242,
-        253
-      ]
-    ]
-  ],
-  "imola": [
-    [
-      0.0,
-      [
-        26,
-        51,
-        179
-      ]
-    ],
-    [
-      0.125,
-      [
-        37,
-        73,
-        168
-      ]
-    ],
-    [
-      0.25,
-      [
-        48,
-        94,
-        157
-      ]
-    ],
-    [
-      0.375,
-      [
-        63,
-        113,
-        142
-      ]
-    ],
-    [
-      0.5,
-      [
-        84,
-        134,
-        127
-      ]
-    ],
-    [
-      0.625,
-      [
-        113,
-        164,
-        119
-      ]
-    ],
-    [
-      0.75,
-      [
-        146,
-        196,
-        110
-      ]
-    ],
-    [
-      0.875,
-      [
-        191,
-        231,
-        103
-      ]
-    ],
-    [
-      1.0,
-      [
-        255,
-        255,
-        102
-      ]
-    ]
-  ],
-  "lajolla": [
-    [
-      0.0,
-      [
-        25,
-        25,
-        0
-      ]
-    ],
-    [
-      0.125,
-      [
-        55,
-        36,
-        17
-      ]
-    ],
-    [
-      0.25,
-      [
-        103,
-        52,
-        42
-      ]
-    ],
-    [
-      0.375,
-      [
-        166,
-        70,
-        68
-      ]
-    ],
-    [
-      0.5,
-      [
-        217,
-        96,
-        78
-      ]
-    ],
-    [
-      0.625,
-      [
-        229,
-        136,
-        81
-      ]
-    ],
-    [
-      0.75,
-      [
-        237,
-        174,
-        84
-      ]
-    ],
-    [
-      0.875,
-      [
-        247,
-        218,
-        116
-      ]
-    ],
-    [
-      1.0,
-      [
-        255,
-        254,
-        203
-      ]
-    ]
-  ],
-  "lapaz": [
-    [
-      0.0,
-      [
-        26,
-        12,
-        100
-      ]
-    ],
-    [
-      0.125,
-      [
-        36,
-        50,
-        126
-      ]
-    ],
-    [
-      0.25,
-      [
-        45,
-        83,
-        147
-      ]
-    ],
-    [
-      0.375,
-      [
-        61,
-        113,
-        160
-      ]
-    ],
-    [
-      0.5,
-      [
-        92,
-        140,
-        163
-      ]
-    ],
-    [
-      0.625,
-      [
-        134,
-        158,
-        155
-      ]
-    ],
-    [
-      0.75,
-      [
-        181,
-        173,
-        150
-      ]
-    ],
-    [
-      0.875,
-      [
-        235,
-        207,
-        187
-      ]
-    ],
-    [
-      1.0,
-      [
-        254,
-        242,
-        243
-      ]
-    ]
-  ],
-  "lipari": [
-    [
-      0.0,
-      [
-        3,
-        19,
-        38
-      ]
-    ],
-    [
-      0.125,
-      [
-        24,
-        62,
-        97
-      ]
-    ],
-    [
-      0.25,
-      [
-        82,
-        91,
-        122
-      ]
-    ],
-    [
-      0.375,
-      [
-        120,
-        95,
-        114
-      ]
-    ],
-    [
-      0.5,
-      [
-        165,
-        98,
-        103
-      ]
-    ],
-    [
-      0.625,
-      [
-        218,
-        111,
-        94
-      ]
-    ],
-    [
-      0.75,
-      [
-        233,
-        155,
-        116
-      ]
-    ],
-    [
-      0.875,
-      [
-        231,
-        196,
-        154
-      ]
-    ],
-    [
-      1.0,
-      [
-        253,
-        245,
-        218
-      ]
-    ]
-  ],
-  "navia": [
-    [
-      0.0,
-      [
-        3,
-        19,
-        39
-      ]
-    ],
-    [
-      0.125,
-      [
-        7,
-        57,
-        102
-      ]
-    ],
-    [
-      0.25,
-      [
-        27,
-        96,
-        143
-      ]
-    ],
-    [
-      0.375,
-      [
-        47,
-        121,
-        139
-      ]
-    ],
-    [
-      0.5,
-      [
-        65,
-        138,
-        128
-      ]
-    ],
-    [
-      0.625,
-      [
-        90,
-        161,
-        113
-      ]
-    ],
-    [
-      0.75,
-      [
-        137,
-        195,
-        106
-      ]
-    ],
-    [
-      0.875,
-      [
-        211,
-        227,
-        161
-      ]
-    ],
-    [
-      1.0,
-      [
-        252,
-        244,
-        217
-      ]
-    ]
-  ],
-  "nuuk": [
-    [
-      0.0,
-      [
-        5,
-        89,
-        140
-      ]
-    ],
-    [
-      0.125,
-      [
-        45,
-        100,
-        131
-      ]
-    ],
-    [
-      0.25,
-      [
-        83,
-        119,
-        133
-      ]
-    ],
-    [
-      0.375,
-      [
-        125,
-        143,
-        145
-      ]
-    ],
-    [
-      0.5,
-      [
-        161,
-        166,
-        152
-      ]
-    ],
-    [
-      0.625,
-      [
-        181,
-        181,
-        145
-      ]
-    ],
-    [
-      0.75,
-      [
-        195,
-        195,
-        133
-      ]
-    ],
-    [
-      0.875,
-      [
-        221,
-        221,
-        139
-      ]
-    ],
-    [
-      1.0,
-      [
-        254,
-        254,
-        178
-      ]
-    ]
-  ],
-  "oslo": [
-    [
-      0.0,
-      [
-        1,
-        1,
-        1
-      ]
-    ],
-    [
-      0.125,
-      [
-        14,
-        30,
-        46
-      ]
-    ],
-    [
-      0.25,
-      [
-        21,
-        57,
-        91
-      ]
-    ],
-    [
-      0.375,
-      [
-        38,
-        87,
-        140
-      ]
-    ],
-    [
-      0.5,
-      [
-        80,
-        123,
-        188
-      ]
-    ],
-    [
-      0.625,
-      [
-        125,
-        153,
-        202
-      ]
-    ],
-    [
-      0.75,
-      [
-        163,
-        177,
-        202
-      ]
-    ],
-    [
-      0.875,
-      [
-        207,
-        210,
-        216
-      ]
-    ],
-    [
-      1.0,
-      [
-        255,
-        255,
-        255
-      ]
-    ]
-  ],
-  "roma": [
-    [
-      0.0,
-      [
-        126,
-        23,
-        0
-      ]
-    ],
-    [
-      0.125,
-      [
-        157,
-        88,
-        24
-      ]
-    ],
-    [
-      0.25,
-      [
-        182,
-        140,
-        50
-      ]
-    ],
-    [
-      0.375,
-      [
-        208,
-        202,
-        114
-      ]
-    ],
-    [
-      0.5,
-      [
-        192,
-        234,
-        195
-      ]
-    ],
-    [
-      0.625,
-      [
-        118,
-        209,
-        215
-      ]
-    ],
-    [
-      0.75,
-      [
-        56,
-        156,
-        198
-      ]
-    ],
-    [
-      0.875,
-      [
-        34,
-        105,
-        176
-      ]
-    ],
-    [
-      1.0,
-      [
-        3,
-        49,
-        152
-      ]
-    ]
-  ],
-  "tokyo": [
-    [
-      0.0,
-      [
-        28,
-        14,
-        52
-      ]
-    ],
-    [
-      0.125,
-      [
-        81,
-        36,
-        70
-      ]
-    ],
-    [
-      0.25,
-      [
-        108,
-        71,
-        80
-      ]
-    ],
-    [
-      0.375,
-      [
-        113,
-        93,
-        82
-      ]
-    ],
-    [
-      0.5,
-      [
-        116,
-        112,
-        83
-      ]
-    ],
-    [
-      0.625,
-      [
-        121,
-        141,
-        87
-      ]
-    ],
-    [
-      0.75,
-      [
-        135,
-        184,
-        103
-      ]
-    ],
-    [
-      0.875,
-      [
-        186,
-        234,
-        164
-      ]
-    ],
-    [
-      1.0,
-      [
-        239,
-        252,
-        221
-      ]
-    ]
-  ],
-  "vik": [
-    [
-      0.0,
-      [
-        0,
-        18,
-        97
-      ]
-    ],
-    [
-      0.125,
-      [
-        3,
-        68,
-        129
-      ]
-    ],
-    [
-      0.25,
-      [
-        48,
-        125,
-        166
-      ]
-    ],
-    [
-      0.375,
-      [
-        148,
-        190,
-        210
-      ]
-    ],
-    [
-      0.5,
-      [
-        236,
-        229,
-        224
-      ]
-    ],
-    [
-      0.625,
-      [
-        219,
-        170,
-        141
-      ]
-    ],
-    [
-      0.75,
-      [
-        194,
-        112,
-        65
-      ]
-    ],
-    [
-      0.875,
-      [
-        145,
-        45,
-        6
-      ]
-    ],
-    [
-      1.0,
-      [
-        89,
-        0,
-        8
-      ]
-    ]
-  ]
-};
-
-const CUSTOM_COLOURMAP = "custom-two-colour";
-const colourMapNames = [...Object.keys(colourStops), CUSTOM_COLOURMAP];
-
-function cssHexToRgb(hex, fallback) {
-  const match = String(hex || "").trim().match(/^#([0-9a-f]{6})$/i);
-  if (!match) return fallback;
-  const value = Number.parseInt(match[1], 16);
-  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
-}
-
 function getColourStops(scheme = "blue-white-red") {
-  if (scheme === CUSTOM_COLOURMAP) {
-    return [
-      [0.0, cssHexToRgb(params.customColourLow, [40, 60, 180])],
-      [1.0, cssHexToRgb(params.customColourHigh, [180, 40, 40])],
-    ];
-  }
-  return colourStops[scheme] || colourStops["blue-white-red"];
-}
-
-function interpolateStops(t, stops) {
-  const x = clamp(t, 0.0, 1.0);
-  for (let i = 0; i < stops.length - 1; i++) {
-    const [t0, c0] = stops[i];
-    const [t1, c1] = stops[i + 1];
-    if (x >= t0 && x <= t1) {
-      const q = (x - t0) / (t1 - t0 || 1.0);
-      return [
-        c0[0] + q * (c1[0] - c0[0]),
-        c0[1] + q * (c1[1] - c0[1]),
-        c0[2] + q * (c1[2] - c0[2]),
-      ];
-    }
-  }
-  return stops[stops.length - 1][1];
+  return getBuiltinOrCustomStops(scheme, params);
 }
 
 function colourMap(value, vmin, vmax, scheme = "blue-white-red") {
-  if (!Number.isFinite(value)) return new THREE.Color(0x808080);
-  const t = clamp((value - vmin) / (vmax - vmin || 1.0), 0.0, 1.0);
-  const stops = getColourStops(scheme);
-  const rgb = interpolateStops(t, stops);
-  return new THREE.Color().setRGB(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, THREE.SRGBColorSpace);
-}
-
-function colourbarCssGradient(scheme = "blue-white-red", stops = getColourStops(scheme)) {
-  const parts = stops.map(([t, rgb]) => `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]}) ${100 * t}%`);
-  return `linear-gradient(to right, ${parts.join(", ")})`;
+  return colourMapColor(value, vmin, vmax, scheme, { THREE, stops: getColourStops(scheme) });
 }
 
 function makeSurfaceMesh(...args) {
@@ -7223,6 +5954,15 @@ async function rebuildCMB(options = {}) {
     setColourbarForSlot("cmb", params.cmbField, vmin, vmax);
     if (!options.skipAncillary) await updateEarthSurface();
   }
+  if (typeof tagMeshProbeInfo === "function") {
+    tagMeshProbeInfo(cmbMesh, {
+      slot: "cmb",
+      fieldLabel: params.cmbField,
+      sourceFieldName: params.cmbField,
+      fieldObject,
+      fixedRadius: fieldSourceGrid(fieldObject).coords.r[radialIndex],
+    });
+  }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`${displayBoundaryName("cmb")}:${params.cmbField}`);
 }
@@ -7253,6 +5993,15 @@ async function rebuildICB(options = {}) {
     icbMesh.visible = params.showICB;
     datasetGroup.add(icbMesh);
     setColourbarForSlot("icb", params.icbField, vmin, vmax);
+  }
+  if (typeof tagMeshProbeInfo === "function") {
+    tagMeshProbeInfo(icbMesh, {
+      slot: "icb",
+      fieldLabel: params.icbField,
+      sourceFieldName: params.icbField,
+      field,
+      fixedRadius: fieldSourceGrid(field).coords.r[radialIndex],
+    });
   }
   setStatusSummary(`${displayBoundaryName("icb")}:${params.icbField}`);
 }
@@ -7297,6 +6046,15 @@ async function rebuildRadialSurface(options = {}) {
     datasetGroup.add(radialSurfaceMesh);
     setColourbarForSlot("radial", params.radialField, vmin, vmax);
   }
+  if (typeof tagMeshProbeInfo === "function") {
+    tagMeshProbeInfo(radialSurfaceMesh, {
+      slot: "radial",
+      fieldLabel: params.radialField,
+      sourceFieldName: params.radialField,
+      field,
+      fixedRadius: sampling.radius,
+    });
+  }
 
   const rOuter = Math.max(Math.abs(Number(fieldSourceGrid(field).meta.r_outer)) || 1.0, 1.0e-30);
   const actualRatio = sampling.radius / rOuter;
@@ -7327,6 +6085,14 @@ async function rebuildEquator(options = {}) {
     setColourbarForSlot("equator", params.equatorField, vmin, vmax);
     if (!options.skipAncillary) await rebuildGapFillers();
   }
+  if (typeof tagMeshProbeInfo === "function") {
+    tagMeshProbeInfo(equatorMesh, {
+      slot: "equator",
+      fieldLabel: params.equatorField,
+      sourceFieldName: params.equatorField,
+      field,
+    });
+  }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Equator:${params.equatorField}`);
 }
@@ -7354,6 +6120,14 @@ async function rebuildEquator2(options = {}) {
     datasetGroup.add(equator2Mesh);
     setColourbarForSlot("equator2", params.equator2Field, vmin, vmax);
     if (!options.skipAncillary) await rebuildGapFillers();
+  }
+  if (typeof tagMeshProbeInfo === "function") {
+    tagMeshProbeInfo(equator2Mesh, {
+      slot: "equator2",
+      fieldLabel: params.equator2Field,
+      sourceFieldName: params.equator2Field,
+      field,
+    });
   }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Equator2:${params.equator2Field}`);
@@ -7411,6 +6185,22 @@ async function rebuildMeridian(options = {}) {
     if (!independent) hideColourbarForSlot("meridianLeft");
     if (!options.skipAncillary) await rebuildGapFillers();
   }
+  if (typeof tagMeshProbeInfo === "function" && meridianMesh?.children) {
+    const rMesh = meridianMesh.children.find((c) => c.userData?.meridianSide === "right");
+    const lMesh = meridianMesh.children.find((c) => c.userData?.meridianSide === "left");
+    tagMeshProbeInfo(rMesh, {
+      slot: "meridian",
+      fieldLabel: meridianDisplayLabel("meridian"),
+      sourceFieldName: params.meridianField,
+      field: rightField,
+    });
+    tagMeshProbeInfo(lMesh, {
+      slot: independent ? "meridianLeft" : "meridian",
+      fieldLabel: meridianDisplayLabel(independent ? "meridianLeft" : "meridian"),
+      sourceFieldName: independent ? params.meridianLeftField : params.meridianField,
+      field: leftField,
+    });
+  }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Meridian:${meridianFieldSummary("meridian")}`);
 }
@@ -7464,6 +6254,22 @@ async function rebuildMeridian2(options = {}) {
     setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax, params.meridian2LeftField);
     if (!independent) hideColourbarForSlot("meridian2Left");
     if (!options.skipAncillary) await rebuildGapFillers();
+  }
+  if (typeof tagMeshProbeInfo === "function" && meridian2Mesh?.children) {
+    const rMesh = meridian2Mesh.children.find((c) => c.userData?.meridianSide === "right");
+    const lMesh = meridian2Mesh.children.find((c) => c.userData?.meridianSide === "left");
+    tagMeshProbeInfo(rMesh, {
+      slot: "meridian2",
+      fieldLabel: meridianDisplayLabel("meridian2"),
+      sourceFieldName: params.meridian2Field,
+      field: rightField,
+    });
+    tagMeshProbeInfo(lMesh, {
+      slot: independent ? "meridian2Left" : "meridian2",
+      fieldLabel: meridianDisplayLabel(independent ? "meridian2Left" : "meridian2"),
+      sourceFieldName: independent ? params.meridian2LeftField : params.meridian2Field,
+      field: leftField,
+    });
   }
   if (!renderRequestIsCurrent(request)) return;
   setStatusSummary(`Meridian2:${meridianFieldSummary("meridian2")}`);
@@ -8299,6 +7105,7 @@ const VIEW_STATE_EXCLUDED_PARAMS = new Set([
   "sequencePngWidthPx",
   "sequencePngRefreshHeavy",
   "sequencePngBackgroundExport",
+  "showDataProbe",
 ]);
 
 const VIEW_STATE_PARAM_TYPES = Object.freeze(Object.fromEntries(
@@ -9183,6 +7990,7 @@ function buildGui() {
   if (viewWorkspace) {
     const viewsFolder = gui.addFolder("Views & comparison");
     viewWorkspace.mount(viewsFolder.$children);
+    viewsFolder.add(params, "copyShareLink").name("Copy share link");
     closeGuiFolder(viewsFolder);
   }
 
@@ -9493,6 +8301,9 @@ function buildGui() {
 
   const other = gui.addFolder("Other visualisation");
   other.add(params, "showAxes").name("Axes").onChange(updateVisibility);
+  other.add(params, "showDataProbe").name("Data probe (Shift+hover)").onChange((v) => {
+    if (!v) hideDataProbe();
+  });
 
   // Open the viewer with all control panels collapsed.
   [
@@ -9600,34 +8411,9 @@ async function saveBlob(blob, filename, description = "file") {
 }
 
 
-function drawRoundedRectPath(ctx, x, y, w, h, r) {
-  const rr = Math.min(r, 0.5 * w, 0.5 * h);
-  ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.lineTo(x + w - rr, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
-  ctx.lineTo(x + w, y + h - rr);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
-  ctx.lineTo(x + rr, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
-  ctx.lineTo(x, y + rr);
-  ctx.quadraticCurveTo(x, y, x + rr, y);
-  ctx.closePath();
-}
-
 function drawColourbarGradient(ctx, x, y, w, h, scheme, stops = getColourStops(scheme)) {
-  const gradient = ctx.createLinearGradient(x, y, x + w, y);
-  for (const [t, rgb] of stops) {
-    gradient.addColorStop(t, `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`);
-  }
-  ctx.fillStyle = gradient;
-  drawRoundedRectPath(ctx, x, y, w, h, 0.5 * h);
-  ctx.fill();
-  ctx.strokeStyle = "rgba(0,0,0,0.45)";
-  ctx.lineWidth = Math.max(1, h * 0.08);
-  ctx.stroke();
+  drawExportGradient(ctx, x, y, w, h, scheme, stops);
 }
-
 
 function getVisibleColourbarSlots() {
   if (!params.legendVisible || params.legendCollapsed) return [];
@@ -9638,210 +8424,45 @@ function getVisibleColourbarSlots() {
 }
 
 function drawExportColourbars(ctx, width, height) {
-  const slots = getVisibleColourbarSlots();
-  const isoEntries = params.legendVisible && !params.legendCollapsed
-    ? isosurfaceLegendEntries([isoPositiveMesh, isoNegativeMesh]) : [];
-  const polarityLegend = params.legendVisible && !params.legendCollapsed && params.showFieldLines
-    && ["polarity", "radial-polarity"].includes(params.lineColourMode);
-  if (slots.length === 0 && isoEntries.length === 0 && !polarityLegend) return;
-
-  const scale = clamp(width / Math.max(1, window.innerWidth), 1.0, 4.0);
-  const panelWidth = clamp(Number(params.legendWidth) || 330, 220, 900) * scale;
-  const panelHeight = 58 * scale;
-  const gap = 8 * scale;
-  const rowCount = slots.length + (isoEntries.length ? 1 : 0) + (polarityLegend ? 1 : 0);
-  const totalHeight = rowCount * panelHeight + (rowCount - 1) * gap;
-  const margin = 18 * scale;
-  const maxX = Math.max(margin, width - panelWidth - margin);
-  const maxY = Math.max(margin, height - totalHeight - margin);
-  let x = margin;
-  let y = 0.5 * (height - totalHeight);
-  switch (params.legendPosition) {
-    case "right-center": x = maxX; break;
-    case "top-left": y = margin; break;
-    case "top-right": x = maxX; y = margin; break;
-    case "bottom-left": y = maxY; break;
-    case "bottom-right": x = maxX; y = maxY; break;
-    case "custom":
-      x = margin + clamp(Number(params.legendX), 0, 1) * Math.max(0, maxX - margin);
-      y = margin + clamp(Number(params.legendY), 0, 1) * Math.max(0, maxY - margin);
-      break;
-    default: break;
-  }
-  x = clamp(x, margin, maxX);
-  y = clamp(y, margin, maxY);
-
-  ctx.save();
-  for (const slot of slots) {
-    const bar = colourbars[slot];
-    const scheme = slot === "fieldlines" ? (params.lineColormap || "viridis") : (params[`${slot}Colormap`] || "blue-white-red");
-
-    ctx.fillStyle = "rgba(255,255,255,0.88)";
-    ctx.strokeStyle = "rgba(0,0,0,0.22)";
-    ctx.lineWidth = Math.max(1, scale);
-    drawRoundedRectPath(ctx, x, y, panelWidth, panelHeight, 8 * scale);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = "rgb(0,0,0)";
-    ctx.font = `${Math.round(12 * scale)}px system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif`;
-    ctx.textBaseline = "top";
-    ctx.fillText(bar.title?.textContent || displayBoundaryName(slot), x + 9 * scale, y + 7 * scale);
-
-    const gx = x + 9 * scale;
-    const gy = y + 27 * scale;
-    const gw = panelWidth - 18 * scale;
-    const gh = 13 * scale;
-    drawColourbarGradient(ctx, gx, gy, gw, gh, scheme, bar.committedStops);
-
-    ctx.font = `${Math.round(10 * scale)}px system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif`;
-    ctx.textBaseline = "top";
-    ctx.fillStyle = "rgb(0,0,0)";
-    const minText = bar.min?.textContent || "min";
-    const midText = bar.mid?.textContent || "";
-    const maxText = bar.max?.textContent || "max";
-    ctx.fillText(minText, gx, y + 43 * scale);
-    ctx.textAlign = "center";
-    ctx.fillText(midText, gx + 0.5 * gw, y + 43 * scale);
-    ctx.textAlign = "right";
-    ctx.fillText(maxText, gx + gw, y + 43 * scale);
-    ctx.textAlign = "left";
-
-    y += panelHeight + gap;
-  }
-  if (isoEntries.length) {
-    ctx.fillStyle = "rgba(255,255,255,0.88)";
-    ctx.strokeStyle = "rgba(0,0,0,0.22)";
-    ctx.lineWidth = Math.max(1, scale);
-    drawRoundedRectPath(ctx, x, y, panelWidth, panelHeight, 8 * scale);
-    ctx.fill(); ctx.stroke();
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillStyle = "black";
-    ctx.font = `${Math.round(12 * scale)}px system-ui, sans-serif`;
-    ctx.fillText("Isosurfaces", x + 9 * scale, y + 6 * scale);
-    isoEntries.forEach((entry, i) => {
-      const yy = y + (24 + i * 16) * scale;
-      ctx.fillStyle = entry.color;
-      ctx.fillRect(x + 9 * scale, yy, 18 * scale, 11 * scale);
-      ctx.fillStyle = "black";
-      ctx.fillText(entry.label, x + 34 * scale, yy, panelWidth - 43 * scale);
-    });
-  }
-  if (isoEntries.length) y += panelHeight + gap;
-  if (polarityLegend) {
-    const local = params.lineColourMode === "radial-polarity";
-    ctx.fillStyle = "rgba(255,255,255,0.88)";
-    ctx.strokeStyle = "rgba(0,0,0,0.22)";
-    ctx.lineWidth = Math.max(1, scale);
-    drawRoundedRectPath(ctx, x, y, panelWidth, panelHeight, 8 * scale);
-    ctx.fill(); ctx.stroke(); ctx.textAlign = "left"; ctx.textBaseline = "top";
-    ctx.fillStyle = "black"; ctx.font = `${Math.round(12 * scale)}px system-ui, sans-serif`;
-    ctx.fillText(local ? "Local Br (grey: zero / unavailable)" : "CMB starting polarity",
-      x + 9 * scale, y + 6 * scale, panelWidth - 18 * scale);
-    for (const [i, colour, label] of [
-      [0, params.linePositiveColor, local ? "Br > 0: outward here" : "Br > 0: outward at start"],
-      [1, params.lineNegativeColor, local ? "Br < 0: inward here" : "Br < 0: inward at start"],
-    ]) {
-      const yy = y + (24 + i * 16) * scale;
-      ctx.fillStyle = colour; ctx.fillRect(x + 9 * scale, yy, 18 * scale, 11 * scale);
-      ctx.fillStyle = "black"; ctx.fillText(label, x + 34 * scale, yy, panelWidth - 43 * scale);
-    }
-  }
-  ctx.restore();
+  renderExportColourbars(ctx, width, height, {
+    params,
+    slots: getVisibleColourbarSlots(),
+    colourbars,
+    isoMeshes: [isoPositiveMesh, isoNegativeMesh],
+    displayBoundaryName,
+    innerWidth: window.innerWidth,
+    getStops: getColourStops,
+    drawGradient: drawColourbarGradient,
+  });
 }
 
 function resolveExportBackground() {
-  return /^#[0-9a-f]{6}$/i.test(String(params.backgroundColor || ""))
-    ? params.backgroundColor
-    : "#050505";
-}
-
-function isLightHexColor(hex) {
-  const match = String(hex || "").match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
-  if (!match) return false;
-  const r = parseInt(match[1], 16) / 255;
-  const g = parseInt(match[2], 16) / 255;
-  const b = parseInt(match[3], 16) / 255;
-  return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.6;
+  return resolveExportBgColor(params.backgroundColor);
 }
 
 function exportIncludesOverlays() {
-  return Boolean(params.showAxes || (params.legendVisible && !params.legendCollapsed));
+  return shouldCompositeExportOverlays(params);
 }
 
 function drawExportAxesOverlay(ctx, width, height, backgroundHex = resolveExportBackground(), options = {}) {
-  if (!params.showAxes || !axesRenderer?.domElement) return;
-  const scale = clamp(width / Math.max(1, window.innerWidth), 1.0, 4.0);
-  const size = Math.round(120 * scale);
-  const margin = Math.round(14 * scale);
-  const x = Math.max(margin, width - size - margin);
-  const y = margin;
-
-  const highResAxes = options.highResAxes !== false;
-  const canResizeAxes = highResAxes
-    && size > (axesRenderer.domElement.width || 0)
-    && typeof axesRenderer.getSize === "function"
-    && typeof axesRenderer.getPixelRatio === "function"
-    && typeof axesRenderer.setPixelRatio === "function"
-    && typeof axesRenderer.setSize === "function";
-  let prevAxesSize = null;
-  let prevAxesPixelRatio = null;
-  if (canResizeAxes) {
-    prevAxesSize = axesRenderer.getSize(new THREE.Vector2());
-    prevAxesPixelRatio = axesRenderer.getPixelRatio();
-    axesRenderer.setPixelRatio(1);
-    axesRenderer.setSize(size, size, false);
-  }
-  updateAxesOverlay();
-
-  const lightBg = isLightHexColor(backgroundHex);
-  ctx.save();
-  ctx.fillStyle = lightBg ? "rgba(255,255,255,0.78)" : "rgba(0,0,0,0.28)";
-  ctx.strokeStyle = lightBg ? "rgba(0,0,0,0.22)" : "rgba(255,255,255,0.20)";
-  ctx.lineWidth = Math.max(1, scale);
-  drawRoundedRectPath(ctx, x, y, size, size, 10 * scale);
-  ctx.fill();
-  ctx.stroke();
-  ctx.drawImage(axesRenderer.domElement, x, y, size, size);
-
-  if (axesCamera && typeof THREE.Vector3 === "function") {
-    if (typeof axesCamera.updateMatrixWorld === "function") axesCamera.updateMatrixWorld();
-    const pad = Math.round(10 * scale);
-    ctx.font = `600 ${Math.round(11 * scale)}px system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    const axisSpecs = [
-      [1.06, 0, 0, "X", lightBg ? "#c62828" : "#ff6b6b"],
-      [0, 1.06, 0, "Y", lightBg ? "#2e7d32" : "#69f0ae"],
-      [0, 0, 1.06, "Z", lightBg ? "#1565c0" : "#64b5f6"],
-    ];
-    for (const [ax, ay, az, label, colour] of axisSpecs) {
-      const tip = new THREE.Vector3(ax, ay, az);
-      if (typeof tip.project === "function") {
-        tip.project(axesCamera);
-        const lx = clamp(x + (tip.x * 0.5 + 0.5) * size, x + pad, x + size - pad);
-        const ly = clamp(y + (0.5 - tip.y * 0.5) * size, y + pad, y + size - pad);
-        ctx.fillStyle = colour;
-        ctx.fillText(label, lx, ly);
-      }
-    }
-  }
-  ctx.restore();
-
-  if (canResizeAxes && prevAxesSize) {
-    axesRenderer.setPixelRatio(prevAxesPixelRatio);
-    axesRenderer.setSize(prevAxesSize.x, prevAxesSize.y, false);
-    updateAxesOverlay();
-  }
+  renderExportAxesOverlay(ctx, width, height, {
+    params,
+    axesRenderer,
+    axesCamera,
+    updateAxesOverlay,
+    THREE,
+    innerWidth: window.innerWidth,
+    backgroundHex,
+  }, options);
 }
 
 function compositeExportFrame(ctx, width, height, exportBackground = resolveExportBackground(), options = {}) {
-  ctx.fillStyle = exportBackground;
-  ctx.fillRect(0, 0, width, height);
-  ctx.drawImage(renderer.domElement, 0, 0, width, height);
-  drawExportColourbars(ctx, width, height);
-  drawExportAxesOverlay(ctx, width, height, exportBackground, options);
+  renderCompositeExportFrame(ctx, width, height, {
+    rendererDomElement: renderer.domElement,
+    exportBackground,
+    drawColourbars: drawExportColourbars,
+    drawAxes: (c, w, h, bg) => drawExportAxesOverlay(c, w, h, bg, options),
+  });
 }
 
 function makeCompositeExportCanvas(widthPx = null) {
@@ -10976,6 +9597,7 @@ function bindExportPanelButtons() {
   document.getElementById("export-png-button")?.addEventListener("click", () => exportCurrentViewPNG());
   document.getElementById("export-pdf-button")?.addEventListener("click", () => exportCurrentViewPDF());
   document.getElementById("export-video-button")?.addEventListener("click", () => startFullRotationRecording());
+  document.getElementById("copy-share-link-button")?.addEventListener("click", () => { void copyShareableViewerLink(); });
 }
 
 function captureCameraPose() {
@@ -11119,6 +9741,7 @@ function bindViewWorkspace() {
   comparisonBridge = createComparisonBridge({
     captureCamera: captureCameraPose, applyCamera: restoreCameraPose,
     captureDataset: captureComparisonDataset, applyDataset: loadComparisonDataset,
+    captureDatasetRef: () => datasetRootPath,
     captureView: captureComparisonViewCode,
     applyView: applyComparisonViewCode,
     ready: () => Boolean(metadata) && !datasetLoadInProgress && !sequenceFrameLoading && !videoState.active && !sequencePngExportActive,
@@ -11199,6 +9822,7 @@ async function init() {
   bindViewerCommands();
   bindDatasetLauncher();
   bindPanelLayoutControls();
+  bindDataProbe();
   updateLighting();
   updateBackgroundColor();
   applyTitleLayout();
@@ -11207,11 +9831,19 @@ async function init() {
   requestRender();
 
   const queryPath = getDatasetPathFromQuery();
+  const secondaryQueryPath = getSecondaryDatasetPathFromQuery();
   if (queryPath) {
     params.datasetPath = queryPath;
     showDatasetLauncher(`Loading dataset: ${queryPath}`);
     const ok = await loadDatasetFromParams();
-    if (!ok) showDatasetLauncher("The requested dataset could not be loaded. Choose another source.");
+    if (!ok) {
+      showDatasetLauncher("The requested dataset could not be loaded. Choose another source.");
+      return;
+    }
+    if (secondaryQueryPath) {
+      params.secondaryDatasetPath = normaliseDatasetRoot(secondaryQueryPath);
+      await loadSecondaryDatasetFromParams();
+    }
     return;
   }
 

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { Window } from 'happy-dom';
 import { NamedViews, ViewJournal, portableView, mergeNamedView, validCameraPose, createViewWorkspace, captureGuiFolders, restoreGuiFolders } from '../src/view-workspace.js';
 import { createComparisonBridge, COMPARISON_CHANNEL } from '../src/comparison-bridge.js';
-import { mountComparison } from '../src/comparison-controller.js';
+import { mountComparison, parseComparisonQuery } from '../src/comparison-controller.js';
 
 const pose = {position:[0,-3,1], target:[0,0,0], up:[0,0,1], fov:45};
 const view = () => ({version:2, cameraLengthUnit:'r_outer', cameraPose:structuredClone(pose), params:{equatorField:'T',equatorScale:'manual',equatorMin:-1,equatorMax:1,showEquator:true}});
@@ -222,4 +222,73 @@ test('comparison compact styles stay scoped and preserve separate slider/value c
     assert.equal(window.getComputedStyle(input).gridColumn,'5');
     if(comparison)assert.match(window.getComputedStyle(gui).maxWidth,/260px/);
   }
+});
+
+test('comparison URL query pre-loads panes, honours link/layout options, and copies shareable links', async t => {
+  const parsed = parseComparisonQuery('?left=10.6084/m9.figshare.34718586&right=figshare:34718742&layout=rows&link=0&frames=1&colours=1');
+  assert.equal(parsed.a, 'figshare:34718586');
+  assert.equal(parsed.b, 'figshare:34718742');
+  assert.equal(parsed.layout, 'rows');
+  assert.equal(parsed.linkCameras, false);
+  assert.equal(parsed.linkFrames, true);
+  assert.equal(parsed.linkColours, true);
+
+  const dom = new Window();
+  t.after(() => dom.happyDOM.close());
+  const html = fs.readFileSync(new URL('../compare.html', import.meta.url), 'utf8').replace(/src="\.\/\?comparison[^"]*"/g, '');
+  dom.document.body.innerHTML = html;
+  const frames = [...dom.document.querySelectorAll('iframe')];
+  const sent = [[], []];
+  const listeners = {};
+  frames.forEach((frame, i) => {
+    Object.defineProperty(frame, 'contentWindow', { value: { postMessage: message => sent[i].push(message) } });
+  });
+  let copiedText = '';
+  const win = {
+    location: {
+      origin: 'https://viewer.test',
+      href: 'https://viewer.test/DEEP/compare.html?a=figshare:34718586&b=figshare:34718742&layout=rows&frames=1',
+      search: '?a=figshare:34718586&b=figshare:34718742&layout=rows&frames=1',
+    },
+    navigator: { clipboard: { writeText: async text => { copiedText = text; } } },
+    addEventListener: (name, fn) => { listeners[name] = fn; },
+  };
+  const mounted = mountComparison(dom.document, win);
+  assert.equal(frames[0].getAttribute('src'), './?comparison=1&pane=A&dataset=figshare%3A34718586');
+  assert.equal(frames[1].getAttribute('src'), './?comparison=1&pane=B&dataset=figshare%3A34718742');
+  assert.equal(dom.document.querySelector('#comparison-layout').value, 'rows');
+  assert.equal(dom.document.querySelector('#comparison-panes').classList.contains('rows'), true);
+  assert.equal(dom.document.querySelector('#link-frames').checked, true);
+
+  // Child updates pane B dataset ref to a new Figshare dataset
+  listeners.message({
+    source: frames[1].contentWindow,
+    origin: win.location.origin,
+    data: { channel: COMPARISON_CHANNEL, type: 'dataset-ref', root: 'figshare:34718712' },
+  });
+  assert.deepEqual(mounted.datasetRefs, ['figshare:34718586', 'figshare:34718712']);
+
+  dom.document.querySelector('#copy-comparison-link').click();
+  await tick();
+  assert.equal(
+    copiedText,
+    'https://viewer.test/DEEP/compare.html?a=figshare%3A34718586&b=figshare%3A34718712&layout=rows&frames=1',
+  );
+
+  // Local folders are never leaked into shareable comparison links
+  listeners.message({
+    source: frames[0].contentWindow,
+    origin: win.location.origin,
+    data: { channel: COMPARISON_CHANNEL, type: 'dataset-ref', root: 'fsdir:private-1' },
+  });
+  listeners.message({
+    source: frames[1].contentWindow,
+    origin: win.location.origin,
+    data: { channel: COMPARISON_CHANNEL, type: 'dataset-ref', root: 'localfs:/secret/run' },
+  });
+  copiedText = '';
+  dom.document.querySelector('#copy-comparison-link').click();
+  await tick();
+  assert.equal(copiedText, '');
+  assert.match(dom.document.querySelector('#comparison-status').textContent, /Load at least one remote/i);
 });

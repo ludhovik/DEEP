@@ -31,9 +31,10 @@ The desktop viewer arranges its panels around the 3-D viewport:
 - **Legends** (left-centre): active colourbars (with physical units when present in metadata), isosurface legend, and field-line polarity legend. Movable, resizable, and collapsible.
 - **Point of view** (bottom-left, collapsed by default): exact camera distance, azimuth, elevation, target coordinates, FOV, touch-gesture selector, and **Reset / fit view**. When expanded, values update live as you orbit with the mouse (pausing while you type inside a field).
 - **Controls** (top-right): **Undo / Redo** buttons, **Reset camera view**, **Views & comparison**, **Dataset**, **Visible layers** overview, per-layer folders (with advanced options tucked in collapsed **Advanced** subfolders), **φ-average calculator**, **Mollweide map**, **Sequence playback**, **Appearance and legends**, **Lighting**, **View state**, and **Export**.
-- **Quick export** (bottom-right): one-click PNG, PDF, and WebM video buttons. Layered above the Controls drawer so it remains reachable.
+- **Quick export** (bottom-right): one-click PNG, PDF, WebM video, and **Copy link** buttons. Layered above the Controls drawer so it remains reachable.
 - **View commands** (bottom-centre): collapsible local command interpreter with autocomplete and searchable **All settings** catalogue.
 - **3-D orientation axes** (top-right corner when enabled).
+- **Interactive 3-D data probe**: hold **Shift** and hover over any visible spherical surface (`CMB`, `ICB`, `Radial`, magnetic `Earth`) or slice (`Equator 1/2`, `Meridian 1/2`) — or toggle **Controls → Other visualisation → Data probe (Shift+hover)** to keep it always active — to inspect exact spherical coordinates $(r/r_o, \theta, \text{lat}, \phi)$ and the interpolated scalar value (with units). Click (or **Shift+click**) to pin the reading to the title status box.
 
 ### Numeric controls
 
@@ -49,6 +50,8 @@ The desktop viewer arranges its panels around the 3-D viewport:
 | Mouse wheel | Zoom |
 | Right drag | Pan |
 | Double-click | Recentre camera on the sphere origin |
+| `Shift` + hover (or **Data probe** toggle) | Inspect live $(r/r_o, \theta, \text{lat}, \phi)$ and interpolated field value under cursor |
+| `Shift` + click (or click when Data probe on) | Pin the probed coordinate and value to the title status box |
 | `←` / `→` / `↑` / `↓` | Rotate camera in 5° steps |
 | `i` / `o` | Zoom in / out |
 | `+`, `=`, Numpad `+` | Next sequence frame |
@@ -157,7 +160,7 @@ $$d(s) = \operatorname{clip}\!\left[d_{\mathrm{ref}}\left(\frac{|\mathbf{B}(\mat
 
 ## 6. Two datasets: different grids or mantle + core
 
-Load your primary dataset first, then open **Controls → Dataset → Select secondary folder** (or enter **Secondary path / URL** and click **Load secondary path**).
+Load your primary dataset first, then open **Controls → Dataset → Select secondary folder** (or enter **Secondary path / URL** and click **Load secondary path**). You can also open a dual-dataset remote scene directly with `?dataset=<primary>&secondary=<secondary>` (alias `?d2=`) and copy that URL via **Copy link**.
 
 - Each dataset keeps its own native `(nr, ntheta, nphi)` grid and coordinate arrays; neither is resampled onto the other.
 - Secondary fields appear prefixed with the secondary label (e.g. `D2:T_anomaly`) in surfaces, slices, isosurfaces, φ-average, and Mollweide selectors.
@@ -217,7 +220,8 @@ Undo
 - **Reset view** (command or button): restores the initial view applied when the primary dataset opened (its `view.DTV2` if valid, otherwise defaults) while keeping loaded datasets and sequence frame.
 - **Controls → Views & comparison**:
   - **Save new view**, **Update selected**, **Rename**, **Delete**, **Export views**, **Import views**: manages named browser-local presets (JSON backup for transfer; no data volumes or paths stored). Toggle **Restore field selections** off to apply an appearance preset to a different dataset with different field names.
-  - **Side-by-side comparison**: opens `compare.html` in a new tab with Pane **A** populated from the current viewer and an independent dataset chooser for Pane **B**. Independent linking checkboxes:
+  - **Copy share link** (also available in **Quick export**): copies a shareable viewer URL with `?dataset=...` (and `&secondary=...` when a remote secondary dataset is loaded; local browser-selected folders are never embedded).
+  - **Side-by-side comparison**: opens `compare.html` in a new tab with Pane **A** populated from the current viewer and an independent dataset chooser for Pane **B**. You can also open or share pre-populated comparisons directly via `compare.html?a=<datasetA>&b=<datasetB>` (aliases `left`/`right`, plus optional `layout=rows`, `link=0`, `frames=1`, `colours=1`), or click **Copy link** in the comparison toolbar. Independent linking checkboxes:
     - **Cameras** (on initially): matches normalized camera pose/roll/FOV in each primary dataset's $r_o$ units.
     - **Frame index** (off initially): matches zero-based sequence frame index (does not equate physical times).
     - **Colour settings** (off initially): matches palettes, range modes, manual limits, and custom colours while keeping field selections independent.
@@ -230,7 +234,7 @@ Undo
 Open **Controls → View state** to copy, inspect, apply, or save compact `DTV2:` codes.
 
 - **What is saved:** field selections, visibility, palettes, custom endpoints, ranges, opacities, slices, sector masks, clipping, isosurfaces, field-line/tube/simplification settings, planet map, lighting, camera pose & FOV, background, panel positions/sizes, Mollweide/time boxes, radius alignment, and export settings.
-- **What is excluded:** dataset paths/URLs, secondary dataset identity, sequence frame index, cache limits, and tube memory limits. Older `DTV1:` codes remain readable (embedded paths ignored).
+- **What is excluded:** dataset paths/URLs, secondary dataset identity, sequence frame index, cache limits, tube memory limits, and the live **Data probe** toggle. Older `DTV1:` codes remain readable (embedded paths ignored).
 - **Default dataset view (`view.DTV2`):** Place a plain UTF-8 file named exactly `view.DTV2` next to `metadata.json` (or next to `sequence.json` for a sequence). DEEPscope applies it automatically whenever that primary dataset opens — locally, over HTTP, or from Figshare/Zenodo.
   - Clicking **Save view.DTV2** writes directly into a browser-selected local folder (when File System Access write permission is granted) or downloads a file to place/upload beside `metadata.json`.
   - Remote `view.DTV2` reads bypass cache and refresh the Figshare/Zenodo record index so newly published view files take effect immediately. Converters preserve an existing `view.DTV2` at the output root.
@@ -259,7 +263,7 @@ A sequence root contains `sequence.json` and `frames/<frame_dir>/metadata.json`.
 
 ### Simulation time box (`Controls → Sequence playback → Simulation time box`)
 
-- Enabled by default; displays `metadata.json → time` (or `sequence.json`) in native simulation units (or `metadata.time_units` when supplied), or `t = unknown` when absent — never fabricating zero or a frame index.
+- Enabled by default at **top-centre** (clear of the bottom-left **Point of view** panel); displays `metadata.json → time` (or `sequence.json`) in native simulation units (or `metadata.time_units` when supplied), or `t = unknown` when absent — never fabricating zero or a frame index.
 - Movable and resizable just like the Mollweide box; included in all image and video exports when visible.
 
 ---

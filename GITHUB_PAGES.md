@@ -60,15 +60,22 @@ The `public/data/` dataset is built into the deployed website and can be used im
 
 ### Load dataset from URL
 
-Enter the URL of a converted dataset root. The remote host must allow browser cross-origin (CORS) reads for `metadata.json`, `.f32`, and other dataset files.
+Enter the URL (or Figshare/Zenodo DOI or shorthand) of a converted dataset root, or click one of the published Figshare example buttons on the launcher. Custom remote hosts must allow browser cross-origin (CORS) reads for `metadata.json`, `.f32`, and other dataset files.
 
-The viewer can also be opened directly with:
+The viewer can also be opened directly with shareable query parameters (or generated via **Copy link** in Quick export, **Views & comparison**, or the comparison toolbar):
 
 ```text
-https://USER.github.io/REPOSITORY/?dataset=https://DATA-HOST/path/to/viewer_data
+# Single dataset (URL, Figshare/Zenodo DOI, or shorthand)
+https://USER.github.io/REPOSITORY/?dataset=figshare:ARTICLE_ID
+
+# Two overlaid datasets (e.g., core + mantle on independent grids)
+https://USER.github.io/REPOSITORY/?dataset=figshare:CORE_ID&secondary=figshare:MANTLE_ID
+
+# Side-by-side comparison (optional layout=rows, link=0, frames=1, colours=1)
+https://USER.github.io/REPOSITORY/compare.html?a=figshare:ID_A&b=figshare:ID_B
 ```
 
-The same CORS requirement applies.
+Local browser-selected folders stay private to your computer and are never embedded into copied links. The same CORS requirement applies to custom HTTP hosts.
 
 ## Figshare proxy
 

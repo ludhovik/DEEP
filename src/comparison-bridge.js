@@ -5,13 +5,22 @@ const cameraSignature = pose => JSON.stringify(pose, (_, value) => typeof value 
 // Same-origin, explicitly known window peers only. Never accept arbitrary URLs
 // or messages from other tabs/sites. Files/handles stay in the browser.
 export function createComparisonBridge({captureCamera, applyCamera, captureDataset, applyDataset, ready, onError,
-  captureView, applyView, captureFrame = () => null, applyFrame = async () => {}, captureColours = () => null, applyColours = async () => {}}) {
+  captureView, applyView, captureFrame = () => null, applyFrame = async () => {}, captureColours = () => null, applyColours = async () => {},
+  captureDatasetRef = () => null}) {
   const origin = window.location.origin, embedded = window.parent !== window;
   const opened = new Map();
   let lastCamera = cameraSignature(captureCamera()), applying = false, applyingView = false;
   let lastFrame = captureFrame(), lastColours = JSON.stringify(captureColours()), colourCandidate = lastColours, colourSince = 0;
+  let lastDatasetRef = captureDatasetRef();
   const pending = new Map();
   const send = (target, type, payload = {}) => target.postMessage({channel:COMPARISON_CHANNEL,type,...payload}, origin);
+  const reportDatasetRef = (force = false) => {
+    const ref = captureDatasetRef();
+    if (typeof ref === 'string' && ref && (force || ref !== lastDatasetRef)) {
+      lastDatasetRef = ref;
+      send(window.parent, 'dataset-ref', {root: ref});
+    }
+  };
   window.addEventListener('message', async event => {
     if (event.origin !== origin || event.data?.channel !== COMPARISON_CHANNEL) return;
     const message = event.data;
@@ -24,6 +33,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
       if (!embedded || event.source !== window.parent) return;
       if (message.type === 'hello') {
         send(window.parent, 'viewer-ready');
+        reportDatasetRef(true);
       } else if (message.type === 'camera' && validCameraPose(message.pose) && ready() && !applying && !applyingView) {
         applyCamera(message.pose);
         lastCamera = cameraSignature(captureCamera()); // suppress echo to peer
@@ -61,6 +71,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
           await applyDataset(message.bundle);
           lastCamera = cameraSignature(captureCamera());
           lastFrame = captureFrame(); lastColours = colourCandidate = JSON.stringify(captureColours());
+          reportDatasetRef(true);
           send(window.parent, 'loaded');
         } finally { applying = false; }
       }
@@ -83,6 +94,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
         finally { applying = false; }
         return;
       }
+      reportDatasetRef(false);
       const pose = captureCamera(), key = cameraSignature(pose);
       if (key !== lastCamera) { lastCamera = key; send(window.parent, 'camera', {pose}); }
       const frame = captureFrame();
