@@ -4,21 +4,44 @@ import worker from "../cloudflare/figshare-proxy.js";
 
 const origin = "https://ludhovik.github.io";
 const recordUrl = "https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/articles/33455986";
+const itemUrl = "https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/items/33455986";
 
-test("Figshare record replacements bypass edge caches and are not cached by the browser", async (t) => {
+test("Figshare record replacements bypass edge caches, prefer API v3, and are not cached by the browser", async (t) => {
   let revision = 1;
   t.mock.method(globalThis, "fetch", async (url, options) => {
-    assert.equal(url, "https://api.figshare.com/v2/articles/33455986");
+    assert.equal(url, "https://api.figshare.com/v3/items/33455986");
     assert.equal(options.cache, "no-store");
     assert.equal(options.cf?.cacheEverything, undefined);
     return Response.json({ version: revision }, { headers: { "Cache-Control": "public, max-age=3600" } });
   });
-  for (revision = 1; revision <= 2; revision++) {
-    const response = await worker.fetch(new Request(recordUrl, { headers: { Origin: origin } }));
+  for (const [idx, route] of [recordUrl, itemUrl].entries()) {
+    revision = idx + 1;
+    const response = await worker.fetch(new Request(route, { headers: { Origin: origin } }));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("Cache-Control"), "no-store");
     assert.equal(response.headers.get("Access-Control-Allow-Origin"), origin);
     assert.equal((await response.json()).version, revision);
+  }
+});
+
+test("proxy falls back to API v2 when API v3 returns 410, 5xx, or a network error", async (t) => {
+  for (const mode of [410, 503, "network"]) {
+    const seen = [];
+    t.mock.method(globalThis, "fetch", async (url) => {
+      seen.push(url);
+      if (url.includes("/v3/items/")) {
+        if (mode === "network") throw new TypeError("v3 unreachable");
+        return new Response("Unavailable", { status: mode });
+      }
+      return Response.json({ id: 33455986, version: 2, files: [] });
+    });
+    const response = await worker.fetch(new Request(`${itemUrl}/versions/2`, { headers: { Origin: origin } }));
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).version, 2);
+    assert.deepEqual(seen, [
+      "https://api.figshare.com/v3/items/33455986/versions/2",
+      "https://api.figshare.com/v2/articles/33455986/versions/2",
+    ]);
   }
 });
 
@@ -80,7 +103,7 @@ test("file relay rejects URL inputs and never follows an unrelated redirect", as
   assert.equal(calls, 1);
 });
 
-test("proxy routes versioned Figshare articles and keeps non-OK file responses uncached", async (t) => {
+test("proxy routes versioned Figshare items/articles and keeps non-OK file responses uncached", async (t) => {
   const seen = [];
   t.mock.method(globalThis, "fetch", async (url) => {
     seen.push(url);
@@ -91,7 +114,11 @@ test("proxy routes versioned Figshare articles and keeps non-OK file responses u
   assert.equal(versioned.status, 200);
   assert.equal(versioned.headers.get("Cache-Control"), "no-store");
   assert.equal((await versioned.json()).version, 2);
-  assert.equal(seen[0], "https://api.figshare.com/v2/articles/33455986/versions/2");
+  assert.equal(seen[0], "https://api.figshare.com/v3/items/33455986/versions/2");
+
+  const versionedItem = await worker.fetch(new Request(`${itemUrl}/versions/2`, { headers: { Origin: origin } }));
+  assert.equal(versionedItem.status, 200);
+  assert.equal(seen[1], "https://api.figshare.com/v3/items/33455986/versions/2");
 
   const badFileVersion = await worker.fetch(new Request(recordUrl.replace("articles/33455986", "files/70406592/versions/2")));
   assert.equal(badFileVersion.status, 404);

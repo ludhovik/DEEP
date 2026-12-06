@@ -33,26 +33,37 @@ async function publicFile(id, signal) {
   throw new Error("Unsupported Figshare download redirect");
 }
 
+async function publicRecord(id, version, signal) {
+  const apiPath = version ? `${id}/versions/${version}` : id;
+  const primaryUrl = `https://api.figshare.com/v3/items/${apiPath}`;
+  const fallbackUrl = `https://api.figshare.com/v2/articles/${apiPath}`;
+  const init = { headers: { Accept: "application/json" }, cache: "no-store", signal };
+  try {
+    const upstream = await fetch(primaryUrl, init);
+    if (upstream.ok || ![410, 501, 502, 503, 504].includes(upstream.status)) return upstream;
+    await upstream.body?.cancel();
+  } catch (err) {
+    if (signal?.aborted || err?.name === "AbortError") throw err;
+  }
+  return await fetch(fallbackUrl, init);
+}
+
 export default {
   async fetch(request) {
     const headers = corsHeaders(request.headers.get("Origin") || "");
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
     if (request.method !== "GET") return new Response("Method not allowed", { status: 405, headers });
 
-    const match = new URL(request.url).pathname.match(/^\/figshare\/(articles|files)\/([0-9]+)(?:\/versions\/([0-9]+))?\/?$/);
+    const match = new URL(request.url).pathname.match(/^\/figshare\/(articles|items|files)\/([0-9]+)(?:\/versions\/([0-9]+))?\/?$/);
     if (!match || (match[1] === "files" && match[3])) {
-      return new Response("Use /figshare/articles/ID[/versions/V] or /figshare/files/ID", { status: 404, headers });
+      return new Response("Use /figshare/items/ID[/versions/V], /figshare/articles/ID[/versions/V], or /figshare/files/ID", { status: 404, headers });
     }
     const [, route, id, version] = match;
     try {
       const file = route === "files";
-      const articleUrl = version
-        ? `https://api.figshare.com/v2/articles/${id}/versions/${version}`
-        : `https://api.figshare.com/v2/articles/${id}`;
-      const upstream = file ? await publicFile(id, request.signal) :
-        await fetch(articleUrl, {
-          headers: { Accept: "application/json" }, cache: "no-store", signal: request.signal,
-        });
+      const upstream = file
+        ? await publicFile(id, request.signal)
+        : await publicRecord(id, version, request.signal);
       if (file) {
         // Serve public uploads as downloads even if a file contains HTML.
         headers.set("Content-Type", "application/octet-stream");

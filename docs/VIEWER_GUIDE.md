@@ -70,7 +70,7 @@ DEEPscope renders directly from your converted spherical grids without resamplin
 - **Gauss-Legendre polar cap closure:** Grids whose first/last colatitude nodes stop short of $\theta = 0$ and $\theta = \pi$ automatically receive north and south polar cap fans (using the azimuthal finite mean of the nearest latitude ring) on spherical surfaces, isosurfaces, and Mollweide maps.
 - **Native radial sampling on equatorial slices:** Equatorial and offset horizontal slices (`Equatorial slice 1/2`) place concentric sample rings at the dataset's native radial nodes (e.g. Chebyshev nodes clustered near ICB/CMB) rather than uniform spacing, preserving boundary-layer resolution.
 - **Smooth indexed isosurfaces:** Marching-tetrahedra isosurfaces weld shared vertices into an indexed `BufferGeometry` (`Uint16`/`Uint32`) with area-weighted smooth vertex normals and polar-cap closure.
-- **Physical units on colourbars:** When `metadata.json` provides `field_units`, `units`, or `surface_fields.<name>.unit`, colourbar titles automatically display `[unit]` both on screen and in exports.
+- **Physical units on colourbars & maps:** When `metadata.json` provides `field_units`, `units`, or `surface_fields.<name>.unit`, colourbar titles (including meridian $\phi$-averages and magnetic field-line strength) and Mollweide overlay titles automatically display `[unit]` both on screen and in exports.
 
 ---
 
@@ -270,11 +270,11 @@ Available via **Quick export** or **Controls → Export**:
 
 | Export mode | Background | Colourbar / Iso / Polarity legends | 3-D Axes triad | Mollweide & Sim Time boxes | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **PNG** | Selected canvas colour | Yes (if visible & expanded) | Yes (if `Show axes` on) | Yes (if visible) | Configurable `Export width px` |
-| **PDF** | Selected canvas colour | Yes (if visible & expanded) | Yes (if `Show axes` on) | Yes (if visible) | Single-page JPEG-in-PDF via lazy `export-encoders.js` |
-| **PNG sequence** | Selected canvas colour | Yes (if visible & expanded) | Yes (if `Show axes` on) | Yes (if visible) | Writes to chosen folder or uncompressed `.zip` fallback |
-| **Hidden-tab WebM (offline WebCodecs)** | Selected canvas colour | Yes (if visible & expanded) | Yes (if `Show axes` on) | Yes (if visible) | Deterministic VP8 frame-by-frame encoding; immune to tab throttling |
-| **Live WebM (MediaRecorder)** | Selected canvas colour | No (canvas-only stream) | No (canvas-only stream) | Yes (WebGL sprites) | Real-time capture of `renderer.domElement` |
+| **PNG** | Selected canvas colour | Yes (if visible & expanded) | Yes, labelled `X/Y/Z` (if `Show axes` on) | Yes (if visible) | Configurable `Export width px`; high-res axes triad |
+| **PDF** | Selected canvas colour | Yes (if visible & expanded) | Yes, labelled `X/Y/Z` (if `Show axes` on) | Yes (if visible) | Single-page JPEG-in-PDF via lazy `export-encoders.js` |
+| **PNG sequence** | Selected canvas colour | Yes (if visible & expanded) | Yes, labelled `X/Y/Z` (if `Show axes` on) | Yes (if visible) | Writes to chosen folder or uncompressed `.zip` fallback |
+| **Hidden-tab WebM (offline WebCodecs)** | Selected canvas colour | Yes (if visible & expanded) | Yes, labelled `X/Y/Z` (if `Show axes` on) | Yes (if visible) | Deterministic VP8 frame-by-frame encoding; immune to tab throttling |
+| **Live WebM (MediaRecorder)** | Selected canvas colour | Yes (if visible & expanded) | Yes, labelled `X/Y/Z` (if `Show axes` on) | Yes (if visible) | Real-time capture with overlay compositing when legends or axes are visible |
 
 ### Video motion modes
 

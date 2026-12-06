@@ -33,6 +33,15 @@ import { unpackGeometry } from "./geometry-jobs.js";
 import { createWorkProgress, readResponseWithProgress } from "./work-progress.js";
 import { createViewerStatus } from "./viewer-status.js";
 import { SURFACE_TEXTURES, SURFACE_TEXTURE_OPTIONS } from "./surface-textures.js";
+import {
+  normaliseExternalDatasetReference,
+  normaliseDatasetRoot as normaliseDatasetRootPath,
+  parseLocalFilesystemPath,
+  encodeLocalFilesystemPath,
+  parseFolderSourcePath,
+  fileFromDirectoryHandle,
+  createRemoteRepositoryClient,
+} from "./dataset-sources.js";
 
 document.documentElement.classList.toggle("comparison-view", new URLSearchParams(window.location.search).get("comparison") === "1");
 const mobileLayout = createMobileLayout();
@@ -827,6 +836,9 @@ const videoState = {
   sequenceFrameCount: 0,
   originalSequenceFrame: 0,
   offline: false,
+  compositeCanvas: null,
+  compositeCtx: null,
+  compositeBackground: "#050505",
 };
 
 const cameraParamControllers = [];
@@ -1379,24 +1391,36 @@ function formatNumber(x) {
   return x.toFixed(3);
 }
 
-function setColourbarForSlot(slot, fieldName, vmin, vmax) {
+function resolveFieldUnit(fieldName, sourceFieldName = null) {
+  try {
+    const candidate = sourceFieldName || fieldName;
+    if (!candidate) return "";
+    const ref = typeof resolveFieldSource === "function" ? resolveFieldSource(candidate) : null;
+    const meta = ref?.meta || (typeof metadata !== "undefined" ? metadata : null);
+    if (!meta) return "";
+    let rawName = ref?.rawName || String(candidate);
+    const phiAvgLabel = rawName.match(/^⟨(.+)⟩φ$/);
+    if (phiAvgLabel) rawName = phiAvgLabel[1];
+    const lookup = (name) => meta?.field_units?.[name] ?? meta?.units?.[name] ?? meta?.surface_fields?.[name]?.unit;
+    let found = lookup(rawName);
+    if ((found == null || !String(found).trim()) && rawName.endsWith("_phiavg")) {
+      found = lookup(rawName.slice(0, -"_phiavg".length));
+    }
+    return typeof found === "string" && found.trim() ? found.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function setColourbarForSlot(slot, fieldName, vmin, vmax, sourceFieldName = null) {
   const bar = colourbars[slot];
   if (!bar) return;
 
   const mid = 0.5 * (vmin + vmax);
   const cmap = params[`${slot}Colormap`] || "blue-white-red";
   bar.committedStops = getColourStops(cmap).map(([t, rgb]) => [t, [...rgb]]);
-  let unit = "";
-  try {
-    const ref = typeof resolveFieldSource === "function" ? resolveFieldSource(fieldName) : null;
-    const meta = ref?.meta || (typeof metadata !== "undefined" ? metadata : null);
-    const rawName = ref?.rawName || fieldName;
-    const found = meta?.field_units?.[rawName] ?? meta?.units?.[rawName]
-      ?? meta?.surface_fields?.[rawName]?.unit;
-    if (typeof found === "string" && found.trim()) unit = ` [${found.trim()}]`;
-  } catch {
-    unit = "";
-  }
+  const unitText = resolveFieldUnit(fieldName, sourceFieldName);
+  const unit = unitText ? ` [${unitText}]` : "";
   bar.title.textContent = `${displayBoundaryName(slot)}: ${fieldName}${unit}`;
   bar.min.textContent = formatNumber(vmin);
   if (bar.mid) bar.mid.textContent = formatNumber(mid);
@@ -1483,7 +1507,15 @@ function inverseTransformFieldLineStrength(value) {
 }
 
 function fieldLineQuantityLabel() {
-  return params.lineValueTransform === "log10" ? "Field lines: log10(|B|)" : "Field lines: |B|";
+  let unit = "";
+  for (const name of ["Babs", "Br", "Bt", "Bp"]) {
+    unit = resolveFieldUnit(name);
+    if (unit) break;
+  }
+  if (params.lineValueTransform === "log10") {
+    return unit ? `Field lines: log10(|B| [${unit}])` : "Field lines: log10(|B|)";
+  }
+  return unit ? `Field lines: |B| [${unit}]` : "Field lines: |B|";
 }
 
 function setFieldLineColourbar(vmin, vmax) {
@@ -2247,159 +2279,11 @@ async function updateEarthSurface(options = {}) {
 }
 
 
-function normaliseExternalDatasetReference(path) {
-  const raw = String(path || "").trim();
-  if (/^(figshare|zenodo):[^/]+(?:\/.*)?$/i.test(raw)) return raw;
-
-  const figshareApi = raw.match(
-    /(?:api\.figshare\.com\/v2\/articles\/|figshare\.com\/ndownloader\/articles\/)(\d+)(?:\/versions\/(\d+))?/i
-  );
-  const figshareWeb = !figshareApi && raw.match(
-    /figshare\.com\/articles\/(?:[^/?#]+\/)*?(\d+)(?:\/(\d+))?\/?(?:[?#]|$)/i
-  );
-  const figshareDoi = !figshareApi && !figshareWeb && raw.match(
-    /10\.6084\/m9\.figshare\.(\d+)(?:\.v(\d+))?/i
-  );
-  const figshare = figshareApi || figshareWeb || figshareDoi;
-  if (figshare) return figshare[2] ? `figshare:${figshare[1]}.v${figshare[2]}` : `figshare:${figshare[1]}`;
-
-  const zenodo = raw.match(/zenodo\.org\/(?:api\/)?records\/(\d+)/i)
-    || raw.match(/10\.5281\/zenodo\.(\d+)/i);
-  if (zenodo) return `zenodo:${zenodo[1]}`;
-
-  return raw;
-}
-
 function normaliseDatasetRoot(path) {
-  let raw = String(path || DEFAULT_DATASET_ROOT).trim();
-  if (!raw) return DEFAULT_DATASET_ROOT;
-  raw = normaliseExternalDatasetReference(raw);
-
-  if (/^(figshare|zenodo):[^/]+(?:\/.*)?$/i.test(raw)) return raw;
-
-  if (/^fsdir:[^/]+(?:\/.*)?$/i.test(raw)) {
-    return raw.replace(/\\/g, "/").replace(/\/+$/, "");
-  }
-
-  raw = raw.replace(/\\/g, "/");
-
-  if (/^https?:\/\//i.test(raw)) return raw.replace(/\/+$/, "");
-  if (/^\.{1,2}\//.test(raw)) return new URL(raw, APP_BASE_URL).toString().replace(/\/+$/, "");
-
-  // Local absolute paths use a synthetic localfs: root. Vite serves them via
-  // the localhost middleware in vite.config.js. This is more reliable on
-  // Windows than Vite's internal /@fs/ route and also works in preview mode.
-  if (/^localfs:/i.test(raw)) {
-    return `localfs:${raw.replace(/^localfs:/i, "").replace(/\/+$/, "")}`;
-  }
-
-  // Backward compatibility with roots saved by older viewer versions.
-  if (raw.startsWith("/@fs/")) {
-    return `localfs:${raw.slice(5).replace(/\/+$/, "")}`;
-  }
-
-  const wasFileUrl = /^file:/i.test(raw);
-  if (/^file:\/\/[A-Za-z]:\//i.test(raw)) {
-    raw = raw.replace(/^file:\/\//i, "");
-  } else if (/^file:\/\//i.test(raw)) {
-    raw = raw.replace(/^file:\/\//i, "/");
-  } else if (/^file:\//i.test(raw)) {
-    raw = raw.replace(/^file:/i, "");
-  }
-
-  if (/^[A-Za-z]:\//.test(raw)) {
-    return `localfs:${raw.replace(/\/+$/, "")}`;
-  }
-  if (wasFileUrl && raw.startsWith("/")) {
-    return `localfs:${raw.replace(/\/+$/, "")}`;
-  }
-
-  let p = raw.replace(/^public\//, "");
-  p = p.replace(/\/+$/, "");
-  if (!p) return DEFAULT_DATASET_ROOT;
-  if (!p.startsWith("/")) p = `/${p}`;
-  return p;
-}
-
-function parseLocalFilesystemPath(path) {
-  const raw = String(path || "");
-  if (!/^localfs:/i.test(raw)) return null;
-  const absolutePath = raw.replace(/^localfs:/i, "");
-  return absolutePath || null;
-}
-
-function encodeLocalFilesystemPath(path) {
-  const bytes = new TextEncoder().encode(String(path || ""));
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-}
-
-function parseFolderSourcePath(path) {
-  const match = String(path || "").match(/^fsdir:([^/]+)(?:\/(.*))?$/i);
-  if (!match) return null;
-  return {
-    role: match[1].toLowerCase(),
-    relativePath: String(match[2] || "").replace(/^\/+|\/+$/g, ""),
-  };
-}
-
-async function fileFromDirectoryHandle(directoryHandle, relativePath) {
-  const parts = String(relativePath || "").split("/").filter(Boolean);
-  if (parts.length === 0) throw new Error("No file path was supplied.");
-
-  let current = directoryHandle;
-  for (let i = 0; i < parts.length - 1; i++) {
-    current = await current.getDirectoryHandle(parts[i]);
-  }
-  const fileHandle = await current.getFileHandle(parts[parts.length - 1]);
-  return await fileHandle.getFile();
-}
-
-const remoteRepositoryIndexCache = new Map();
-
-function normaliseRepositoryPath(path) {
-  return String(path || "")
-    .replace(/\\/g, "/")
-    .replace(/^\/+|\/+$/g, "")
-    .replace(/^(?:\.\/)+/, "")
-    .replace(/\/+/g, "/");
-}
-
-function stripRepositoryDatasetPrefix(entries) {
-  // Preserve full paths. A sequence or user-supplied root may still contain
-  // the uploaded folder name even after automatic dataset-root discovery.
-  const files = new Map();
-  for (const [name, url] of entries) {
-    const path = normaliseRepositoryPath(name);
-    if (!path || !url) continue;
-    if (files.has(path) && files.get(path) !== url)
-      throw new Error(`Repository contains conflicting files at ${path}; folder paths must be preserved on upload.`);
-    files.set(path, url);
-  }
-  if (files.has("sequence.json") || files.has("metadata.json")) return [...files];
-  const roots = [...new Set([...files.keys()]
-    .filter(path => /\/(?:sequence|metadata)\.json$/.test(path))
-    .map(path => path.slice(0, path.lastIndexOf("/"))))];
-  const topRoots = roots.filter(root => !roots.some(other => root !== other && root.startsWith(`${other}/`)));
-  // Never pick an arbitrary dataset or flatten several frames into one.
-  if (topRoots.length !== 1) return [...files];
-  const prefix = `${topRoots[0]}/`;
-  const relative = [...files].filter(([path]) => path.startsWith(prefix))
-    .map(([path, url]) => [path.slice(prefix.length), url]);
-  return [...files, ...relative];
-}
-
-function refreshRepositoryLookup(rootPath) {
-  const match = String(rootPath).match(/^(figshare|zenodo):([^/]+)(?:\/|$)/i);
-  if (!match) return;
-  const key = `${match[1].toLowerCase()}:${match[2]}`;
-  remoteRepositoryIndexCache.delete(key);
-  // Reopening a moved dataset must read its current sequence and metadata.
-  for (const path of jsonCache.keys()) if (path.startsWith(`${key}/`)) jsonCache.delete(path);
+  return normaliseDatasetRootPath(path, {
+    defaultRoot: DEFAULT_DATASET_ROOT,
+    appBaseUrl: APP_BASE_URL,
+  });
 }
 
 const DATASET_FETCH_TIMEOUT_MS = 180000;
@@ -2473,181 +2357,17 @@ async function fetchWithTimeout(resource, options = {}, timeoutMs = DATASET_FETC
   }
 }
 
-async function buildFigshareIndex(articleId, options = {}) {
-  // Like Zenodo, try the public API from the browser first. Some networks
-  // block workers.dev even when Figshare itself is reachable. Keep the
-  // record proxy as a fallback for CORS/network failures.
-  const versionMatch = String(articleId || "").match(/^(\d+)(?:\.v(\d+))?$/i);
-  const apiPath = versionMatch?.[2]
-    ? `${versionMatch[1]}/versions/${versionMatch[2]}`
-    : (versionMatch?.[1] || articleId);
-  const urls = [
-    `https://api.figshare.com/v2/articles/${apiPath}`,
-    `https://api.figshare.com/v2/articles/${apiPath}`,
-    `https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/articles/${apiPath}`,
-  ];
-  let record;
-  let retryDirect = false;
-  const failures = [];
-  for (const [attempt, url] of urls.entries()) {
-    if (attempt === 1 && !retryDirect) continue;
-    try {
-      if (attempt === 1) {
-        // A second user-initiated load can succeed after a transient failure.
-        // Retry once here instead, before depending on a blocked proxy host.
-        await new Promise((resolve, reject) => {
-          const signal = options.signal;
-          if (signal?.aborted) { reject(signal.reason); return; }
-          const abort = () => {
-            window.clearTimeout(timer);
-            reject(signal.reason);
-          };
-          const timer = window.setTimeout(() => {
-            signal?.removeEventListener("abort", abort);
-            resolve();
-          }, 500);
-          signal?.addEventListener("abort", abort, { once: true });
-        });
-      }
-      const response = await fetchWithTimeout(url, {
-        signal: options.signal, cache: options.cache ?? "no-store",
-      }, attempt < 2 ? Math.min(options.timeoutMs ?? 15000, 15000) : options.timeoutMs);
-      if (!response.ok) {
-        releaseDatasetResponse(response);
-        throw Object.assign(new Error(`HTTP ${response.status}`), {
-          retryable: response.status === 408 || response.status >= 500,
-        });
-      }
-      record = await readDatasetResponse(response, "json");
-      if (!Array.isArray(record?.files)) throw new Error("Record response has no file list.");
-      break;
-    } catch (error) {
-      // Cancellation must not start another request, including cancellation
-      // from the progress panel while reading the response body.
-      if (options.signal?.aborted || error?.name === "AbortError") throw error;
-      retryDirect = error?.retryable === true
-        || ["TypeError", "NetworkError", "TimeoutError"].includes(error?.name)
-        || String(error?.message || "").startsWith("Network request failed for ");
-      const label = ["Direct API", "Direct API retry", "Proxy fallback"][attempt];
-      failures.push(`${label} (${url}): ${error?.message || error}`);
-      if (attempt === urls.length - 1) {
-        const combined = new Error(`Figshare record ${articleId} could not be read. ${failures.join("; ")}`);
-        if (error?.name === "TimeoutError") combined.name = "TimeoutError";
-        throw combined;
-      }
-    }
-  }
-  const folders = record.folder_structure || {};
-  const entries = (record.files || []).map((file) => {
-    const folder = normaliseRepositoryPath(folders[String(file.id)] || folders[file.id] || "");
-    const name = normaliseRepositoryPath(file.name);
-    // Some uploads include the relative path in the filename as well as in
-    // folder_structure. Do not prepend that directory a second time.
-    const entryPath = folder && !name.startsWith(`${folder}/`) ? `${folder}/${name}` : name;
-    return [entryPath, file.download_url && { url: file.download_url, id: file.is_link_only ? null : file.id }];
-  });
-  return new Map(stripRepositoryDatasetPrefix(entries));
-}
-
-async function buildZenodoIndex(recordId, options = {}) {
-  const response = await fetchWithTimeout(
-    `https://zenodo.org/api/records/${recordId}`,
-    { signal: options.signal, cache: options.cache }, options.timeoutMs
-  );
-  if (!response.ok) {
-    releaseDatasetResponse(response);
-    throw new Error(`Zenodo record ${recordId} returned HTTP ${response.status}.`);
-  }
-  const record = await readDatasetResponse(response, "json");
-  const entries = (record.files || []).map((file) => [
-    normaliseRepositoryPath(file.key),
-    file.links?.content || file.links?.self,
-  ]).filter(([, url]) => Boolean(url));
-  return new Map(stripRepositoryDatasetPrefix(entries));
-}
-
-// Figshare may redirect a public download to a signed storage URL without
-// browser CORS permission. The worker needs only the public file ID.
-async function fetchFigshareFile(file, options) {
-  const init = { signal: options.signal, cache: options.cache };
-  const canFallback = /^[0-9]+$/.test(String(file.id));
-  try {
-    const response = await fetchWithTimeout(file.url, init, options.timeoutMs);
-    if (response.ok || !canFallback || !(response.status === 403 || response.status === 429 || response.status >= 500)) {
-      return response;
-    }
-    releaseDatasetResponse(response);
-    throw new Error(`HTTP ${response.status}`);
-  } catch (direct) {
-    if (options.signal?.aborted) throw options.signal.reason;
-    if (direct?.name === "AbortError" || !canFallback) throw direct;
-    const proxy = `https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/${file.id}`;
-    try {
-      const response = await fetchWithTimeout(proxy, init, options.timeoutMs);
-      if (response.ok) return response;
-      releaseDatasetResponse(response);
-      throw new Error(`HTTP ${response.status}`);
-    } catch (fallback) {
-      if (options.signal?.aborted) throw options.signal.reason;
-      if (fallback?.name === "AbortError") throw fallback;
-      throw new Error(`Direct file (${file.url}): ${direct.message}; file proxy (${proxy}): ${fallback.message}`);
-    }
-  }
-}
-
-async function fetchRemoteRepositoryResource(path, options = {}) {
-  const match = String(path || "").match(/^(figshare|zenodo):([^/]+)(?:\/(.*))?$/i);
-  if (!match) return null;
-
-  const provider = match[1].toLowerCase();
-  const recordId = match[2];
-  const relativePath = normaliseRepositoryPath(match[3]);
-  const cacheKey = `${provider}:${recordId}`;
-
-  const previousIndexPromise = remoteRepositoryIndexCache.get(cacheKey);
-  let indexPromise = previousIndexPromise;
-  // Replacing a published file can change its download ID. An uncached view
-  // read must refresh the record's file list as well as the file contents.
-  if (!indexPromise || options.cache === "no-store") {
-    indexPromise = provider === "figshare"
-      ? buildFigshareIndex(recordId, options)
-      : buildZenodoIndex(recordId, options);
-    remoteRepositoryIndexCache.set(cacheKey, indexPromise);
-  }
-
-  let indexResolved = false;
-  try {
-    const index = await indexPromise;
-    indexResolved = true;
-    const file = index.get(relativePath);
-    if (!file) {
-      return new Response(`${relativePath} is not present in ${provider} record ${recordId}.`, {
-        status: 404,
-        statusText: "Not Found",
-      });
-    }
-    if (provider === "figshare") return await fetchFigshareFile(file, options);
-    return await fetchWithTimeout(file, { signal: options.signal, cache: options.cache }, options.timeoutMs);
-  } catch (error) {
-    // Keep a valid file list on a download failure. A late failed lookup must
-    // not evict a newer index; a failed optional refresh can reuse the old one.
-    if (!indexResolved && remoteRepositoryIndexCache.get(cacheKey) === indexPromise) {
-      remoteRepositoryIndexCache.delete(cacheKey);
-      if (previousIndexPromise && previousIndexPromise !== indexPromise) {
-        previousIndexPromise.then(() => {
-          if (!remoteRepositoryIndexCache.has(cacheKey)) {
-            remoteRepositoryIndexCache.set(cacheKey, previousIndexPromise);
-          }
-        }, () => {});
-      }
-    }
-    if (error?.name === "AbortError" || error?.name === "TimeoutError") throw error;
-    return Object.assign(new Response(error?.message || "Remote dataset lookup failed.", {
-      status: 502,
-      statusText: "Remote dataset lookup failed",
-    }), { deepDatasetError: error?.message || "Remote dataset lookup failed." });
-  }
-}
+const remoteRepositoryClient = createRemoteRepositoryClient({
+  fetchWithTimeout,
+  readDatasetResponse,
+  releaseDatasetResponse,
+  jsonCache,
+  setTimeoutFn: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeoutFn: (id) => window.clearTimeout(id),
+});
+const remoteRepositoryIndexCache = remoteRepositoryClient.indexCache;
+const refreshRepositoryLookup = (rootPath) => remoteRepositoryClient.refreshLookup(rootPath);
+const fetchRemoteRepositoryResource = (path, options) => remoteRepositoryClient.fetchResource(path, options);
 
 async function fetchDatasetResource(path, options = {}) {
   const named = response => Object.assign(response, {
@@ -7674,8 +7394,8 @@ async function rebuildMeridian(options = {}) {
     meridianMesh.visible = params.showMeridian;
     applyOpacityAndDepth(rightChild.material, params.meridianOpacity);
     applyOpacityAndDepth(leftChild.material, params.meridianLeftOpacity);
-    setColourbarForSlot("meridian", meridianDisplayLabel("meridian"), rightMin, rightMax);
-    setColourbarForSlot("meridianLeft", meridianDisplayLabel("meridianLeft"), leftMin, leftMax);
+    setColourbarForSlot("meridian", meridianDisplayLabel("meridian"), rightMin, rightMax, params.meridianField);
+    setColourbarForSlot("meridianLeft", meridianDisplayLabel("meridianLeft"), leftMin, leftMax, params.meridianLeftField);
     if (!independent) hideColourbarForSlot("meridianLeft");
   } else {
     const replacement = makeSplitMeridionalSliceGroup(rightField, leftField, params.meridianPhiDeg, {
@@ -7686,8 +7406,8 @@ async function rebuildMeridian(options = {}) {
     meridianMesh = replacement;
     meridianMesh.visible = params.showMeridian;
     datasetGroup.add(meridianMesh);
-    setColourbarForSlot("meridian", meridianDisplayLabel("meridian"), rightMin, rightMax);
-    setColourbarForSlot("meridianLeft", meridianDisplayLabel("meridianLeft"), leftMin, leftMax);
+    setColourbarForSlot("meridian", meridianDisplayLabel("meridian"), rightMin, rightMax, params.meridianField);
+    setColourbarForSlot("meridianLeft", meridianDisplayLabel("meridianLeft"), leftMin, leftMax, params.meridianLeftField);
     if (!independent) hideColourbarForSlot("meridianLeft");
     if (!options.skipAncillary) await rebuildGapFillers();
   }
@@ -7728,8 +7448,8 @@ async function rebuildMeridian2(options = {}) {
     meridian2Mesh.visible = params.showMeridian2;
     applyOpacityAndDepth(rightChild.material, params.meridian2Opacity);
     applyOpacityAndDepth(leftChild.material, params.meridian2LeftOpacity);
-    setColourbarForSlot("meridian2", meridianDisplayLabel("meridian2"), rightMin, rightMax);
-    setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax);
+    setColourbarForSlot("meridian2", meridianDisplayLabel("meridian2"), rightMin, rightMax, params.meridian2Field);
+    setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax, params.meridian2LeftField);
     if (!independent) hideColourbarForSlot("meridian2Left");
   } else {
     const replacement = makeSplitMeridionalSliceGroup(rightField, leftField, params.meridian2PhiDeg, {
@@ -7740,8 +7460,8 @@ async function rebuildMeridian2(options = {}) {
     meridian2Mesh = replacement;
     meridian2Mesh.visible = params.showMeridian2;
     datasetGroup.add(meridian2Mesh);
-    setColourbarForSlot("meridian2", meridianDisplayLabel("meridian2"), rightMin, rightMax);
-    setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax);
+    setColourbarForSlot("meridian2", meridianDisplayLabel("meridian2"), rightMin, rightMax, params.meridian2Field);
+    setColourbarForSlot("meridian2Left", meridianDisplayLabel("meridian2Left"), leftMin, leftMax, params.meridian2LeftField);
     if (!independent) hideColourbarForSlot("meridian2Left");
     if (!options.skipAncillary) await rebuildGapFillers();
   }
@@ -7879,9 +7599,11 @@ async function buildMollweideImage(context, ref, stops, generation) {
   }
   if (generation !== heavyCacheGeneration) throw new DOMException("Map preload cancelled", "AbortError");
   const range = mollweideRange(values, settings.mollweideScale, settings.mollweideMin, settings.mollweideMax);
+  const unitText = typeof resolveFieldUnit === "function" ? resolveFieldUnit(settings.mollweideField) : "";
+  const fieldTitle = unitText ? `${settings.mollweideField} [${unitText}]` : settings.mollweideField;
   return mollweideOverlay.prepare({ values, theta: ref.coords.theta, phi: ref.coords.phi,
     centre: settings.mollweideLongitude * Math.PI / 180,
-    title: `${settings.mollweideField} · ${radiusLabel}`, range,
+    title: `${fieldTitle} · ${radiusLabel}`, range,
     graticule: settings.mollweideGraticule,
     colour: value => interpolateStops(clamp((value - range[0]) / (range[1] - range[0]), 0, 1), stops),
   });
@@ -10029,23 +9751,97 @@ function drawExportColourbars(ctx, width, height) {
   ctx.restore();
 }
 
-function drawExportAxesOverlay(ctx, width, height) {
+function resolveExportBackground() {
+  return /^#[0-9a-f]{6}$/i.test(String(params.backgroundColor || ""))
+    ? params.backgroundColor
+    : "#050505";
+}
+
+function isLightHexColor(hex) {
+  const match = String(hex || "").match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+  if (!match) return false;
+  const r = parseInt(match[1], 16) / 255;
+  const g = parseInt(match[2], 16) / 255;
+  const b = parseInt(match[3], 16) / 255;
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.6;
+}
+
+function exportIncludesOverlays() {
+  return Boolean(params.showAxes || (params.legendVisible && !params.legendCollapsed));
+}
+
+function drawExportAxesOverlay(ctx, width, height, backgroundHex = resolveExportBackground(), options = {}) {
   if (!params.showAxes || !axesRenderer?.domElement) return;
-  updateAxesOverlay();
   const scale = clamp(width / Math.max(1, window.innerWidth), 1.0, 4.0);
   const size = Math.round(120 * scale);
   const margin = Math.round(14 * scale);
   const x = Math.max(margin, width - size - margin);
   const y = margin;
+
+  const highResAxes = options.highResAxes !== false;
+  const canResizeAxes = highResAxes
+    && size > (axesRenderer.domElement.width || 0)
+    && typeof axesRenderer.getSize === "function"
+    && typeof axesRenderer.getPixelRatio === "function"
+    && typeof axesRenderer.setPixelRatio === "function"
+    && typeof axesRenderer.setSize === "function";
+  let prevAxesSize = null;
+  let prevAxesPixelRatio = null;
+  if (canResizeAxes) {
+    prevAxesSize = axesRenderer.getSize(new THREE.Vector2());
+    prevAxesPixelRatio = axesRenderer.getPixelRatio();
+    axesRenderer.setPixelRatio(1);
+    axesRenderer.setSize(size, size, false);
+  }
+  updateAxesOverlay();
+
+  const lightBg = isLightHexColor(backgroundHex);
   ctx.save();
-  ctx.fillStyle = "rgba(0,0,0,0.18)";
-  ctx.strokeStyle = "rgba(255,255,255,0.15)";
+  ctx.fillStyle = lightBg ? "rgba(255,255,255,0.78)" : "rgba(0,0,0,0.28)";
+  ctx.strokeStyle = lightBg ? "rgba(0,0,0,0.22)" : "rgba(255,255,255,0.20)";
   ctx.lineWidth = Math.max(1, scale);
   drawRoundedRectPath(ctx, x, y, size, size, 10 * scale);
   ctx.fill();
   ctx.stroke();
   ctx.drawImage(axesRenderer.domElement, x, y, size, size);
+
+  if (axesCamera && typeof THREE.Vector3 === "function") {
+    if (typeof axesCamera.updateMatrixWorld === "function") axesCamera.updateMatrixWorld();
+    const pad = Math.round(10 * scale);
+    ctx.font = `600 ${Math.round(11 * scale)}px system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const axisSpecs = [
+      [1.06, 0, 0, "X", lightBg ? "#c62828" : "#ff6b6b"],
+      [0, 1.06, 0, "Y", lightBg ? "#2e7d32" : "#69f0ae"],
+      [0, 0, 1.06, "Z", lightBg ? "#1565c0" : "#64b5f6"],
+    ];
+    for (const [ax, ay, az, label, colour] of axisSpecs) {
+      const tip = new THREE.Vector3(ax, ay, az);
+      if (typeof tip.project === "function") {
+        tip.project(axesCamera);
+        const lx = clamp(x + (tip.x * 0.5 + 0.5) * size, x + pad, x + size - pad);
+        const ly = clamp(y + (0.5 - tip.y * 0.5) * size, y + pad, y + size - pad);
+        ctx.fillStyle = colour;
+        ctx.fillText(label, lx, ly);
+      }
+    }
+  }
   ctx.restore();
+
+  if (canResizeAxes && prevAxesSize) {
+    axesRenderer.setPixelRatio(prevAxesPixelRatio);
+    axesRenderer.setSize(prevAxesSize.x, prevAxesSize.y, false);
+    updateAxesOverlay();
+  }
+}
+
+function compositeExportFrame(ctx, width, height, exportBackground = resolveExportBackground(), options = {}) {
+  ctx.fillStyle = exportBackground;
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(renderer.domElement, 0, 0, width, height);
+  drawExportColourbars(ctx, width, height);
+  drawExportAxesOverlay(ctx, width, height, exportBackground, options);
 }
 
 function makeCompositeExportCanvas(widthPx = null) {
@@ -10066,9 +9862,7 @@ function makeCompositeExportCanvas(widthPx = null) {
     needResize = true;
   }
 
-  const exportBackground = /^#[0-9a-f]{6}$/i.test(String(params.backgroundColor || ""))
-    ? params.backgroundColor
-    : "#050505";
+  const exportBackground = resolveExportBackground();
   scene.background = new THREE.Color(exportBackground);
   renderScene();
 
@@ -10076,11 +9870,7 @@ function makeCompositeExportCanvas(widthPx = null) {
   canvas.width = renderer.domElement.width;
   canvas.height = renderer.domElement.height;
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = exportBackground;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(renderer.domElement, 0, 0, canvas.width, canvas.height);
-  drawExportColourbars(ctx, canvas.width, canvas.height);
-  drawExportAxesOverlay(ctx, canvas.width, canvas.height);
+  compositeExportFrame(ctx, canvas.width, canvas.height, exportBackground, { highResAxes: true });
 
   scene.background = previousBackground;
   if (needResize) {
@@ -10585,12 +10375,10 @@ async function renderBackgroundVideoOffline(options) {
   setViewportHiddenForExport(true, "Deterministic background video encoding running...");
 
   const frameDurationUs = Math.max(1, Math.round(1_000_000 / fps));
-  const includeOverlays = Boolean(params.showAxes || (params.legendVisible && !params.legendCollapsed));
+  const includeOverlays = exportIncludesOverlays();
   let compositeCanvas = null;
   let compositeCtx = null;
-  const exportBackground = /^#[0-9a-f]{6}$/i.test(String(params.backgroundColor || ""))
-    ? params.backgroundColor
-    : "#050505";
+  const exportBackground = resolveExportBackground();
   if (includeOverlays) {
     compositeCanvas = document.createElement("canvas");
     compositeCanvas.width = width;
@@ -10622,11 +10410,7 @@ async function renderBackgroundVideoOffline(options) {
 
       let frameSource = renderer.domElement;
       if (compositeCtx && compositeCanvas) {
-        compositeCtx.fillStyle = exportBackground;
-        compositeCtx.fillRect(0, 0, width, height);
-        compositeCtx.drawImage(renderer.domElement, 0, 0, width, height);
-        drawExportColourbars(compositeCtx, width, height);
-        drawExportAxesOverlay(compositeCtx, width, height);
+        compositeExportFrame(compositeCtx, width, height, exportBackground, { highResAxes: false });
         frameSource = compositeCanvas;
       }
 
@@ -10741,8 +10525,26 @@ async function updateVideoSequenceFrame(targetIndex) {
     // Ensure the fully updated scene reaches the canvas before recording resumes.
     renderScene();
     updateAxesOverlay();
+    if (videoState.compositeCtx && videoState.compositeCanvas) {
+      compositeExportFrame(
+        videoState.compositeCtx,
+        videoState.compositeCanvas.width,
+        videoState.compositeCanvas.height,
+        videoState.compositeBackground,
+        { highResAxes: false }
+      );
+    }
     await new Promise((resolve) => requestAnimationFrame(resolve));
     renderScene();
+    if (videoState.compositeCtx && videoState.compositeCanvas) {
+      compositeExportFrame(
+        videoState.compositeCtx,
+        videoState.compositeCanvas.width,
+        videoState.compositeCanvas.height,
+        videoState.compositeBackground,
+        { highResAxes: false }
+      );
+    }
 
     videoState.sequenceCurrentFrame = target;
   } catch (err) {
@@ -10870,8 +10672,26 @@ async function startFullRotationRecording() {
   resizeRendererForVideoIfNeeded();
   renderScene();
 
+  const fps = Math.max(1, Math.round(params.videoFps));
   const mimeType = getSupportedVideoMimeType();
-  const stream = renderer.domElement.captureStream(Math.max(1, Math.round(params.videoFps)));
+  const exportBackground = resolveExportBackground();
+  let captureTarget = renderer.domElement;
+  videoState.compositeCanvas = null;
+  videoState.compositeCtx = null;
+  videoState.compositeBackground = exportBackground;
+  if (exportIncludesOverlays()) {
+    const compositeCanvas = document.createElement("canvas");
+    compositeCanvas.width = renderer.domElement.width;
+    compositeCanvas.height = renderer.domElement.height;
+    const compositeCtx = compositeCanvas.getContext("2d");
+    if (compositeCtx && typeof compositeCanvas.captureStream === "function") {
+      compositeExportFrame(compositeCtx, compositeCanvas.width, compositeCanvas.height, exportBackground, { highResAxes: false });
+      videoState.compositeCanvas = compositeCanvas;
+      videoState.compositeCtx = compositeCtx;
+      captureTarget = compositeCanvas;
+    }
+  }
+  const stream = captureTarget.captureStream(fps);
   const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
 
   videoState.active = true;
@@ -10927,6 +10747,8 @@ async function startFullRotationRecording() {
       controls.enabled = true;
       setViewportHiddenForExport(false);
       videoState.active = false;
+      videoState.compositeCanvas = null;
+      videoState.compositeCtx = null;
       camera.position.copy(videoState.startPosition);
       camera.up.copy(videoState.startUp);
       restoreRendererAfterVideo();
@@ -11326,7 +11148,17 @@ function animate(now = performance.now()) {
       updateVideoRecordingFrame(now);
       renderDirty = false;
       renderScene();
-      updateAxesOverlay();
+      if (videoState.compositeCtx && videoState.compositeCanvas) {
+        compositeExportFrame(
+          videoState.compositeCtx,
+          videoState.compositeCanvas.width,
+          videoState.compositeCanvas.height,
+          videoState.compositeBackground,
+          { highResAxes: false }
+        );
+      } else {
+        updateAxesOverlay();
+      }
     } else {
       prevAnimCamPos.copy(camera.position);
       prevAnimCamUp.copy(camera.up);

@@ -25,6 +25,17 @@ import { sampleRadialSurface, surfaceRange } from "../src/mollweide.js";
 import { buildSphericalIsosurface } from "../src/isosurface-geometry.js";
 import { resolveLocalFilesystemPath } from "../vite.config.js";
 import { dataUrlToBlob, makeStoredZip, makeSimplePdfFromJpegDataUrl, makeWebMVideoBlob } from "../src/export-encoders.js";
+import {
+  normaliseExternalDatasetReference,
+  normaliseDatasetRoot as normaliseDatasetRootPath,
+  parseLocalFilesystemPath,
+  encodeLocalFilesystemPath,
+  parseFolderSourcePath,
+  fileFromDirectoryHandle,
+  normaliseRepositoryPath,
+  stripRepositoryDatasetPrefix,
+  createRemoteRepositoryClient,
+} from "../src/dataset-sources.js";
 
 const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 function definition(name) {
@@ -123,6 +134,21 @@ function viewer() {
     horizontalSliceRange: () => [-1, 1], rebuildGapFillers: async () => {},
     makeHorizontalSliceMesh: field => new Mesh(new Geometry(field), new Material()),
     normaliseDatasetRoot: root => root,
+    normaliseExternalDatasetReference,
+    normaliseDatasetRootPath,
+    parseFolderSourcePath,
+    fileFromDirectoryHandle,
+    parseLocalFilesystemPath,
+    encodeLocalFilesystemPath,
+    normaliseRepositoryPath,
+    stripRepositoryDatasetPrefix,
+    refreshRepositoryLookup(rootPath) {
+      const match = String(rootPath).match(/^(figshare|zenodo):([^/]+)(?:\/|$)/i);
+      if (!match) return;
+      const key = `${match[1].toLowerCase()}:${match[2]}`;
+      ctx.remoteRepositoryIndexCache.delete(key);
+      for (const path of ctx.jsonCache.keys()) if (path.startsWith(`${key}/`)) ctx.jsonCache.delete(path);
+    },
     updateLighting: () => {}, updateBackgroundColor: () => {},
     applyCameraViewFromParams: () => {}, applyTitleLayout: () => {}, applyLegendLayout: () => {},
     applyExportPanelLayout: () => {}, buildGui: () => {}, updateVisibility: () => {},
@@ -159,7 +185,7 @@ function viewer() {
   }
   Object.assign(ctx.params, { showIsosurfaces: true, showIsoNegative: false });
   for (const name of [
-    "displayBoundaryName", "datasetLengthScale", "updateDisplayScale", "updateCameraClipping", "renderScene",
+    "displayBoundaryName", "resolveFieldUnit", "datasetLengthScale", "updateDisplayScale", "updateCameraClipping", "renderScene",
     "sourceWithPrimary", "fieldViewForSource", "fieldSourceGrid", "withFieldGrid", "fieldPlacementScale", "placeFieldMesh", "meshMatchesFieldGrid",
     "fieldDisplayDomain", "refreshIsosurfaceLegend", "clamp", "formatBytes", "roundedCacheNumber", "captureRenderContext", "renderContextIsCurrent",
     "withCapturedRenderContext", "renderSignature", "beginRenderRequest", "renderRequestIsCurrent",
@@ -188,8 +214,7 @@ function viewer() {
     "applyViewStateParams", "applyDefaultDatasetView", "refreshViewPresentation", "applyViewState", "loadDatasetViewState",
     "configureSurfaceUnderside", "getSurfaceClipOptions", "updateEarthSurface", "ensureEarthTexture", "updateSurfaceAttribution",
     "viewStateBlob", "writeDatasetViewFile", "saveViewStateCode", "downloadViewStateCode",
-    "parseFolderSourcePath", "fileFromDirectoryHandle", "parseLocalFilesystemPath", "encodeLocalFilesystemPath",
-    "captureDatasetState", "restoreDatasetState", "refreshRepositoryLookup", "loadDatasetFromParams",
+    "captureDatasetState", "restoreDatasetState", "loadDatasetFromParams",
   ]) vm.runInContext(definition(name), ctx);
   for (const name of ["fieldSliceSampler", "sliceRange", "meridianHalfRange"]) vm.runInContext(definition(name), ctx);
   return ctx;
@@ -856,7 +881,7 @@ test("the URL launcher shows the exact loading error instead of hiding it", asyn
     console: { ...console, error() {} },
     loadMetadataForBase: async () => { throw new Error("metadata.json HTTP 403 at figshare:33455986/metadata.json"); },
   });
-  for (const name of ["normaliseExternalDatasetReference", "loadRemoteDatasetFromLauncher"])
+  for (const name of ["loadRemoteDatasetFromLauncher"])
     vm.runInContext(definition(name), ctx);
   await ctx.loadRemoteDatasetFromLauncher();
   assert.equal(messages.at(-1).error, true);
@@ -2504,23 +2529,36 @@ test("optional view timeout is nonfatal, while dataset cancellation is respected
 
 test("view files use existing HTTP, local filesystem, Figshare and Zenodo routing", async () => {
   const ctx = viewer(), calls = [];
-  ctx.remoteRepositoryIndexCache = new Map();
-  ctx.normaliseRepositoryPath = value => String(value || "");
-  ctx.buildFigshareIndex = async () => new Map([["view.DTV2", { url: "https://files.example/figshare-view", id: 7 }]]);
-  ctx.buildZenodoIndex = async () => new Map([["view.DTV2", "https://files.example/zenodo-view"]]);
+  const repoClient = createRemoteRepositoryClient({
+    fetchWithTimeout: (...args) => ctx.fetchWithTimeout(...args),
+    readDatasetResponse: (...args) => ctx.readDatasetResponse(...args),
+    releaseDatasetResponse: (...args) => ctx.releaseDatasetResponse(...args),
+    jsonCache: ctx.jsonCache,
+    indexCache: ctx.remoteRepositoryIndexCache,
+    setTimeoutFn: (...args) => ctx.window.setTimeout(...args),
+    clearTimeoutFn: (...args) => ctx.window.clearTimeout(...args),
+  });
+  ctx.fetchRemoteRepositoryResource = repoClient.fetchResource;
   ctx.fetchWithTimeout = async (url, options, timeout) => {
     calls.push({ url, cache: options.cache, timeout });
+    if (url === "https://api.figshare.com/v3/items/123") {
+      return Response.json({ files: [{ id: 7, name: "view.DTV2", download_url: "https://files.example/figshare-view" }] });
+    }
+    if (url === "https://zenodo.org/api/records/456") {
+      return Response.json({ files: [{ key: "view.DTV2", links: { content: "https://files.example/zenodo-view" } }] });
+    }
     return new Response(presetCode(ctx, { cameraDistance: 8 }));
   };
-  for (const name of ["fetchFigshareFile", "fetchRemoteRepositoryResource", "fetchDatasetResource"]) vm.runInContext(definition(name), ctx);
+  vm.runInContext(definition("fetchDatasetResource"), ctx);
   for (const root of ["https://example.org/data", "localfs:/tmp/data", "figshare:123", "zenodo:456"]) {
     const loaded = await ctx.loadDatasetViewState(root);
     assert.equal(loaded.snapshot.params.cameraDistance, 8);
   }
-  assert.equal(calls[0].url, "https://example.org/data/view.DTV2");
-  assert.ok(calls[1].url.startsWith("/__localfs__/"));
-  assert.equal(calls[2].url, "https://files.example/figshare-view");
-  assert.equal(calls[3].url, "https://files.example/zenodo-view");
+  const fileCalls = calls.filter(c => !c.url.includes("/api/") && !c.url.includes("api.figshare.com"));
+  assert.equal(fileCalls[0].url, "https://example.org/data/view.DTV2");
+  assert.ok(fileCalls[1].url.startsWith("/__localfs__/"));
+  assert.equal(fileCalls[2].url, "https://files.example/figshare-view");
+  assert.equal(fileCalls[3].url, "https://files.example/zenodo-view");
   assert.ok(calls.every(call => call.cache === "no-store" && call.timeout === 5000));
 });
 
@@ -2529,8 +2567,11 @@ function repositoryViewLoader(provider, recordId = "33455986") {
   const state = { revision: 1, hasView: true };
   const root = `${provider}:${recordId}`;
   const apiUrl = provider === "figshare"
-    ? `https://api.figshare.com/v2/articles/${recordId}`
+    ? `https://api.figshare.com/v3/items/${recordId}`
     : `https://zenodo.org/api/records/${recordId}`;
+  const apiV2Url = provider === "figshare"
+    ? `https://api.figshare.com/v2/articles/${recordId}`
+    : null;
   ctx.remoteRepositoryIndexCache = new Map();
   ctx.fetchWithTimeout = async (url, options, timeout) => {
     calls.push({ url, ...options, timeout });
@@ -2546,11 +2587,25 @@ function repositoryViewLoader(provider, recordId = "33455986") {
     assert.ok(revision > 0, `Unexpected download: ${url}`);
     return new Response(presetCode(ctx, { cameraDistance: revision + 3 }));
   };
-  for (const name of ["normaliseRepositoryPath", "stripRepositoryDatasetPrefix", "buildFigshareIndex",
-    "buildZenodoIndex", "fetchFigshareFile", "fetchRemoteRepositoryResource", "fetchDatasetResource"]) {
-    vm.runInContext(definition(name), ctx);
-  }
-  return { ctx, calls, state, root, apiUrl };
+  const repoClient = createRemoteRepositoryClient({
+    fetchWithTimeout: (...args) => ctx.fetchWithTimeout(...args),
+    readDatasetResponse: (...args) => ctx.readDatasetResponse(...args),
+    releaseDatasetResponse: (...args) => ctx.releaseDatasetResponse(...args),
+    jsonCache: ctx.jsonCache,
+    indexCache: ctx.remoteRepositoryIndexCache,
+    setTimeoutFn: (...args) => ctx.window.setTimeout(...args),
+    clearTimeoutFn: (...args) => ctx.window.clearTimeout(...args),
+  });
+  Object.assign(ctx, {
+    buildFigshareIndex: repoClient.buildFigshareIndex,
+    buildZenodoIndex: repoClient.buildZenodoIndex,
+    fetchFigshareFile: repoClient.fetchFigshareFile,
+    fetchRemoteRepositoryResource: repoClient.fetchResource,
+    refreshRepositoryLookup: repoClient.refreshLookup,
+    repoClient,
+  });
+  vm.runInContext(definition("fetchDatasetResource"), ctx);
+  return { ctx, calls, state, root, apiUrl, apiV2Url };
 }
 
 test("Figshare reads the direct API and files without contacting the proxy", async () => {
@@ -2609,13 +2664,13 @@ test("Figshare cancels during the retry delay without another network request", 
 
 test("Figshare falls back on API failure and preserves nested folder paths", async () => {
   for (const failure of ["network", "http", "json", "schema", "timeout"]) {
-    const { ctx, apiUrl } = repositoryViewLoader("figshare");
+    const { ctx, apiUrl, apiV2Url } = repositoryViewLoader("figshare");
     const calls = [], released = [];
     ctx.releaseDatasetResponse = response => released.push(response.status);
     ctx.fetchWithTimeout = async (url, options) => {
       calls.push(url);
       assert.equal(options.cache, "no-store");
-      if (url === apiUrl) {
+      if (url === apiUrl || url === apiV2Url) {
         if (failure === "network") throw new TypeError("Failed to fetch");
         if (failure === "timeout") throw new DOMException("Direct request timed out", "TimeoutError");
         if (failure === "http") return new Response("Forbidden", { status: 403 });
@@ -2631,22 +2686,23 @@ test("Figshare falls back on API failure and preserves nested folder paths", asy
     const index = await ctx.buildFigshareIndex("33455986");
     assert.equal(index.get("metadata.json").url, "https://files.example/meta");
     assert.equal(index.get("uploads/mantle/metadata.json").id, 1);
-    assert.equal(calls.length, ["network", "timeout"].includes(failure) ? 3 : 2);
-    if (failure === "http") assert.deepEqual(released, [403]);
+    assert.equal(calls.length, ["network", "timeout"].includes(failure) ? 4 : 3);
+    if (failure === "http") assert.deepEqual(released, [403, 403]);
   }
 });
 
 test("Figshare reports both failed routes and allows a subsequent direct retry", async () => {
-  const { ctx, root, apiUrl } = repositoryViewLoader("figshare");
+  const { ctx, root, apiUrl, apiV2Url } = repositoryViewLoader("figshare");
   const originalFetch = ctx.fetchWithTimeout;
   ctx.fetchWithTimeout = async url => {
-    if (url === apiUrl) return new Response("Unavailable", { status: 503 });
+    if (url === apiUrl || url === apiV2Url) return new Response("Unavailable", { status: 503 });
     throw new TypeError("Proxy blocked by network");
   };
   const response = await ctx.fetchRemoteRepositoryResource(`${root}/metadata.json`);
   assert.equal(response.status, 502);
   const message = await response.text();
-  assert.match(message, /Direct API .*api\.figshare\.com.*HTTP 503/);
+  assert.match(message, /Direct v3 API .*api\.figshare\.com\/v3\/items.*HTTP 503/);
+  assert.match(message, /Direct v2 API fallback .*api\.figshare\.com\/v2\/articles.*HTTP 503/);
   assert.match(message, /Proxy fallback .*workers\.dev.*Proxy blocked by network/);
   assert.equal(ctx.remoteRepositoryIndexCache.has(root), false);
   ctx.fetchWithTimeout = originalFetch;
@@ -3703,7 +3759,7 @@ test("CORS-blocked Figshare downloads use the indexed file ID for each nested re
     assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(255, 0));
     assert.equal(calls.at(-1), "https://deep-figshare-proxy.ludhovik-research.workers.dev/figshare/files/"+(7000+i));
   }
-  assert.equal(calls.length, 7);
+  assert.equal(calls.length, 5, "After the first CORS fallback, subsequent files go directly to the Worker proxy");
 });
 
 test("Figshare file cancellation never starts a fallback, and two failed routes are identified", async () => {
@@ -4106,10 +4162,11 @@ test("spherical surfaces attach per-pixel shader LUTs that compose with custom u
 
 test("versioned Figshare DOIs and URLs route to /versions/V and HTTP 403/429/5xx file downloads fall back to proxy", async () => {
   const { ctx } = repositoryViewLoader("figshare");
-  vm.runInContext(definition("normaliseExternalDatasetReference"), ctx);
   assert.equal(ctx.normaliseExternalDatasetReference("https://doi.org/10.6084/m9.figshare.34718712.v2"), "figshare:34718712.v2");
   assert.equal(ctx.normaliseExternalDatasetReference("https://figshare.com/articles/dataset/Core_Run/34718712/3"), "figshare:34718712.v3");
   assert.equal(ctx.normaliseExternalDatasetReference("https://api.figshare.com/v2/articles/34718712/versions/4"), "figshare:34718712.v4");
+  assert.equal(ctx.normaliseExternalDatasetReference("https://api.figshare.com/v3/items/34718712/versions/5"), "figshare:34718712.v5");
+  assert.equal(ctx.normaliseExternalDatasetReference("https://figshare.com/items/34718712/6"), "figshare:34718712.v6");
   assert.equal(ctx.normaliseExternalDatasetReference("https://figshare.com/articles/dataset/Core_Run/34718712"), "figshare:34718712");
 
   const apiCalls = [];
@@ -4118,7 +4175,7 @@ test("versioned Figshare DOIs and URLs route to /versions/V and HTTP 403/429/5xx
     return Response.json({ files: [{ id: 9001, name: "metadata.json", download_url: "https://files.example/9001" }] });
   };
   const index = await ctx.buildFigshareIndex("34718712.v2");
-  assert.equal(apiCalls[0], "https://api.figshare.com/v2/articles/34718712/versions/2");
+  assert.equal(apiCalls[0], "https://api.figshare.com/v3/items/34718712/versions/2");
   assert.equal(index.get("metadata.json").id, 9001);
 
   for (const status of [403, 429, 503]) {
@@ -4141,14 +4198,96 @@ test("versioned Figshare DOIs and URLs route to /versions/V and HTTP 403/429/5xx
   assert.equal(seen404.length, 1);
 });
 
-test("setColourbarForSlot appends physical units from metadata when available", () => {
+test("setColourbarForSlot, field-line labels, and Mollweide titles resolve physical units across phi-averages and surfaces", async () => {
   const ctx = viewer();
-  const bar = attachColourbar(ctx, "cmb");
-  ctx.metadata.field_units = { Br: "mT" };
+  const cmbBar = attachColourbar(ctx, "cmb");
+  const merBar = attachColourbar(ctx, "meridian");
+  vm.runInContext(definition("fieldLineQuantityLabel"), ctx);
+  ctx.metadata.field_units = { Br: "mT", T: "K" };
+  ctx.metadata.surface_fields = { Br_CMB_lmax13: { file: "br.f32", surface: "cmb", unit: "µT" } };
+
   ctx.setColourbarForSlot("cmb", "Br", -1, 1);
-  assert.equal(bar.title.textContent, "CMB: Br [mT]");
-  ctx.setColourbarForSlot("cmb", "T", 0, 1);
-  assert.equal(bar.title.textContent, "CMB: T");
+  assert.equal(cmbBar.title.textContent, "CMB: Br [mT]");
+  ctx.setColourbarForSlot("cmb", "Br_CMB_lmax13", -1, 1);
+  assert.equal(cmbBar.title.textContent, "CMB: Br_CMB_lmax13 [µT]");
+  ctx.setColourbarForSlot("meridian", "⟨T⟩φ", 0, 1, "T_phiavg");
+  assert.equal(merBar.title.textContent, "Meridian 1 right (+s): ⟨T⟩φ [K]");
+  ctx.setColourbarForSlot("meridian", "⟨Br⟩φ", -1, 1);
+  assert.equal(merBar.title.textContent, "Meridian 1 right (+s): ⟨Br⟩φ [mT]");
+  ctx.setColourbarForSlot("cmb", "C", 0, 1);
+  assert.equal(cmbBar.title.textContent, "CMB: C");
+
+  ctx.params.lineValueTransform = "linear";
+  assert.equal(ctx.fieldLineQuantityLabel(), "Field lines: |B| [mT]");
+  ctx.params.lineValueTransform = "log10";
+  assert.equal(ctx.fieldLineQuantityLabel(), "Field lines: log10(|B| [mT])");
+
+  const { ctx: mctx, maps } = mapViewer();
+  mctx.metadata.field_units = { T: "K" };
+  mctx.params.mollweideField = "T";
+  await mctx.rebuildMollweide();
+  assert.match(maps[0].title, /^T \[K\] · r\/ro =/);
+});
+
+test("drawExportAxesOverlay renders crisp high-res axes with X/Y/Z labels and light/dark contrast, and realtime animate composites overlays", () => {
+  const ctx = viewer();
+  const calls = [];
+  const resizeLog = [];
+  let axesWidth = 120;
+  let axesHeight = 120;
+  let axesPR = 1;
+  const axesCam = new RealTHREE.PerspectiveCamera(50, 1, 0.01, 10);
+  axesCam.position.set(0, -2.4, 1.0);
+  axesCam.up.set(0, 0, 1);
+  axesCam.lookAt(0, 0, 0);
+  Object.assign(ctx, {
+    THREE: RealTHREE,
+    window: { innerWidth: 1200, innerHeight: 800, setTimeout, clearTimeout },
+    axesCamera: axesCam,
+    axesRenderer: {
+      domElement: { get width() { return axesWidth * axesPR; }, get height() { return axesHeight * axesPR; } },
+      getSize(v) { return v.set(axesWidth, axesHeight); },
+      getPixelRatio() { return axesPR; },
+      setPixelRatio(pr) { axesPR = pr; },
+      setSize(w, h) { axesWidth = w; axesHeight = h; resizeLog.push([w, h]); },
+    },
+    updateAxesOverlay() { calls.push("updateAxesOverlay"); },
+    drawRoundedRectPath() { calls.push("roundedRect"); },
+  });
+  for (const name of ["resolveExportBackground", "isLightHexColor", "exportIncludesOverlays", "drawExportAxesOverlay"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+
+  ctx.params.showAxes = true;
+  ctx.params.backgroundColor = "#ffffff";
+  const drawnText = [];
+  const fillStyles = [];
+  const fakeCtx = {
+    save() {},
+    restore() {},
+    set fillStyle(v) { fillStyles.push(v); },
+    set strokeStyle(_) {},
+    set lineWidth(_) {},
+    set font(_) {},
+    set textAlign(_) {},
+    set textBaseline(_) {},
+    fill() {},
+    stroke() {},
+    drawImage() { calls.push(`drawImage:${axesWidth}`); },
+    fillText(label, lx, ly) { drawnText.push({ label, lx, ly }); },
+  };
+  ctx.drawExportAxesOverlay(fakeCtx, 2400, 1600, "#ffffff", { highResAxes: true });
+  assert.deepEqual(resizeLog, [[240, 240], [120, 120]], "high-res export temporarily upscales axesRenderer and restores it");
+  assert.equal(axesWidth, 120);
+  assert.ok(fillStyles.includes("rgba(255,255,255,0.78)"), "light background uses light pill contrast");
+  assert.deepEqual(drawnText.map(t => t.label), ["X", "Y", "Z"]);
+
+  ctx.params.showAxes = false;
+  ctx.params.legendVisible = true;
+  ctx.params.legendCollapsed = false;
+  assert.equal(ctx.exportIncludesOverlays(), true);
+  ctx.params.legendCollapsed = true;
+  assert.equal(ctx.exportIncludesOverlays(), false);
 });
 
 test("export-encoders produce valid ZIP, PDF, WebM, and data-URL blobs and guard edge cases", async () => {
