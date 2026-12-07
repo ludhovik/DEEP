@@ -77,7 +77,7 @@ npm run preview
 Full documentation of every panel, shader, command, and export setting lives in **[docs/VIEWER_GUIDE.md](docs/VIEWER_GUIDE.md)** (and touch/mobile layouts in **[MOBILE_VIEW.md](MOBILE_VIEW.md)**). Highlights include:
 
 - **Scientific spherical rendering:** Per-pixel spherical LUT shaders with Gauss polar caps and Chebyshev/non-uniform equatorial & meridional interpolation, smooth vertex-welded polar-capped isosurfaces, physical units on colourbars, on-demand WebGL rendering with automatic context-loss recovery, and zero-padding exclusion for solid inner cores.
-- **Multi-layer 3-D displays & data probe:** CMB and ICB spherical surfaces, an arbitrary-radius spherical slice, two equatorial and two meridional slices (with independent halves and an on-the-fly φ-average calculator), eight-sector independent surface cutouts, positive/negative isosurfaces with swatch legends, resolved conducting inner-core magnetic slices/isosurfaces, internal & exterior magnetic field lines and energy-scaled $B^2$ tubes, 14 bundled Sun/planet/moon reference textures, and an interactive **3-D data probe** (`Shift`+hover or **Controls → Other visualisation → Data probe**) reporting exact $(r/r_o, \theta, \text{lat}, \phi)$ and interpolated field values with units.
+- **Multi-layer 3-D displays & data probe:** CMB and ICB spherical surfaces, an arbitrary-radius spherical slice, two equatorial and two meridional slices (with independent halves), an on-the-fly **φ-average & fluctuation calculator** available across all volume views (CMB, ICB, radial sphere, equatorial & meridional slices, isosurfaces, and Mollweide maps), eight-sector independent surface cutouts, positive/negative isosurfaces with swatch legends, resolved conducting inner-core magnetic slices/isosurfaces, internal & exterior magnetic field lines and energy-scaled $B^2$ tubes, 14 bundled Sun/planet/moon reference textures, and an interactive **3-D data probe** (`Shift`+hover or **Controls → Other visualisation → Data probe**) reporting exact $(r/r_o, \theta, \text{lat}, \phi)$ and interpolated field values with units.
 - **Two-dataset composites & comparison:** Overlay two datasets on completely different grids (e.g. an Earth core + mantle composite with explicit physical radii in km), or open shareable **Side-by-side comparison** (`compare.html?a=...&b=...`) with independent camera, frame-index, and colour-scale linking.
 - **Workflow tools:** Local JavaScript **View commands** interpreter with autocomplete and searchable **All settings** catalogue, **Undo/Redo** (up to 50 states), browser-saved **Named views**, portable `DTV2:` view codes and automatic `view.DTV2` defaults, time-sequence playback with bounded LRU caching, draggable **Mollweide map** and **Simulation time** overlays, and **PNG**, **PDF**, **WebM**, and **PNG-sequence** exports.
 
@@ -304,7 +304,7 @@ See **[EXAMPLES_DOWNLOAD_AND_CONVERSION.md](EXAMPLES_DOWNLOAD_AND_CONVERSION.md)
 
 GitHub Actions (`.github/workflows/ci.yml`) runs three jobs on every push and pull request:
 
-1. **Viewer JS tests (338 tests across 24 files):**
+1. **Viewer JS tests (341 tests across 24 files):**
    ```bash
    npm run test-viewer
    ```
@@ -376,7 +376,7 @@ DEEP/
 │   ├── convert_dannberg_to_viewer.py        # Dannberg et al. (2024) CMB heat-flux converter
 │   ├── make_demo_data.py                    # Bundled demonstration generator
 │   └── ...                                  # Shared readers, caching, staging, diagnostics
-├── tests/                                   # 24 JS viewer test files (338 tests) & 19 Python files (219 tests)
+├── tests/                                   # 24 JS viewer test files (341 tests) & 19 Python files (219 tests)
 ├── index.html                               # Main viewer entry point
 ├── compare.html                             # Side-by-side comparison entry point
 ├── modules.py                               # Leeds/XSHELLS spectral helper module

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { volumeDisplayValue } from "./longitude-average.js";
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
 function normalizePhi(phi) {
@@ -176,7 +177,7 @@ export function buildSphericalIsosurface({ field, metadata, coords, isoValue, re
       if (needNorthCap) {
         let sum = 0.0, count = 0;
         for (let ip = 0; ip < np; ip++) {
-          const v = field[idx(ir, 0, ip)];
+          const v = volumeDisplayValue(field, idx(ir, 0, ip));
           if (Number.isFinite(v)) { sum += v; count++; }
         }
         if (count > 0) northPoleVals[ir] = sum / count;
@@ -184,7 +185,7 @@ export function buildSphericalIsosurface({ field, metadata, coords, isoValue, re
       if (needSouthCap) {
         let sum = 0.0, count = 0;
         for (let ip = 0; ip < np; ip++) {
-          const v = field[idx(ir, nt - 1, ip)];
+          const v = volumeDisplayValue(field, idx(ir, nt - 1, ip));
           if (Number.isFinite(v)) { sum += v; count++; }
         }
         if (count > 0) southPoleVals[ir] = sum / count;
@@ -228,7 +229,7 @@ export function buildSphericalIsosurface({ field, metadata, coords, isoValue, re
     if (it >= nt) return { p: [0.0, 0.0, -r], v: southPoleVals[ir] };
     const theta = thetaAtIndex(it);
     const phi = phiAtIndex(ip);
-    const v = field[idx(ir, it, ip)];
+    const v = volumeDisplayValue(field, idx(ir, it, ip));
     return { p: sphericalPositionArray(r, theta, phi), v };
   }
 

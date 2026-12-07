@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { overlayLayout } from "./overlay-floater.js";
+import { volumeDisplayValue } from "./longitude-average.js";
 
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const TAU = 2 * Math.PI;
@@ -71,7 +72,8 @@ export function sampleRadialSurface(values, coordinates, radius, minimum, maximu
   const stride = theta.length * phi.length;
   const surface = new Float32Array(stride);
   for (let i = 0; i < stride; i++) {
-    surface[i] = values[valid[a].i * stride + i] * (1 - weight) + values[valid[b].i * stride + i] * weight;
+    surface[i] = volumeDisplayValue(values, valid[a].i * stride + i) * (1 - weight)
+      + volumeDisplayValue(values, valid[b].i * stride + i) * weight;
   }
   return { surface, radius: actualRadius, clamped: Math.abs(actualRadius - radius) > 1e-10 * Math.max(1, maximum) };
 }

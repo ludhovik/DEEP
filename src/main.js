@@ -112,6 +112,7 @@ const workProgress = createWorkProgress({
 const geometryClient = new GeometryClient();
 const longitudeAverageCache = new LongitudeAverageCache();
 const meridianFieldControllers = [];
+const phiAwareFieldControllers = [];
 const datasetRadiusControllers = [];
 const datasetRadiusSummary = { primary: "", secondary: "", interface: "" };
 
@@ -129,9 +130,15 @@ async function buildIsosurfaceInBackground(context, field, isoValue) {
   const ref = fieldSourceGrid(field);
   const clipOptions = withCapturedRenderContext(context, () => withFieldGrid(field, () => getActiveIsoClipOptions()));
   const domain = withCapturedRenderContext(context, () => fieldDisplayDomain(field));
-  const data = await runGeometryJob("isosurface", { field, domain, metadata: ref.meta,
+  const isoLabel = getDisplayFieldLabel(context.params.isoField, context.params);
+  const workerField = field?.mode
+    ? (field.mode === "mean"
+      ? { mean: field.mean, mode: field.mode, nphi: field.nphi }
+      : { source: field.source, mean: field.mean, mode: field.mode, nphi: field.nphi })
+    : field;
+  const data = await runGeometryJob("isosurface", { field: workerField, domain, metadata: ref.meta,
     coords: ref.coords, isoValue, requestedResolution: context.params.isoResolution, clipOptions },
-    `Building ${context.params.isoField} isosurface`);
+    `Building ${isoLabel} isosurface`);
   return unpackGeometry(data);
 }
 
@@ -979,13 +986,15 @@ function renderSignature(slot) {
   const visibility = { cmb: "showCMB", icb: "showICB", radial: "showRadialSurface",
     equator: "showEquator", equator2: "showEquator2", meridian: "showMeridian",
     meridian2: "showMeridian2", earth: "showEarthSurface", mollweide: "showMollweide" }[slot];
+  const slotUsesPhi = slot.startsWith("meridian")
+    || /^PHI:[1-4]$/.test(String(params[`${prefix}Field`] || ""));
   return JSON.stringify(Object.entries(params).filter(([key, value]) => {
     if (typeof value === "function" || key.endsWith("Opacity")) return false;
     if (slot === "mollweide" && ["mollweidePosition", "mollweideWidth", "mollweideX", "mollweideY"].includes(key)) return false;
     const own = key.startsWith(prefix) && !key.startsWith(`${prefix}2`);
     return own || key === visibility || /^(primary|secondary)(Native|Physical)Radius$/.test(key) || key === "magneticVolumeDomain"
       || (slot === "cmb" && params.cmbFollowMeridians && ["showMeridian", "showMeridian2", "meridianPhiDeg", "meridian2PhiDeg"].includes(key))
-      || (slot.startsWith("meridian") && key.startsWith("phiAvg"));
+      || (slotUsesPhi && key.startsWith("phiAvg"));
   }));
 }
 
@@ -1425,8 +1434,10 @@ function resolveFieldUnit(fieldName, sourceFieldName = null) {
     const meta = ref?.meta || (typeof metadata !== "undefined" ? metadata : null);
     if (!meta) return "";
     let rawName = ref?.rawName || String(candidate);
-    const phiAvgLabel = rawName.match(/^⟨(.+)⟩φ$/);
-    if (phiAvgLabel) rawName = phiAvgLabel[1];
+    const phiMeanLabel = rawName.match(/^(?:φ[1-4]:\s*)?⟨(.+)⟩φ$/);
+    const phiFluctLabel = rawName.match(/^(?:φ[1-4]:\s*)?(.+?)\s*−\s*⟨.+⟩φ$/);
+    if (phiMeanLabel) rawName = phiMeanLabel[1];
+    else if (phiFluctLabel) rawName = phiFluctLabel[1];
     const lookup = (name) => meta?.field_units?.[name] ?? meta?.units?.[name] ?? meta?.surface_fields?.[name]?.unit;
     let found = lookup(rawName);
     if ((found == null || !String(found).trim()) && rawName.endsWith("_phiavg")) {
@@ -3126,6 +3137,7 @@ function roundedCacheNumber(value) {
 }
 
 function getIsosurfaceObjectCacheKey(basePath = dataBasePath) {
+  const phiCalc = phiCalculation(params.isoField);
   const source = resolveFieldSource(params.isoField);
   const clip = withFieldGrid({ viewerSource: source }, () => getActiveIsoClipOptions());
   const axisFingerprint = (arr) => {
@@ -3140,6 +3152,7 @@ function getIsosurfaceObjectCacheKey(basePath = dataBasePath) {
   return JSON.stringify({
     basePath: String(basePath),
     field: params.isoField,
+    phiCalc: phiCalc.mode === "slice" ? null : phiCalc,
     resolution: Math.round(Number(params.isoResolution)),
     showPositive: Boolean(params.showIsoPositive),
     positiveValue: roundedCacheNumber(params.isoPositiveValue),
@@ -3187,7 +3200,7 @@ function getFieldLineObjectCacheKey(basePath = dataBasePath) {
 }
 
 async function buildIsosurfaceObjectCacheEntry(context = captureRenderContext()) {
-  const field = await withCapturedRenderContext(context, () => loadField(context.params.isoField));
+  const field = await loadDisplayField(context.params.isoField, context, { requireCurrentContext: false });
   let positive = null, negative = null;
   try {
     if (context.params.showIsoPositive) positive = await buildIsosurfaceInBackground(context, field, Number(context.params.isoPositiveValue));
@@ -3543,10 +3556,12 @@ function getPreloadFieldRequests(meta) {
 
   function addCmb(fieldName) {
     if (!fieldName) return;
-    const surfaceInfo = meta.surface_fields?.[fieldName];
-    if (surfaceInfo?.surface === "cmb" && surfaceInfo.file) {
-      requests.set(surfaceInfo.file, surfaceLength);
-      return;
+    if (!/^PHI:([1-4])$/.test(String(fieldName))) {
+      const surfaceInfo = meta.surface_fields?.[fieldName];
+      if (surfaceInfo?.surface === "cmb" && surfaceInfo.file) {
+        requests.set(surfaceInfo.file, surfaceLength);
+        return;
+      }
     }
     addVolume(fieldName);
   }
@@ -3560,10 +3575,14 @@ function getPreloadFieldRequests(meta) {
   }
 
   if (params.showCMB) addCmb(params.cmbField);
-  if (params.showMollweide && !isSecondaryFieldName(params.mollweideField)) {
-    const surface = meta.surface_fields?.[params.mollweideField];
-    if (surface?.file) requests.set(surface.file, surfaceLength);
-    else addVolume(params.mollweideField);
+  if (params.showMollweide) {
+    const isPhi = /^PHI:([1-4])$/.test(String(params.mollweideField || ""));
+    const mapField = phiCalculation(params.mollweideField).name;
+    if (!isSecondaryFieldName(mapField)) {
+      const surface = isPhi ? null : meta.surface_fields?.[mapField];
+      if (surface?.file) requests.set(surface.file, surfaceLength);
+      else addVolume(mapField);
+    }
   }
   if (params.showEarthSurface && params.earthDisplayMode === "magnetic") addEarth(params.earthField);
   if (params.showICB) addVolume(params.icbField);
@@ -4124,6 +4143,7 @@ async function loadSecondaryDatasetFromParams() {
     for (const [key, value] of Object.entries(selectedFields)) {
       if (validFieldForState(key, value)) params[key] = value;
     }
+    refreshPhiAverageSelections();
     buildGui();
     request = beginRenderRequest("secondary");
     await rebuildAllMeshes();
@@ -4209,7 +4229,12 @@ async function loadFloat32(filename, expectedLength) {
   return await loadFloat32ForBase(dataBasePath, filename, expectedLength);
 }
 
-function resolveFieldSource(fieldName) {
+function resolveFieldSource(fieldName, settings = params) {
+  const phiMatch = /^PHI:([1-4])$/.exec(String(fieldName || ""));
+  if (phiMatch) {
+    const target = settings?.[`phiAvg${Number(phiMatch[1])}Field`];
+    if (target) return resolveFieldSource(target, settings);
+  }
   if (isSecondaryFieldName(fieldName)) {
     const rawName = rawSecondaryFieldName(fieldName);
     return {
@@ -4384,12 +4409,14 @@ function fieldDisplayDomain(field) {
   return fieldRadialDomain(ref.meta, ref.coords, field?.viewerDomain, params.magneticVolumeDomain);
 }
 
-async function loadMeridianDisplayField(slot, context) {
-  const { name, mode } = phiCalculation(context.params[`${slot}Field`], context.params);
+async function loadDisplayField(fieldName, context = captureRenderContext(), options = {}) {
+  const { name, mode } = phiCalculation(fieldName, context.params);
   const field = await withCapturedRenderContext(context, () => loadField(name));
-  if (!renderContextIsCurrent(context)) throw new DOMException("Meridian read superseded", "AbortError");
+  if (options.requireCurrentContext !== false && !renderContextIsCurrent(context)) {
+    throw new DOMException("Field read superseded", "AbortError");
+  }
   if (mode === "slice") return field;
-  const ref = fieldSourceGrid(field);
+  const ref = withCapturedRenderContext(context, () => fieldSourceGrid(field));
   const { nr, ntheta, nphi } = ref.meta;
   const phi = ref.coords.phi;
   const mean = await longitudeAverageCache.get(field, ref.meta, phi,
@@ -4398,8 +4425,16 @@ async function loadMeridianDisplayField(slot, context) {
   return longitudeDisplayField(field, mean, mode, nphi);
 }
 
-async function loadCmbDisplayField(fieldName) {
-  const ref = resolveFieldSource(fieldName);
+async function loadMeridianDisplayField(slot, context) {
+  return await loadDisplayField(context.params[`${slot}Field`], context);
+}
+
+async function loadCmbDisplayField(fieldName, context = captureRenderContext()) {
+  if (/^PHI:([1-4])$/.test(String(fieldName || ""))) {
+    const data = await loadDisplayField(fieldName, context);
+    return { kind: "volume", name: fieldName, data, viewerSource: data.viewerSource };
+  }
+  const ref = resolveFieldSource(fieldName, context.params);
   const surfaceInfo = ref.meta.surface_fields?.[ref.rawName];
 
   if (surfaceInfo) {
@@ -4412,7 +4447,7 @@ async function loadCmbDisplayField(fieldName) {
     return { kind: "cmb_surface", name: fieldName, data, nphi: ref.meta.nphi, viewerSource: sourceWithPrimary(ref) };
   }
 
-  const data = await loadField(fieldName);
+  const data = await loadDisplayField(fieldName, context);
   return { kind: "volume", name: fieldName, data, viewerSource: data.viewerSource };
 }
 
@@ -4440,7 +4475,7 @@ function cmbValue(fieldObject, radiusIndex, it, ip) {
     const nphi = fieldObject.nphi || metadata.nphi;
     return fieldObject.data[it * nphi + ip];
   }
-  return fieldObject.data[idx(radiusIndex, it, ip)];
+  return volumeDisplayValue(fieldObject.data, idx(radiusIndex, it, ip));
 }
 
 function idx(ir, it, ip) {
@@ -4539,10 +4574,10 @@ function radialSurfaceSamplingOnGrid(field = null) {
 }
 
 function radialSurfaceValue(field, sampling, it, ip) {
-  if (sampling.i1 === sampling.i0 || sampling.weight <= 0.0) return field[idx(sampling.i0, it, ip)];
-  if (sampling.weight >= 1.0) return field[idx(sampling.i1, it, ip)];
-  const value0 = field[idx(sampling.i0, it, ip)];
-  const value1 = field[idx(sampling.i1, it, ip)];
+  if (sampling.i1 === sampling.i0 || sampling.weight <= 0.0) return volumeDisplayValue(field, idx(sampling.i0, it, ip));
+  if (sampling.weight >= 1.0) return volumeDisplayValue(field, idx(sampling.i1, it, ip));
+  const value0 = volumeDisplayValue(field, idx(sampling.i0, it, ip));
+  const value1 = volumeDisplayValue(field, idx(sampling.i1, it, ip));
   return value0 + sampling.weight * (value1 - value0);
 }
 
@@ -4639,7 +4674,7 @@ function sampleVolumeNearest(field, x, y, z) {
   const ir = nearestRadiusIndex(sph.r);
   const it = nearestThetaIndex(sph.theta);
   const ip = nearestPhiIndex(sph.phi);
-  return field[idx(ir, it, ip)];
+  return volumeDisplayValue(field, idx(ir, it, ip));
 }
 
 function makeIsoMaterial(color, opacity) {
@@ -4869,7 +4904,7 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
         r * Math.cos(theta)
       );
 
-      const val = field[idx(radiusIndex, it, ip)];
+      const val = volumeDisplayValue(field, idx(radiusIndex, it, ip));
       values.push(val);
       const col = colourMap(val, vmin, vmax, colormap);
       colors.push(col.r, col.g, col.b);
@@ -4882,7 +4917,7 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
     positions.push(0.0, 0.0, r);
     let sum = 0, count = 0;
     for (let ip = 0; ip < np; ip++) {
-      const v = field[idx(radiusIndex, 0, ip)];
+      const v = volumeDisplayValue(field, idx(radiusIndex, 0, ip));
       if (Number.isFinite(v)) { sum += v; count++; }
     }
     const poleVal = count > 0 ? sum / count : NaN;
@@ -4896,7 +4931,7 @@ function makeSurfaceMeshOnGrid(field, radiusIndex, opacity, vmin, vmax, colormap
     positions.push(0.0, 0.0, -r);
     let sum = 0, count = 0;
     for (let ip = 0; ip < np; ip++) {
-      const v = field[idx(radiusIndex, nt - 1, ip)];
+      const v = volumeDisplayValue(field, idx(radiusIndex, nt - 1, ip));
       if (Number.isFinite(v)) { sum += v; count++; }
     }
     const poleVal = count > 0 ? sum / count : NaN;
@@ -5250,7 +5285,7 @@ function sampleFieldNearest(field, radius, theta, phi) {
   const ir = nearestRadiusIndex(radius);
   const it = nearestThetaIndex(theta);
   const ip = nearestPhiIndex(phi);
-  return field[idx(ir, it, ip)];
+  return volumeDisplayValue(field, idx(ir, it, ip));
 }
 
 function horizontalSliceRawRange(field, z) {
@@ -5730,7 +5765,7 @@ function updateSurfaceMeshColoursOnGrid(mesh, field, radiusIndex, vmin, vmax, co
   if (hasNorthCap) {
     let sum = 0, count = 0;
     for (let ip = 0; ip < np; ip++) {
-      const v = field[idx(radiusIndex, 0, ip)];
+      const v = volumeDisplayValue(field, idx(radiusIndex, 0, ip));
       if (Number.isFinite(v)) { sum += v; count++; }
     }
     northVal = count > 0 ? sum / count : NaN;
@@ -5739,7 +5774,7 @@ function updateSurfaceMeshColoursOnGrid(mesh, field, radiusIndex, vmin, vmax, co
   if (hasSouthCap) {
     let sum = 0, count = 0;
     for (let ip = 0; ip < np; ip++) {
-      const v = field[idx(radiusIndex, nt - 1, ip)];
+      const v = volumeDisplayValue(field, idx(radiusIndex, nt - 1, ip));
       if (Number.isFinite(v)) { sum += v; count++; }
     }
     southVal = count > 0 ? sum / count : NaN;
@@ -5749,7 +5784,7 @@ function updateSurfaceMeshColoursOnGrid(mesh, field, radiusIndex, vmin, vmax, co
     if (hasSouthCap && i === topology.southPoleIndex) return southVal;
     const it = Math.floor(i / np);
     const ip = i % np;
-    return field[idx(radiusIndex, it, ip)];
+    return volumeDisplayValue(field, idx(radiusIndex, it, ip));
   }, vmin, vmax, colormap);
 }
 
@@ -5916,7 +5951,12 @@ function setStatusSummary(lastFieldName = null) {
   const earthText = params.showEarthSurface
     ? `, Surface=${params.earthDisplayMode === "magnetic" ? params.earthField : SURFACE_TEXTURES[params.earthTextureBody]?.label}`
     : "";
-  const fieldText = `${displayBoundaryName("cmb")}=${params.cmbField}, ${displayBoundaryName("icb")}=${params.icbField}, R=${params.radialField}@${Number(params.radialSurfaceRadiusRo).toFixed(3)}ro${earthText}, Eq1=${params.equatorField}, Eq2=${params.equator2Field}, Mer1=${meridianFieldSummary("meridian")}, Mer2=${meridianFieldSummary("meridian2")}`;
+  const labelFor = (fieldName) => {
+    const match = /^PHI:([1-4])$/.exec(String(fieldName || ""));
+    if (match && Number(match[1]) > params.phiAvgCount) return fieldName;
+    return getDisplayFieldLabel(fieldName);
+  };
+  const fieldText = `${displayBoundaryName("cmb")}=${labelFor(params.cmbField)}, ${displayBoundaryName("icb")}=${labelFor(params.icbField)}, R=${labelFor(params.radialField)}@${Number(params.radialSurfaceRadiusRo).toFixed(3)}ro${earthText}, Eq1=${labelFor(params.equatorField)}, Eq2=${labelFor(params.equator2Field)}, Mer1=${meridianFieldSummary("meridian")}, Mer2=${meridianFieldSummary("meridian2")}`;
   const changed = lastFieldName ? ` | updated=${lastFieldName}` : "";
   const groups = Object.values(fieldLineGroups).filter(Boolean);
   const tubeInfo = params.showFieldLines && params.lineRenderMode === "b2-tubes"
@@ -5935,15 +5975,16 @@ function setStatusSummary(lastFieldName = null) {
 async function rebuildCMB(options = {}) {
   const request = beginRenderRequest("cmb");
   const reuseGeometry = Boolean(options.reuseGeometry);
-  const fieldObject = await loadForRender(request, () => loadCmbDisplayField(params.cmbField));
+  const fieldObject = await loadForRender(request, () => loadCmbDisplayField(params.cmbField, request.context));
   if (!renderRequestIsCurrent(request)) return;
+  const fieldLabel = getDisplayFieldLabel(params.cmbField);
   const radialIndex = fieldSourceGrid(fieldObject).meta.nr - 1;
   const [vmin, vmax] = cmbDisplayRange(fieldObject, radialIndex, "cmb");
 
   if (reuseGeometry && cmbMesh && updateCmbMeshColours(cmbMesh, fieldObject, radialIndex, vmin, vmax, params.cmbColormap)) {
     cmbMesh.visible = params.showCMB;
     applyOpacityAndDepth(cmbMesh.material, params.cmbOpacity);
-    setColourbarForSlot("cmb", params.cmbField, vmin, vmax);
+    setColourbarForSlot("cmb", fieldLabel, vmin, vmax, params.cmbField);
   } else {
     const cmbClip = getSurfaceClipOptions("cmb");
     const replacement = makeCmbSurfaceMesh(fieldObject, radialIndex, params.cmbOpacity, vmin, vmax, params.cmbColormap, cmbClip);
@@ -5951,13 +5992,13 @@ async function rebuildCMB(options = {}) {
     cmbMesh = replacement;
     cmbMesh.visible = params.showCMB;
     datasetGroup.add(cmbMesh);
-    setColourbarForSlot("cmb", params.cmbField, vmin, vmax);
+    setColourbarForSlot("cmb", fieldLabel, vmin, vmax, params.cmbField);
     if (!options.skipAncillary) await updateEarthSurface();
   }
   if (typeof tagMeshProbeInfo === "function") {
     tagMeshProbeInfo(cmbMesh, {
       slot: "cmb",
-      fieldLabel: params.cmbField,
+      fieldLabel,
       sourceFieldName: params.cmbField,
       fieldObject,
       fixedRadius: withFieldGrid(fieldObject, () => radiusAtIndex(radialIndex)),
@@ -5965,7 +6006,7 @@ async function rebuildCMB(options = {}) {
     });
   }
   if (!renderRequestIsCurrent(request)) return;
-  setStatusSummary(`${displayBoundaryName("cmb")}:${params.cmbField}`);
+  setStatusSummary(`${displayBoundaryName("cmb")}:${fieldLabel}`);
 }
 
 async function rebuildICB(options = {}) {
@@ -5978,34 +6019,35 @@ async function rebuildICB(options = {}) {
     return;
   }
   const reuseGeometry = Boolean(options.reuseGeometry);
-  const field = await loadForRender(request, () => loadField(params.icbField));
+  const field = await loadForRender(request, () => loadDisplayField(params.icbField, request.context));
   if (!renderRequestIsCurrent(request)) return;
+  const fieldLabel = getDisplayFieldLabel(params.icbField);
   const radialIndex = withFieldGrid(field, () => icbRadiusIndex());
   const [vmin, vmax] = surfaceRange(field, radialIndex, "icb");
 
   if (reuseGeometry && icbMesh && updateSurfaceMeshColours(icbMesh, field, radialIndex, vmin, vmax, params.icbColormap)) {
     icbMesh.visible = params.showICB;
     applyOpacityAndDepth(icbMesh.material, params.icbOpacity);
-    setColourbarForSlot("icb", params.icbField, vmin, vmax);
+    setColourbarForSlot("icb", fieldLabel, vmin, vmax, params.icbField);
   } else {
     const replacement = makeSurfaceMesh(field, radialIndex, params.icbOpacity, vmin, vmax, params.icbColormap);
     disposeObject(icbMesh);
     icbMesh = replacement;
     icbMesh.visible = params.showICB;
     datasetGroup.add(icbMesh);
-    setColourbarForSlot("icb", params.icbField, vmin, vmax);
+    setColourbarForSlot("icb", fieldLabel, vmin, vmax, params.icbField);
   }
   if (typeof tagMeshProbeInfo === "function") {
     tagMeshProbeInfo(icbMesh, {
       slot: "icb",
-      fieldLabel: params.icbField,
+      fieldLabel,
       sourceFieldName: params.icbField,
       field,
       fixedRadius: withFieldGrid(field, () => radiusAtIndex(radialIndex)),
       fixedRadialIndex: radialIndex,
     });
   }
-  setStatusSummary(`${displayBoundaryName("icb")}:${params.icbField}`);
+  setStatusSummary(`${displayBoundaryName("icb")}:${fieldLabel}`);
 }
 
 
@@ -6013,8 +6055,9 @@ async function rebuildRadialSurface(options = {}) {
   if (metadata.surface_only && getVolumeFieldNames().length === 0) return;
   const request = beginRenderRequest("radial");
   const reuseGeometry = Boolean(options.reuseGeometry);
-  const field = await loadForRender(request, () => loadField(params.radialField));
+  const field = await loadForRender(request, () => loadDisplayField(params.radialField, request.context));
   if (!renderRequestIsCurrent(request)) return;
+  const fieldLabel = getDisplayFieldLabel(params.radialField);
   const sampling = radialSurfaceSampling(field);
   const [vmin, vmax] = radialSurfaceRange(field, sampling, "radial");
 
@@ -6032,7 +6075,7 @@ async function rebuildRadialSurface(options = {}) {
   ) {
     radialSurfaceMesh.visible = params.showRadialSurface;
     applyOpacityAndDepth(radialSurfaceMesh.material, params.radialOpacity);
-    setColourbarForSlot("radial", params.radialField, vmin, vmax);
+    setColourbarForSlot("radial", fieldLabel, vmin, vmax, params.radialField);
   } else {
     const replacement = makeRadialSurfaceMesh(
       field,
@@ -6046,12 +6089,12 @@ async function rebuildRadialSurface(options = {}) {
     radialSurfaceMesh = replacement;
     radialSurfaceMesh.visible = params.showRadialSurface;
     datasetGroup.add(radialSurfaceMesh);
-    setColourbarForSlot("radial", params.radialField, vmin, vmax);
+    setColourbarForSlot("radial", fieldLabel, vmin, vmax, params.radialField);
   }
   if (typeof tagMeshProbeInfo === "function") {
     tagMeshProbeInfo(radialSurfaceMesh, {
       slot: "radial",
-      fieldLabel: params.radialField,
+      fieldLabel,
       sourceFieldName: params.radialField,
       field,
       fixedRadius: sampling.radius,
@@ -6063,7 +6106,7 @@ async function rebuildRadialSurface(options = {}) {
   const actualRatio = sampling.radius / rOuter;
   const clampText = sampling.clamped ? " (clamped to data domain)" : "";
   setStatusSummary(
-    `Radial sphere:${params.radialField}, r/ro=${actualRatio.toFixed(4)}${clampText}`
+    `Radial sphere:${fieldLabel}, r/ro=${actualRatio.toFixed(4)}${clampText}`
   );
 }
 
@@ -6071,42 +6114,44 @@ async function rebuildEquator(options = {}) {
   if (metadata.surface_only && getVolumeFieldNames().length === 0) return;
   const request = beginRenderRequest("equator");
   const reuseGeometry = Boolean(options.reuseGeometry);
-  const field = await loadForRender(request, () => loadField(params.equatorField));
+  const field = await loadForRender(request, () => loadDisplayField(params.equatorField, request.context));
   if (!renderRequestIsCurrent(request)) return;
+  const fieldLabel = getDisplayFieldLabel(params.equatorField);
   const [vmin, vmax] = horizontalSliceRange(field, 0.0, "equator");
 
   if (reuseGeometry && equatorMesh && updateSampledMeshColours(equatorMesh, field, "horizontal", vmin, vmax, params.equatorColormap)) {
     equatorMesh.visible = params.showEquator;
     applyOpacityAndDepth(equatorMesh.material, params.equatorOpacity);
-    setColourbarForSlot("equator", params.equatorField, vmin, vmax);
+    setColourbarForSlot("equator", fieldLabel, vmin, vmax, params.equatorField);
   } else {
     const replacement = makeHorizontalSliceMesh(field, 0.0, params.equatorOpacity, vmin, vmax, params.equatorColormap);
     disposeObject(equatorMesh);
     equatorMesh = replacement;
     equatorMesh.visible = params.showEquator;
     datasetGroup.add(equatorMesh);
-    setColourbarForSlot("equator", params.equatorField, vmin, vmax);
+    setColourbarForSlot("equator", fieldLabel, vmin, vmax, params.equatorField);
     if (!options.skipAncillary) await rebuildGapFillers();
   }
   if (typeof tagMeshProbeInfo === "function") {
     tagMeshProbeInfo(equatorMesh, {
       slot: "equator",
-      fieldLabel: params.equatorField,
+      fieldLabel,
       sourceFieldName: params.equatorField,
       field,
       clampToDomain: true,
     });
   }
   if (!renderRequestIsCurrent(request)) return;
-  setStatusSummary(`Equator:${params.equatorField}`);
+  setStatusSummary(`Equator:${fieldLabel}`);
 }
 
 async function rebuildEquator2(options = {}) {
   if (metadata.surface_only && getVolumeFieldNames().length === 0) return;
   const request = beginRenderRequest("equator2");
   const reuseGeometry = Boolean(options.reuseGeometry);
-  const field = await loadForRender(request, () => loadField(params.equator2Field));
+  const field = await loadForRender(request, () => loadDisplayField(params.equator2Field, request.context));
   if (!renderRequestIsCurrent(request)) return;
+  const fieldLabel = getDisplayFieldLabel(params.equator2Field);
   const z = params.equator2Z * fieldSourceGrid(field).meta.r_outer;
   const [vmin, vmax] = horizontalSliceRange(field, z, "equator2");
 
@@ -6115,27 +6160,27 @@ async function rebuildEquator2(options = {}) {
   if (reuseGeometry && topologyMatches && updateSampledMeshColours(equator2Mesh, field, "horizontal", vmin, vmax, params.equator2Colormap)) {
     equator2Mesh.visible = params.showEquator2;
     applyOpacityAndDepth(equator2Mesh.material, params.equator2Opacity);
-    setColourbarForSlot("equator2", params.equator2Field, vmin, vmax);
+    setColourbarForSlot("equator2", fieldLabel, vmin, vmax, params.equator2Field);
   } else {
     const replacement = makeHorizontalSliceMesh(field, z, params.equator2Opacity, vmin, vmax, params.equator2Colormap);
     disposeObject(equator2Mesh);
     equator2Mesh = replacement;
     equator2Mesh.visible = params.showEquator2;
     datasetGroup.add(equator2Mesh);
-    setColourbarForSlot("equator2", params.equator2Field, vmin, vmax);
+    setColourbarForSlot("equator2", fieldLabel, vmin, vmax, params.equator2Field);
     if (!options.skipAncillary) await rebuildGapFillers();
   }
   if (typeof tagMeshProbeInfo === "function") {
     tagMeshProbeInfo(equator2Mesh, {
       slot: "equator2",
-      fieldLabel: params.equator2Field,
+      fieldLabel,
       sourceFieldName: params.equator2Field,
       field,
       clampToDomain: true,
     });
   }
   if (!renderRequestIsCurrent(request)) return;
-  setStatusSummary(`Equator2:${params.equator2Field}`);
+  setStatusSummary(`Equator2:${fieldLabel}`);
 }
 
 async function rebuildMeridian(options = {}) {
@@ -6293,8 +6338,8 @@ async function rebuildIsosurfaces() {
     return;
   }
 
-  const volumeFields = getVolumeFieldNames();
-  if (!volumeFields.includes(params.isoField)) return;
+  const availableFields = Object.values(getVolumeFieldOptions());
+  if (!availableFields.includes(params.isoField)) return;
 
   const release = pinHeavyCacheEntry("isosurface", request.signature);
   try {
@@ -6308,8 +6353,9 @@ async function rebuildIsosurfaces() {
     detachActiveIsosurfaces();
     isoPositiveMesh = positive;
     isoNegativeMesh = negative;
-    if (positive) positive.userData.isoLegend = { field: params.isoField, value: Number(params.isoPositiveValue) };
-    if (negative) negative.userData.isoLegend = { field: params.isoField, value: Number(params.isoNegativeValue) };
+    const isoLabel = getDisplayFieldLabel(params.isoField);
+    if (positive) positive.userData.isoLegend = { field: isoLabel, value: Number(params.isoPositiveValue) };
+    if (negative) negative.userData.isoLegend = { field: isoLabel, value: Number(params.isoNegativeValue) };
 
     if (isoPositiveMesh) {
       isoPositiveMesh.visible = params.showIsosurfaces && params.showIsoPositive;
@@ -6322,7 +6368,7 @@ async function rebuildIsosurfaces() {
     refreshIsosurfaceLegend();
 
     setStatusSummary(
-      `Isosurfaces:${params.isoField}, triangles=${Math.round(entry.triangleCount || 0)}`
+      `Isosurfaces:${isoLabel}, triangles=${Math.round(entry.triangleCount || 0)}`
       + `${entry.clipped ? ", clipped" : ""}`
     );
   } finally {
@@ -6354,9 +6400,11 @@ async function rebuildMollweide() {
 
 async function ensureMollweideCacheEntry(context) {
   const settings = context.params;
-  const { ref, stops, signature } = withCapturedRenderContext(context, () => ({
-    ref: resolveFieldSource(settings.mollweideField), stops: getColourStops(settings.mollweideColormap),
+  const isPhi = /^PHI:([1-4])$/.test(String(settings.mollweideField || ""));
+  const { ref, stops, signature, phiCalc } = withCapturedRenderContext(context, () => ({
+    ref: resolveFieldSource(settings.mollweideField, settings), stops: getColourStops(settings.mollweideColormap),
     signature: renderSignature("mollweide"),
+    phiCalc: phiCalculation(settings.mollweideField, settings),
   }));
   const axisFingerprint = (arr) => {
     if (!Array.isArray(arr) || arr.length === 0) return null;
@@ -6367,8 +6415,8 @@ async function ensureMollweideCacheEntry(context) {
   const coordsKey = ref.coords
     ? [axisFingerprint(ref.coords.r), axisFingerprint(ref.coords.theta), axisFingerprint(ref.coords.phi)]
     : null;
-  const key = JSON.stringify([ref.basePath, ref.rawName, ref.meta.fields?.[ref.rawName],
-    ref.meta.surface_fields?.[ref.rawName], ref.meta.field_domains?.[ref.rawName],
+  const key = JSON.stringify([ref.basePath, ref.rawName, phiCalc, ref.meta.fields?.[ref.rawName],
+    isPhi ? null : ref.meta.surface_fields?.[ref.rawName], ref.meta.field_domains?.[ref.rawName],
     ref.meta.r_inner, ref.meta.r_outer, coordsKey, signature, stops]);
   let entry = mollweideImageCache.get(key);
   if (entry) { entry.last = ++cacheAccessCounter; return entry; }
@@ -6391,13 +6439,14 @@ async function ensureMollweideCacheEntry(context) {
 
 async function buildMollweideImage(context, ref, stops, generation) {
   const settings = context.params;
-  const info = ref.meta.surface_fields?.[ref.rawName];
+  const isPhi = /^PHI:([1-4])$/.test(String(settings.mollweideField || ""));
+  const info = isPhi ? null : ref.meta.surface_fields?.[ref.rawName];
   let values, radiusLabel;
   if (info) {
     values = await loadFloat32ForBase(ref.basePath, info.file, ref.meta.ntheta * ref.meta.nphi);
     radiusLabel = `${info.surface || "stored"} surface`;
   } else {
-    const volume = await withCapturedRenderContext(context, () => loadField(settings.mollweideField));
+    const volume = await loadDisplayField(settings.mollweideField, context, { requireCurrentContext: false });
     const domain = fieldRadialDomain(
       ref.meta,
       ref.coords,
@@ -6414,8 +6463,11 @@ async function buildMollweideImage(context, ref, stops, generation) {
   }
   if (generation !== heavyCacheGeneration) throw new DOMException("Map preload cancelled", "AbortError");
   const range = mollweideRange(values, settings.mollweideScale, settings.mollweideMin, settings.mollweideMax);
-  const unitText = typeof resolveFieldUnit === "function" ? resolveFieldUnit(settings.mollweideField) : "";
-  const fieldTitle = unitText ? `${settings.mollweideField} [${unitText}]` : settings.mollweideField;
+  const fieldLabel = getDisplayFieldLabel(settings.mollweideField, settings);
+  const unitText = typeof resolveFieldUnit === "function"
+    ? withCapturedRenderContext(context, () => resolveFieldUnit(fieldLabel, settings.mollweideField))
+    : "";
+  const fieldTitle = unitText ? `${fieldLabel} [${unitText}]` : fieldLabel;
   return mollweideOverlay.prepare({ values, theta: ref.coords.theta, phi: ref.coords.phi,
     centre: settings.mollweideLongitude * Math.PI / 180,
     title: `${fieldTitle} · ${radiusLabel}`, range,
@@ -6837,55 +6889,144 @@ function phiCalculation(fieldName, settings = params) {
   return { name: settings[`phiAvg${i}Field`], mode: settings[`phiAvg${i}Mode`] };
 }
 
-function getMeridianFieldLabel(fieldName) {
-  const { name, mode } = phiCalculation(fieldName);
-  const match = /^PHI:([1-4])$/.exec(fieldName);
-  return match ? `φ${match[1]}: ${longitudeFieldLabel(name, mode)}` : name;
+function getDisplayFieldLabel(fieldName, settings = params) {
+  const match = /^PHI:([1-4])$/.exec(String(fieldName || ""));
+  if (!match) return fieldName;
+  const { name, mode } = phiCalculation(fieldName, settings);
+  return `φ${match[1]}: ${longitudeFieldLabel(name, mode)}`;
+}
+
+function getMeridianFieldLabel(fieldName, settings = params) {
+  return getDisplayFieldLabel(fieldName, settings);
+}
+
+function getPhiAverageOptionEntries(baseFields = getVolumeFieldNames()) {
+  const entries = [];
+  for (let i = 1; i <= params.phiAvgCount; i++) {
+    if (baseFields.includes(params[`phiAvg${i}Field`])) {
+      const id = `PHI:${i}`;
+      entries.push([getDisplayFieldLabel(id), id]);
+    }
+  }
+  return entries;
+}
+
+function getVolumeFieldOptions() {
+  const fields = getVolumeFieldNames();
+  return Object.fromEntries([
+    ...fields.map(name => [name, name]),
+    ...getPhiAverageOptionEntries(fields),
+  ]);
+}
+
+function getCmbFieldOptions() {
+  const fields = getCmbFieldNames();
+  return Object.fromEntries([
+    ...fields.map(name => [name, name]),
+    ...getPhiAverageOptionEntries(getVolumeFieldNames()),
+  ]);
+}
+
+function getMollweideFieldOptions() {
+  const fields = getMollweideFieldNames();
+  return Object.fromEntries([
+    ...fields.map(name => [name, name]),
+    ...getPhiAverageOptionEntries(getVolumeFieldNames()),
+  ]);
 }
 
 function getMeridianFieldOptions() {
-  const fields = getVolumeFieldNames();
-  const options = Object.fromEntries(fields.map(name => [name, name]));
-  for (let i = 1; i <= params.phiAvgCount; i++) {
-    if (fields.includes(params[`phiAvg${i}Field`])) {
-      const id = `PHI:${i}`;
-      options[getMeridianFieldLabel(id)] = id;
-    }
-  }
-  return options;
+  return getVolumeFieldOptions();
 }
 
 function refreshPhiAverageSelections() {
-  const options = getMeridianFieldOptions();
-  const available = Object.values(options);
-  for (const slot of ["meridian", "meridianLeft", "meridian2", "meridian2Left"]) {
-    const key = `${slot}Field`;
-    if (available.includes(params[key])) continue;
-    const match = /^PHI:([1-4])$/.exec(params[key]);
+  const volumeOptions = getVolumeFieldOptions();
+  const cmbOptions = typeof getCmbFieldOptions === "function" ? getCmbFieldOptions() : volumeOptions;
+  const mollweideOptions = typeof getMollweideFieldOptions === "function" ? getMollweideFieldOptions() : volumeOptions;
+  const optionsByKind = { volume: volumeOptions, cmb: cmbOptions, mollweide: mollweideOptions };
+  const availableByKind = {
+    volume: Object.values(volumeOptions),
+    cmb: Object.values(cmbOptions),
+    mollweide: Object.values(mollweideOptions),
+  };
+  const fallbackByKind = {
+    volume: () => getVolumeFieldNames()[0],
+    cmb: () => (typeof getCmbFieldNames === "function" ? getCmbFieldNames()[0] : getVolumeFieldNames()[0]),
+    mollweide: () => (typeof getMollweideFieldNames === "function" ? getMollweideFieldNames()[0] : getVolumeFieldNames()[0]),
+  };
+  const fieldSlots = [
+    ["cmbField", "cmb", false],
+    ["icbField", "volume", false],
+    ["radialField", "volume", false],
+    ["equatorField", "volume", false],
+    ["equator2Field", "volume", false],
+    ["meridianField", "volume", true],
+    ["meridianLeftField", "volume", true],
+    ["meridian2Field", "volume", true],
+    ["meridian2LeftField", "volume", true],
+    ["isoField", "volume", false],
+    ["mollweideField", "mollweide", false],
+  ];
+  for (const [key, kind, fallbackAny] of fieldSlots) {
+    const available = availableByKind[kind];
+    if (!available.length || available.includes(params[key])) continue;
+    const match = /^PHI:([1-4])$/.exec(String(params[key] || ""));
+    if (!match && !fallbackAny) continue;
     const source = match ? params[`phiAvg${match[1]}Field`] : params[key];
-    params[key] = available.includes(source) ? source : getVolumeFieldNames()[0];
+    params[key] = available.includes(source) ? source : fallbackByKind[kind]();
   }
   syncLinkedMeridianSide("meridian");
   syncLinkedMeridianSide("meridian2");
   for (let i = 0; i < meridianFieldControllers.length; i++) {
-    meridianFieldControllers[i] = meridianFieldControllers[i].options(options);
+    meridianFieldControllers[i] = meridianFieldControllers[i].options(volumeOptions);
     meridianFieldControllers[i].updateDisplay();
+  }
+  if (typeof phiAwareFieldControllers !== "undefined") {
+    for (let i = 0; i < phiAwareFieldControllers.length; i++) {
+      const entry = phiAwareFieldControllers[i];
+      const nextOptions = optionsByKind[entry.kind] || volumeOptions;
+      entry.controller = entry.controller.options(nextOptions);
+      entry.controller.updateDisplay();
+      entry.onRefresh?.();
+    }
   }
 }
 
 function addPhiAverageCalculator(gui, fields) {
   const folder = gui.addFolder("φ-average calculator");
   const outputs = [];
+  const pendingSlots = new Set();
+  const isPhiField = (value) => /^PHI:([1-4])$/.test(String(value || ""));
+  const slotChecks = [
+    ["cmb", () => params.showCMB, () => isPhiField(params.cmbField), () => rebuildCMB()],
+    ["icb", () => params.showICB, () => isPhiField(params.icbField), () => rebuildICB()],
+    ["radial", () => params.showRadialSurface, () => isPhiField(params.radialField), () => rebuildRadialSurface()],
+    ["equator", () => params.showEquator, () => isPhiField(params.equatorField), () => rebuildEquator()],
+    ["equator2", () => params.showEquator2, () => isPhiField(params.equator2Field), () => rebuildEquator2()],
+    ["meridian", () => params.showMeridian, () => isPhiField(params.meridianField) || isPhiField(params.meridianLeftField), () => rebuildMeridian()],
+    ["meridian2", () => params.showMeridian2, () => isPhiField(params.meridian2Field) || isPhiField(params.meridian2LeftField), () => rebuildMeridian2()],
+    ["isosurface", () => params.showIsosurfaces, () => isPhiField(params.isoField), () => rebuildIsosurfaces()],
+    ["mollweide", () => params.showMollweide, () => isPhiField(params.mollweideField), () => rebuildMollweide()],
+  ];
   const rebuild = debouncedViewerTask("φ calculator update", async () => {
-    if (params.showMeridian) await rebuildMeridian();
-    if (params.showMeridian2) await rebuildMeridian2();
+    const slots = [...pendingSlots];
+    pendingSlots.clear();
+    for (const [slot, isVisible, , rebuildSlot] of slotChecks) {
+      if (slots.includes(slot) && isVisible()) await rebuildSlot();
+    }
     setStatusSummary();
   });
   const changed = () => {
     outputs.forEach((output, i) => {
       output.domElement.style.display = i < params.phiAvgCount ? "" : "none";
     });
+    for (const [slot, , usesPhi] of slotChecks) {
+      if (usesPhi()) pendingSlots.add(slot);
+    }
     refreshPhiAverageSelections();
+    for (const [slot, , usesPhi] of slotChecks) {
+      if (usesPhi()) pendingSlots.add(slot);
+    }
     rebuild();
   };
   folder.add(params, "phiAvgCount", 0, 4, 1).name("Number of outputs").onChange(changed);
@@ -6989,7 +7130,11 @@ function addDisplayControls(gui, slot, label, fieldParam, showParam, opacityPara
       if (params.showIsosurfaces && !params.sequencePlaying) await rebuildIsosurfaces();
     }
   }));
-  folder.add(params, fieldParam, availableFields).name("Field").onChange(rebuild);
+  const fieldController = folder.add(params, fieldParam, availableFields).name("Field").onChange(rebuild);
+  phiAwareFieldControllers.push({
+    controller: fieldController,
+    kind: slot === "cmb" ? "cmb" : "volume",
+  });
   folder.add(params, `${slot}Scale`, ["symmetric", "minmax", "manual"]).name("Scale").onChange(rebuild);
   folder.add(params, `${slot}Colormap`, colourMapNames).name("Colour map").onChange(rebuild);
   folder.add(params, `${slot}Min`).name("Manual min").onFinishChange(rebuild);
@@ -7193,13 +7338,15 @@ function decodeViewState(code) {
 }
 
 function validFieldForState(key, value) {
-  if (key === "mollweideField") return getMollweideFieldNames().includes(value);
+  if (key === "mollweideField") return Object.values(getMollweideFieldOptions()).includes(value);
   if (/^phiAvg[1-4]Field$/.test(key)) return getVolumeFieldNames().includes(value);
-  if (/^meridian(?:2)?(?:Left)?Field$/.test(key)) return Object.values(getMeridianFieldOptions()).includes(value);
-  if (!["cmbField", "earthField", "icbField", "radialField", "equatorField", "equator2Field", "isoField"].includes(key)) return true;
-  if (key === "cmbField") return getCmbFieldNames().includes(value);
+  if (key === "cmbField") return Object.values(getCmbFieldOptions()).includes(value);
   if (key === "earthField") return getEarthFieldNames().includes(value);
-  return getVolumeFieldNames().includes(value);
+  if (["icbField", "radialField", "equatorField", "equator2Field", "isoField"].includes(key)
+    || /^meridian(?:2)?(?:Left)?Field$/.test(key)) {
+    return Object.values(getVolumeFieldOptions()).includes(value);
+  }
+  return true;
 }
 
 function applySnapshotParam(key, value) {
@@ -7363,11 +7510,11 @@ function getCommandSettings() {
   const human = key => key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2");
   const fieldNames = key => {
     if (!metadata) return [];
-    if (key === "cmbField") return getCmbFieldNames();
+    if (key === "cmbField") return Object.values(getCmbFieldOptions());
     if (key === "earthField") return getEarthFieldNames();
-    if (key === "mollweideField") return getMollweideFieldNames();
-    if (/^meridian(?:2)?(?:Left)?Field$/.test(key)) return Object.values(getMeridianFieldOptions());
-    return getVolumeFieldNames();
+    if (key === "mollweideField") return Object.values(getMollweideFieldOptions());
+    if (/^phiAvg[1-4]Field$/.test(key)) return getVolumeFieldNames();
+    return Object.values(getVolumeFieldOptions());
   };
   return Object.entries(params).filter(([key, value]) =>
     typeof value !== "function" && !VIEW_STATE_EXCLUDED_PARAMS.has(key)).map(([key, value]) => {
@@ -7376,7 +7523,7 @@ function getCommandSettings() {
     for (let folder = control?.parent; folder?.parent; folder = folder.parent) path.unshift(folder._title);
     const label = control ? [...path, control._name].join(" / ") : human(key);
     let options = control?._values?.map((value, i) => ({ value, label: String(control._names[i]) }));
-    if (key.endsWith("Field")) options = fieldNames(key).map(value => ({value, label: value}));
+    if (key.endsWith("Field")) options = fieldNames(key).map(value => ({ value, label: getDisplayFieldLabel(value) }));
     if (key.endsWith("Colormap")) options = getAvailableColormapNames().map(value => ({value, label:value}));
     const bounds = VIEW_STATE_NUMBER_LIMITS[key] || [];
     const min = Math.max(bounds[0] ?? -Infinity, control?._min ?? -Infinity);
@@ -7421,19 +7568,23 @@ function bindViewerCommands() {
     },
   });
   createCommandBox({ getSettings: getCommandSettings, execute: async text => {
-    const entries = names => names.map(value => ({ value,
-      name: isSecondaryFieldName(value) ? rawSecondaryFieldName(value) : value,
-      dataset: isSecondaryFieldName(value) ? 2 : 1,
-    }));
+    const entries = names => names.map(value => {
+      const phiMatch = /^PHI:([1-4])$/.exec(value);
+      const sourceName = phiMatch ? params[`phiAvg${Number(phiMatch[1])}Field`] : value;
+      return {
+        value,
+        name: phiMatch ? value : (isSecondaryFieldName(value) ? rawSecondaryFieldName(value) : value),
+        dataset: isSecondaryFieldName(sourceName) ? 2 : 1,
+      };
+    });
     syncCameraParamsFromCamera(false);
-    const volumes = metadata ? entries(getVolumeFieldNames()) : [];
-    const meridians = metadata ? entries(Object.values(getMeridianFieldOptions())) : [];
+    const volumes = metadata ? entries(Object.values(getVolumeFieldOptions())) : [];
     const command = parseViewerCommand(text, { params, cameraAzimuth: params.cameraAzimuthDeg,
       settings: getCommandSettings(), colormaps: getAvailableColormapNames(),
-      fields: { meridian: meridians, meridian2: meridians,
+      fields: { meridian: volumes, meridian2: volumes,
         equator: volumes, equator2: volumes, radial: volumes, icb: volumes, iso: volumes,
-        cmb: metadata ? entries(getCmbFieldNames()) : [],
-        mollweide: metadata ? entries(getMollweideFieldNames()) : [],
+        cmb: metadata ? entries(Object.values(getCmbFieldOptions())) : [],
+        mollweide: metadata ? entries(Object.values(getMollweideFieldOptions())) : [],
         earth: metadata ? entries(getEarthFieldNames()) : [],
       },
     });
@@ -7601,6 +7752,7 @@ async function saveViewStateCode() {
 }
 
 const DATASET_FIELD_PARAM_KEYS = [
+  "phiAvg1Field", "phiAvg2Field", "phiAvg3Field", "phiAvg4Field",
   "mollweideField",
   "cmbField",
   "earthField",
@@ -7613,7 +7765,6 @@ const DATASET_FIELD_PARAM_KEYS = [
   "meridian2Field",
   "meridian2LeftField",
   "isoField",
-  "phiAvg1Field", "phiAvg2Field", "phiAvg3Field", "phiAvg4Field",
 ];
 
 function setDatasetLoadingState(loading) {
@@ -7980,6 +8131,7 @@ function installLayerControls(gui, specs) {
 
 function buildGui() {
   meridianFieldControllers.length = 0;
+  phiAwareFieldControllers.length = 0;
   datasetRadiusControllers.length = 0;
   if (guiRoot) guiRoot.destroy();
   if (povGuiRoot) {
@@ -8023,14 +8175,16 @@ function buildGui() {
   const mapFolder = gui.addFolder("Mollweide map");
   const refreshMap = debouncedViewerTask("Mollweide map", rebuildMollweide);
   mapFolder.add(params, "showMollweide").name("Show map and export").onChange(refreshMap);
-  mapFolder.add(params, "mollweideField", getMollweideFieldNames()).name("Field").onChange(() => {
+  const mapFieldController = mapFolder.add(params, "mollweideField", getMollweideFieldOptions()).name("Field").onChange(() => {
     syncMapRadius(); refreshMap();
   });
   const mapRadius = mapFolder.add(params, "mollweideRadius", 0, 1, .001).name("Volume radius r/ro").onChange(refreshMap);
   const syncMapRadius = () => {
+    const isPhi = /^PHI:([1-4])$/.test(String(params.mollweideField || ""));
     const ref = resolveFieldSource(params.mollweideField);
-    mapRadius.disable(Boolean(ref.meta.surface_fields?.[ref.rawName]));
+    mapRadius.disable(!isPhi && Boolean(ref.meta.surface_fields?.[ref.rawName]));
   };
+  phiAwareFieldControllers.push({ controller: mapFieldController, kind: "mollweide", onRefresh: syncMapRadius });
   syncMapRadius();
   mapFolder.refreshControlState = syncMapRadius;
   mapRadius.domElement.title = "Volume fields: interpolate at this radius. Stored surface maps use their fixed surface.";
@@ -8094,9 +8248,10 @@ function buildGui() {
   stateFolder.add(params, "downloadViewStateCode").name("Download view.DTV2");
 
   const volumeFields = getVolumeFieldNames();
-  const cmbFields = getCmbFieldNames();
+  const volumeFieldOptions = getVolumeFieldOptions();
+  const cmbFieldOptions = getCmbFieldOptions();
 
-  const cmbFolder = addDisplayControls(gui, "cmb", `${displayBoundaryName("cmb")} surface`, "cmbField", "showCMB", "cmbOpacity", rebuildCMB, cmbFields);
+  const cmbFolder = addDisplayControls(gui, "cmb", `${displayBoundaryName("cmb")} surface`, "cmbField", "showCMB", "cmbOpacity", rebuildCMB, cmbFieldOptions);
   addSurfaceAppearanceControls(cmbFolder, "cmb", debouncedViewerTask("Boundary surface cut", () => rebuildCMB({ reuseGeometry: false })));
   if (metadata.inner_core?.available || (metadata.has_inner_core && metadata.r_inner < metadata.r_icb)) {
     gui.add(params, "magneticVolumeDomain", { "Whole core": "all", "Fluid outer core": "fluid", "Inner core only": "inner-core" })
@@ -8105,11 +8260,11 @@ function buildGui() {
         updateVisibility();
       }));
   }
-  const icbFolder = addDisplayControls(gui, "icb", `${displayBoundaryName("icb")} surface`, "icbField", "showICB", "icbOpacity", rebuildICB, volumeFields);
-  const radialFolder = addDisplayControls(gui, "radial", "Radial spherical surface", "radialField", "showRadialSurface", "radialOpacity", rebuildRadialSurface, volumeFields);
+  const icbFolder = addDisplayControls(gui, "icb", `${displayBoundaryName("icb")} surface`, "icbField", "showICB", "icbOpacity", rebuildICB, volumeFieldOptions);
+  const radialFolder = addDisplayControls(gui, "radial", "Radial spherical surface", "radialField", "showRadialSurface", "radialOpacity", rebuildRadialSurface, volumeFieldOptions);
   radialFolder.add(params, "radialSurfaceRadiusRo", 0.0, 1.0, 0.001).name("Radius r / r_o").onFinishChange(() => rebuildRadialSurface({ reuseGeometry: false }));
-  const eqFolder = addDisplayControls(gui, "equator", "Equatorial slice 1", "equatorField", "showEquator", "equatorOpacity", rebuildEquator, volumeFields);
-  const eq2Folder = addDisplayControls(gui, "equator2", "Equatorial slice 2", "equator2Field", "showEquator2", "equator2Opacity", rebuildEquator2, volumeFields);
+  const eqFolder = addDisplayControls(gui, "equator", "Equatorial slice 1", "equatorField", "showEquator", "equatorOpacity", rebuildEquator, volumeFieldOptions);
+  const eq2Folder = addDisplayControls(gui, "equator2", "Equatorial slice 2", "equator2Field", "showEquator2", "equator2Opacity", rebuildEquator2, volumeFieldOptions);
   eq2Folder.add(params, "equator2Z", -0.95, 0.95, 0.01).name("z / r_o")
     .onFinishChange(viewerTaskCallback("Equatorial slice position", rebuildEquator2));
   const phiAverageFolder = addPhiAverageCalculator(gui, volumeFields);
@@ -8251,9 +8406,10 @@ function buildGui() {
 
   const isoFolder = gui.addFolder("Isosurfaces");
   const refreshIsosurfaces = debouncedViewerTask("Isosurface update", rebuildIsosurfaces);
-  if (!volumeFields.includes(params.isoField) && volumeFields.length > 0) params.isoField = volumeFields[0];
+  if (!Object.values(volumeFieldOptions).includes(params.isoField) && volumeFields.length > 0) params.isoField = volumeFields[0];
   isoFolder.add(params, "showIsosurfaces").name("Show").onChange(refreshIsosurfaces);
-  isoFolder.add(params, "isoField", volumeFields).name("Field").onChange(refreshIsosurfaces);
+  const isoFieldController = isoFolder.add(params, "isoField", volumeFieldOptions).name("Field").onChange(refreshIsosurfaces);
+  phiAwareFieldControllers.push({ controller: isoFieldController, kind: "volume" });
   isoFolder.add(params, "isoResolution", 16, 80, 2).name("Resolution").onFinishChange(refreshIsosurfaces);
   isoFolder.add(params, "isoClipWithMeridian").name("Clip with meridians").onChange(refreshIsosurfaces);
   isoFolder.add(params, "cmbClipMode", { "Rear half": "rear-half", "Between meridional planes": "between-meridians-behind" })

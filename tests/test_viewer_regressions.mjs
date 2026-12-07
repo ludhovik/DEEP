@@ -117,7 +117,7 @@ function viewer() {
     mollweideOverlay: { prepare: options => ({ width: 688, height: 456, options }), show() {}, clear() {}, render() {} },
     mollweideImageCache: new Map(), mollweideBuildPromises: new Map(), activeMollweideEntry: null,
     LongitudeAverageCache, longitudeDisplayField, volumeDisplayValue, longitudeFieldLabel,
-    longitudeAverageCache: new LongitudeAverageCache(), meridianFieldControllers: [],
+    longitudeAverageCache: new LongitudeAverageCache(), meridianFieldControllers: [], phiAwareFieldControllers: [],
     fieldRadialDomain, isosurfaceLegendEntries, updateIsosurfaceLegend, isoLegendEl: null,
     colourbars: {}, URLSearchParams,
     console, DOMException, Response, Blob, AbortController, performance, TextEncoder, Float32Array, btoa, atob,
@@ -224,7 +224,8 @@ function viewer() {
     "normaliseScalarFieldMetadata", "canonicalScalarFieldName", "migrateLegacyScalarFieldName",
     "normalizePhi", "isAngleInCCWSector", "getFourSectorBoundaries", "getSectorIndexForPhi", "shouldKeepSurfaceCellForClip",
     "meridianSidesAreIndependent", "syncLinkedMeridianSide", "meridianFieldSummary", "meridianDisplayLabel",
-    "loadMeridianDisplayField", "phiCalculation", "getMeridianFieldLabel", "getMeridianFieldOptions",
+    "loadDisplayField", "loadMeridianDisplayField", "phiCalculation", "getDisplayFieldLabel", "getMeridianFieldLabel",
+    "getPhiAverageOptionEntries", "getVolumeFieldOptions", "getCmbFieldOptions", "getMollweideFieldOptions", "getMeridianFieldOptions",
     "refreshPhiAverageSelections",
     "getIsosurfaceObjectCacheKey", "getFieldLineObjectCacheKey", "buildIsosurfaceObjectCacheEntry",
     "ensureIsosurfaceObjectCacheEntry", "detachActiveIsosurfaces", "rebuildIsosurfaces", "makeIsoMaterial",
@@ -4482,4 +4483,186 @@ test("tagMeshProbeInfo samples cmb_surface, earth_surface, and CMB volume fields
   });
   const volSample = sampleFieldAtPoint({ x: 1.0, y: 0, z: 0 }, cmbVolMesh.userData.probeInfo);
   assert.ok(Math.abs(volSample.value - 9.5) < 1e-6);
+});
+
+test("phi-average calculator outputs are available, validated, and refreshed across all volume views", () => {
+  const ctx = viewer();
+  ctx.metadata.surface_fields = { Br_CMB_lmax13: { surface: "cmb", file: "Br_CMB_lmax13.f32" } };
+  ctx.getCmbFieldNames = () => [...ctx.getVolumeFieldNames(), "Br_CMB_lmax13"];
+  ctx.params.phiAvgCount = 3;
+  ctx.params.phiAvg1Field = "T";
+  ctx.params.phiAvg1Mode = "mean";
+  ctx.params.phiAvg2Field = "Br";
+  ctx.params.phiAvg2Mode = "fluctuation";
+  ctx.params.phiAvg3Field = "ur";
+  ctx.params.phiAvg3Mode = "fluctuation";
+
+  assert.equal(ctx.getVolumeFieldOptions()["φ1: ⟨T⟩φ"], "PHI:1");
+  assert.equal(ctx.getCmbFieldOptions()["φ2: Br − ⟨Br⟩φ"], "PHI:2");
+  assert.equal(ctx.getCmbFieldOptions()["Br_CMB_lmax13"], "Br_CMB_lmax13");
+  assert.equal(ctx.getMollweideFieldOptions()["φ3: ur − ⟨ur⟩φ"], "PHI:3");
+  assert.equal(ctx.getMollweideFieldOptions()["Br_CMB_lmax13"], "Br_CMB_lmax13");
+  assert.equal(ctx.getVolumeFieldNames().includes("PHI:1"), false, "stored volume list stays separate from PHI slots");
+
+  const updated = {};
+  let mapRadiusSynced = 0;
+  for (const kind of ["volume", "cmb", "mollweide"]) {
+    ctx.phiAwareFieldControllers.push({
+      kind,
+      controller: { options(opts) { updated[kind] = opts; return this; }, updateDisplay() {} },
+      onRefresh: kind === "mollweide" ? () => { mapRadiusSynced++; } : undefined,
+    });
+  }
+
+  Object.assign(ctx.params, {
+    cmbField: "PHI:2",
+    icbField: "PHI:1",
+    radialField: "PHI:3",
+    equatorField: "PHI:2",
+    equator2Field: "PHI:3",
+    isoField: "PHI:3",
+    mollweideField: "PHI:3",
+  });
+
+  // Lowering phiAvgCount from 3 to 1 falls back PHI:2 and PHI:3 on every view to their source field
+  ctx.params.phiAvgCount = 1;
+  ctx.refreshPhiAverageSelections();
+  assert.equal(ctx.params.icbField, "PHI:1");
+  assert.equal(ctx.params.cmbField, "Br");
+  assert.equal(ctx.params.equatorField, "Br");
+  assert.equal(ctx.params.radialField, "ur");
+  assert.equal(ctx.params.equator2Field, "ur");
+  assert.equal(ctx.params.isoField, "ur");
+  assert.equal(ctx.params.mollweideField, "ur");
+  assert.equal(updated.cmb["φ1: ⟨T⟩φ"], "PHI:1");
+  assert.equal(updated.cmb["φ2: Br − ⟨Br⟩φ"], undefined);
+  assert.equal(updated.mollweide["φ1: ⟨T⟩φ"], "PHI:1");
+  assert.equal(mapRadiusSynced, 1);
+
+  // Full DTV2 round-trip preserves PHI:1..4 on non-meridian views and rejects invalid targets
+  const encoded = viewer();
+  encoded.applyViewStateParams({
+    version: 2,
+    cameraLengthUnit: "r_outer",
+    params: {
+      cmbField: "PHI:1",
+      icbField: "PHI:2",
+      radialField: "PHI:3",
+      equatorField: "PHI:4",
+      equator2Field: "PHI:2",
+      isoField: "PHI:3",
+      mollweideField: "PHI:4",
+      phiAvgCount: 4,
+      phiAvg1Field: "Br", phiAvg1Mode: "mean",
+      phiAvg2Field: "T", phiAvg2Mode: "fluctuation",
+      phiAvg3Field: "ur", phiAvg3Mode: "fluctuation",
+      phiAvg4Field: "C", phiAvg4Mode: "mean",
+    },
+  });
+  const decoded = viewer();
+  decoded.applyViewStateParams(encoded.decodeViewState(encoded.encodeViewState(encoded.collectViewState())));
+  assert.equal(decoded.params.cmbField, "PHI:1");
+  assert.equal(decoded.params.icbField, "PHI:2");
+  assert.equal(decoded.params.radialField, "PHI:3");
+  assert.equal(decoded.params.equatorField, "PHI:4");
+  assert.equal(decoded.params.equator2Field, "PHI:2");
+  assert.equal(decoded.params.isoField, "PHI:3");
+  assert.equal(decoded.params.mollweideField, "PHI:4");
+  assert.equal(decoded.applySnapshotParam("earthField", "PHI:1"), false);
+  assert.equal(decoded.applySnapshotParam("phiAvg1Field", "PHI:2"), false);
+});
+
+test("phi-average calculator renders across Equator, CMB, Isosurfaces, Mollweide, probe, units, and preload", async () => {
+  const ctx = viewer();
+  vm.runInContext(constant("displayNames") + "\nglobalThis.displayNames = displayNames;", ctx);
+  for (const name of ["idx", "loadCmbDisplayField", "cmbValue", "getPreloadFieldRequests", "tagMeshProbeInfo"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  ctx.metadata.field_units = { T: "K", Br: "mT" };
+  ctx.runGeometryJob = async (type, payload) => executeGeometryJob(type, payload);
+  const thermal = Float32Array.from({ length: 36 }, (_, i) => 6 + 2 * Math.cos((i % 4) * Math.PI / 2));
+  const magnetic = Float32Array.from({ length: 36 }, (_, i) => 10 + 4 * Math.sin((i % 4) * Math.PI / 2));
+  ctx.loadField = async (name) => (name === "Br" ? magnetic : thermal);
+  const barCalls = [];
+  ctx.setColourbarForSlot = (slot, title, vmin, vmax, source) => {
+    barCalls.push({ slot, title, source, unit: ctx.resolveFieldUnit(title, source) });
+  };
+
+  ctx.params.phiAvgCount = 2;
+  ctx.params.phiAvg1Field = "T";
+  ctx.params.phiAvg1Mode = "fluctuation";
+  ctx.params.phiAvg2Field = "Br";
+  ctx.params.phiAvg2Mode = "mean";
+
+  // 1. Equatorial slice renders fluctuation f - <f>_phi with label and physical units
+  ctx.params.showEquator = true;
+  ctx.params.equatorField = "PHI:1";
+  await ctx.rebuildEquator();
+  const eqField = ctx.equatorMesh.geometry.field;
+  assert.equal(volumeDisplayValue(eqField, 0), 2);
+  assert.equal(volumeDisplayValue(eqField, 2), -2);
+  assert.equal(barCalls.at(-1).title, "φ1: T − ⟨T⟩φ");
+  assert.equal(barCalls.at(-1).unit, "K");
+  assert.equal(ctx.resolveFieldUnit("φ1: T − ⟨T⟩φ"), "K");
+
+  // 2. CMB display loader + cmbValue + data probe sample PHI:2 directly on the virtual volume
+  ctx.params.showCMB = true;
+  ctx.params.cmbField = "PHI:2";
+  const cmbObj = await ctx.loadCmbDisplayField("PHI:2", ctx.captureRenderContext());
+  assert.equal(cmbObj.kind, "volume");
+  assert.equal(ctx.cmbValue(cmbObj, 2, 1, 1), 10);
+  const cmbMeshObj = { userData: {} };
+  ctx.tagMeshProbeInfo(cmbMeshObj, {
+    slot: "cmb",
+    fieldLabel: ctx.getDisplayFieldLabel("PHI:2"),
+    sourceFieldName: "PHI:2",
+    fieldObject: cmbObj,
+    fixedRadius: 1.0,
+    fixedRadialIndex: 2,
+  });
+  const probed = sampleFieldAtPoint({ x: 1.0, y: 0, z: 0 }, cmbMeshObj.userData.probeInfo);
+  assert.ok(Math.abs(probed.value - 10) < 1e-6);
+
+  // 3. Isosurfaces accept PHI:1, label legend cleanly, and invalidate cache on mode change
+  ctx.params.showIsosurfaces = true;
+  ctx.params.showIsoPositive = true;
+  ctx.params.isoPositiveValue = 1.0;
+  ctx.params.isoField = "PHI:1";
+  const isoKeyFluct = ctx.getIsosurfaceObjectCacheKey();
+  await ctx.rebuildIsosurfaces();
+  assert.equal(ctx.isoPositiveMesh.userData.isoLegend.field, "φ1: T − ⟨T⟩φ");
+  assert.equal(volumeDisplayValue(ctx.isoPositiveMesh.geometry.field, 0), 2);
+  ctx.params.phiAvg1Mode = "mean";
+  const isoKeyMean = ctx.getIsosurfaceObjectCacheKey();
+  assert.notEqual(isoKeyMean, isoKeyFluct);
+  await ctx.rebuildIsosurfaces();
+  assert.equal(ctx.isoPositiveMesh.userData.isoLegend.field, "φ1: ⟨T⟩φ");
+  assert.equal(volumeDisplayValue(ctx.isoPositiveMesh.geometry.field, 0), 6);
+
+  // 4. Mollweide map samples PHI:1 directly on the virtual volume with readable title and units
+  const maps = [];
+  ctx.getColourStops = () => [];
+  ctx.interpolateStops = () => [0, 0, 0];
+  ctx.mollweideOverlay = {
+    prepare: options => ({ width: 32, height: 16, options }),
+    show: canvas => maps.push(canvas.options),
+    clear() {},
+    render() {},
+  };
+  ctx.params.showMollweide = true;
+  ctx.params.mollweideField = "PHI:1";
+  ctx.params.mollweideRadius = 0.7;
+  await ctx.rebuildMollweide();
+  assert.match(maps.at(-1).title, /^φ1: ⟨T⟩φ \[K\] · r\/ro = 0\.7/);
+  assert.ok(Array.from(maps.at(-1).values).every(v => Math.abs(v - 6) < 1e-6));
+  ctx.params.phiAvg1Mode = "fluctuation";
+  await ctx.rebuildMollweide();
+  assert.match(maps.at(-1).title, /^φ1: T − ⟨T⟩φ \[K\] · r\/ro = 0\.7/);
+  assert.ok(Math.abs(maps.at(-1).values[0] - 2) < 1e-6);
+  assert.ok(Math.abs(maps.at(-1).values[2] - (-2)) < 1e-6);
+
+  // 5. Sequence preload resolves PHI:1..4 on CMB, Equator, Isosurfaces, and Mollweide
+  const reqs = ctx.getPreloadFieldRequests(ctx.metadata);
+  const files = Array.from(reqs, r => r.filename).sort();
+  assert.deepEqual(files, ["Br.f32", "T.f32"]);
 });
