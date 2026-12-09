@@ -4666,3 +4666,157 @@ test("phi-average calculator renders across Equator, CMB, Isosurfaces, Mollweide
   const files = Array.from(reqs, r => r.filename).sort();
   assert.deepEqual(files, ["Br.f32", "T.f32"]);
 });
+
+test("failed phi-average definition in saved view never substitutes previous source onto dependent PHI:i layers", () => {
+  const ctx = viewer();
+  // Destination has ur, Br, C (NO T) and pre-existing phiAvg1 = mean(Br).
+  ctx.metadata.fields = { ur: "ur.f32", Br: "Br.f32", C: "C.f32" };
+  ctx.getCmbFieldNames = () => ["Br", "C", "ur"];
+  ctx.params.phiAvgCount = 1;
+  ctx.params.phiAvg1Field = "Br";
+  ctx.params.phiAvg1Mode = "mean";
+  ctx.params.cmbField = "Br";
+  ctx.params.meridianField = "C";
+  ctx.params.meridianLeftField = "C";
+
+  // Restore a view requesting phiAvg1 = fluctuation(T) and CMB / Meridian = PHI:1.
+  const skipped = ctx.applyViewStateParams({
+    version: 2,
+    scope: "view-only",
+    params: {
+      phiAvgCount: 1,
+      phiAvg1Field: "T",
+      phiAvg1Mode: "fluctuation",
+      cmbField: "PHI:1",
+      meridianField: "PHI:1",
+    },
+  });
+
+  assert.ok(skipped.includes("T"), "unavailable phiAvg1 source T is reported skipped");
+  assert.ok(skipped.includes("PHI:1"), "dependent PHI:1 selection is reported skipped");
+  assert.equal(ctx.params.phiAvg1Field, "Br", "existing phiAvg1 source is preserved");
+  assert.equal(ctx.params.phiAvg1Mode, "mean", "existing phiAvg1 mode is not mutated when source fails");
+  assert.equal(ctx.params.cmbField, "Br", "CMB must not silently bind PHI:1 to mean(Br)");
+  assert.equal(ctx.params.meridianField, "C", "Meridian must not silently bind PHI:1 to mean(Br)");
+  assert.equal(ctx.params.meridianLeftField, "C", "Mirrored left meridian must not silently bind PHI:1");
+});
+
+test("spectrum analyzer rejects invalid radial bounds (incl. rMax=0), prevents delayed-read cache poisoning, and preserves fields across sequence frames", async () => {
+  const { createSpectrumState, isLowesApplicable } = await import("../src/spectrum-overlay.js");
+  const ctx = viewer();
+  ctx.isLowesApplicable = isLowesApplicable;
+  ctx.spectrumState = createSpectrumState();
+  ctx.spectrumCache = new Map();
+  ctx.spectrumRequestVersion = 0;
+  const overlayUpdates = [];
+  ctx.spectrumOverlay = {
+    setVisible() {},
+    update(payload) { overlayUpdates.push(payload); },
+    clear() {},
+  };
+  for (const name of [
+    "parseVectorEnergyField", "getSpectrumFieldOptions", "snapshotSpectrumRequest",
+    "computeSingleFieldSpectrum", "rebuildSpectrum",
+  ]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  ctx.runGeometryJob = async (type, payload) => executeGeometryJob(type, payload);
+
+  // 4 radial shells on [0.35, 1.0]: r = [0.35, 0.5, 0.75, 0.9, 1.0] -> 5x4x4
+  const r = [0.35, 0.5, 0.75, 0.9, 1.0];
+  const theta = [0.4, 1.1, 2.041592653589793, 2.741592653589793];
+  const phi = [0, Math.PI / 2, Math.PI, 1.5 * Math.PI];
+  ctx.metadata = {
+    nr: r.length, ntheta: theta.length, nphi: phi.length,
+    r_inner: 0.35, r_outer: 1.0,
+    fields: { Br: "Br.f32", T: "T.f32", C: "C.f32", ur: "ur.f32", ut: "ut.f32", up: "up.f32" },
+    field_domains: { T: { r_min: 0.35, r_max: 1.0 }, ur: { r_min: 0.35, r_max: 1.0 }, ut: { r_min: 0.35, r_max: 1.0 }, up: { r_min: 0.35, r_max: 1.0 } },
+  };
+  ctx.coords = { r: Float32Array.from(r), theta: Float32Array.from(theta), phi: Float32Array.from(phi) };
+  // Shell value equals r (constant on each shell -> spatialMeanSq === r^2!) so we can verify exact shell radius.
+  const makeRadiusVolume = (scale = 1) => Float32Array.from(r.flatMap(rv => Array(16).fill(rv * scale)));
+  const volT = makeRadiusVolume(1);
+  const volC = makeRadiusVolume(2);
+  const volBr = makeRadiusVolume(3);
+  let releaseDelayedRead = null;
+  let delayNextRead = false;
+  ctx.loadField = async (name) => {
+    if (delayNextRead) {
+      delayNextRead = false;
+      await new Promise(resolve => { releaseDelayedRead = resolve; });
+    }
+    if (name === "T") return volT;
+    if (name === "C") return volC;
+    return volBr;
+  };
+
+  // 1. Invalid radial range [0.10, 0.20] and [0, 0] on [0.35, 1.0] must fail, NOT fall back to [0.35, 1.0]
+  ctx.spectrumState.show = true;
+  ctx.spectrumState.scope = "volume";
+  ctx.spectrumState.field = "T";
+  ctx.spectrumState.rMinRo = 0.10;
+  ctx.spectrumState.rMaxRo = 0.20;
+  await assert.rejects(
+    () => ctx.computeSingleFieldSpectrum("T", ctx.captureRenderContext()),
+    /No radial shells/
+  );
+  ctx.spectrumState.rMinRo = 0;
+  ctx.spectrumState.rMaxRo = 0;
+  await assert.rejects(
+    () => ctx.computeSingleFieldSpectrum("T", ctx.captureRenderContext()),
+    /No radial shells/,
+    "numeric rMaxRo=0 must not be coerced to 1"
+  );
+  await assert.rejects(
+    () => ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext()),
+    /No radial shells/,
+    "vector KE volume range must also reject empty intersection"
+  );
+
+  // 2. Delayed volume read during surface radius change 0.5 -> 0.9 must NOT poison the 0.5 cache entry
+  ctx.spectrumCache.clear();
+  ctx.spectrumState.scope = "surface";
+  ctx.spectrumState.field = "T";
+  ctx.spectrumState.radiusRo = 0.5;
+  delayNextRead = true;
+  const p05 = ctx.computeSingleFieldSpectrum("T", ctx.captureRenderContext());
+  // Wait a microtask so loadField enters the deferred promise, then move slider to 0.9
+  await Promise.resolve();
+  ctx.spectrumState.radiusRo = 0.9;
+  releaseDelayedRead();
+  const first05 = await p05;
+  assert.ok(Math.abs(first05.result.spatialMeanSq - 0.25) < 1e-5, `initial 0.5 request must sample r=0.5, got ${first05.result.spatialMeanSq}`);
+  // Now request 0.9 and then return to 0.5 (cache hit)
+  const at09 = await ctx.computeSingleFieldSpectrum("T", ctx.captureRenderContext());
+  assert.ok(Math.abs(at09.result.spatialMeanSq - 0.81) < 1e-5);
+  ctx.spectrumState.radiusRo = 0.5;
+  const cached05 = await ctx.computeSingleFieldSpectrum("T", ctx.captureRenderContext());
+  assert.ok(Math.abs(cached05.result.spatialMeanSq - 0.25) < 1e-5, "cached 0.5 entry must still be r=0.5, not poisoned by 0.9");
+
+  // 3. Sequence frame preflight rejects frame missing visible spectrum fields, and rebuildSpectrum preserves selections
+  ctx.spectrumState.show = true;
+  ctx.spectrumState.field = "C";
+  ctx.spectrumState.compareField = "T";
+  ctx.spectrumState.scope = "surface";
+  ctx.spectrumState.radiusRo = 0.5;
+  const fullMeta = ctx.metadata;
+  const brOnlyMeta = { ...fullMeta, fields: { Br: "Br.f32" } };
+  ctx.metadata = brOnlyMeta;
+  assert.throws(
+    () => ctx.assertVisibleFrameFields(2),
+    /Spectrum: C.*Spectrum compare: T/,
+    "frame preflight checks visible spectrum primary and compare fields"
+  );
+  await ctx.rebuildSpectrum();
+  assert.equal(ctx.spectrumState.field, "C", "rebuildSpectrum must not overwrite primary field");
+  assert.equal(ctx.spectrumState.compareField, "T", "rebuildSpectrum must not clear compare field");
+  assert.match(overlayUpdates.at(-1).errorMessage, /unavailable/i);
+
+  // Returning to compatible frame renders C vs T automatically with original selections intact
+  ctx.metadata = fullMeta;
+  await ctx.rebuildSpectrum();
+  assert.equal(overlayUpdates.at(-1).label1, "C");
+  assert.equal(overlayUpdates.at(-1).label2, "T");
+  assert.ok(Math.abs(overlayUpdates.at(-1).primary.spatialMeanSq - 1.0) < 1e-5);
+  assert.ok(Math.abs(overlayUpdates.at(-1).secondary.spatialMeanSq - 0.25) < 1e-5);
+});

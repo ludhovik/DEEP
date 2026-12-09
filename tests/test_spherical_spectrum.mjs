@@ -932,3 +932,100 @@ test("asymmetric non-folded vector grid, KE/ME series normalizations, CSV export
     client.cancelAll();
   }
 });
+
+test("review regressions: fraction invariance across axes/cutoffs, lmax quadrature cap, full-field zonal badge, zero-field symmetry, Lowes scope, dual CSV, dual units, and nonuniform phi DC exactness", async () => {
+  const { buildSpectrumSeries, spectrumYAxisLabel, isLowesApplicable } = await import("../src/spectrum-overlay.js");
+
+  // 1. Power fraction must NOT change between linear and log-log axes or manual lmax truncation
+  const thetaCC = Array.from({ length: 17 }, (_, i) => (i * Math.PI) / 16);
+  const phiCC = Array.from({ length: 40 }, (_, j) => (j * 2 * Math.PI) / 40);
+  const vals = Float64Array.from(thetaCC.flatMap(t => phiCC.map(() => 3 + Math.sqrt(3) * Math.cos(t))));
+  const res = computeSurfaceSpectrum({ theta: thetaCC, phi: phiCC, values: vals });
+  for (const logX of [false, true]) {
+    for (const excludeZero of [false, true]) {
+      const pts = buildSpectrumSeries(res, { normalization: "fraction", logX, excludeZero });
+      const d1 = pts.find(p => p.x === 1).y;
+      assert.ok(Math.abs(d1 - 0.1) < 1e-13, `logX=${logX} excludeZero=${excludeZero}: got ${d1}, expected 0.1`);
+    }
+  }
+
+  // 2. Manual lmax cannot exceed latitude quadrature exactLmax (17 CC -> capped at 8, never 16)
+  const capped = computeSurfaceSpectrum({ theta: thetaCC, phi: phiCC, values: vals, lmax: 16 });
+  assert.equal(capped.lmax, 8);
+  assert.equal(capped.maxExactLmax, 8);
+  assert.equal(capped.lmaxCapped, true);
+  assert.equal(res.lmaxCapped, false);
+
+  // 3. Full-field m=0 badge agrees with P(m=0)/<f^2> even when manual lmax excludes a zonal degree-4 mode
+  // Mode A: l=4, m=0 -> sqrt(9) * P_4(cos t) has unit mean square
+  // Mode B: l=1, m=1 -> sqrt(3) * sin(t) * cos(p) has unit mean square (total = 2, zonal = 0.5)
+  const thetaGL = Array.from(gaussLegendreNodesWeights(12).nodes, Math.acos);
+  const phiGL = Array.from({ length: 24 }, (_, j) => (j * 2 * Math.PI) / 24);
+  const mixed = new Float64Array(thetaGL.length * phiGL.length);
+  for (let it = 0; it < thetaGL.length; it++) {
+    const c = Math.cos(thetaGL[it]);
+    const s = Math.sin(thetaGL[it]);
+    const p4 = (35 * c ** 4 - 30 * c * c + 3) / 8;
+    for (let ip = 0; ip < phiGL.length; ip++) {
+      mixed[it * phiGL.length + ip] = 3 * p4 + Math.sqrt(3) * s * Math.cos(phiGL[ip]);
+    }
+  }
+  const cut1 = computeSurfaceSpectrum({ theta: thetaGL, phi: phiGL, values: mixed, lmax: 1 });
+  const cut4 = computeSurfaceSpectrum({ theta: thetaGL, phi: phiGL, values: mixed, lmax: 4 });
+  assert.ok(Math.abs(cut1.zonalFraction - 0.5) < 1e-12, `lmax=1 zonalFraction=${cut1.zonalFraction}`);
+  assert.ok(Math.abs(cut4.zonalFraction - 0.5) < 1e-12, `lmax=4 zonalFraction=${cut4.zonalFraction}`);
+  // Degree 1 fraction under manual lmax=1 is still 0.5 of total spatial mean-square (NOT 1.0!)
+  const fCut1 = buildSpectrumSeries(cut1, { normalization: "fraction", logX: true });
+  assert.ok(Math.abs(fCut1.find(p => p.x === 1).y - 0.5) < 1e-12);
+
+  // 4. Zero field has explicit asymFraction === 0 (never 100% antisymmetric)
+  const zeroRes = computeSurfaceSpectrum({ theta: thetaGL, phi: phiGL, values: new Float64Array(mixed.length) });
+  assert.equal(zeroRes.symFraction, 0);
+  assert.equal(zeroRes.asymFraction, 0);
+  assert.equal(zeroRes.zonalFraction, 0);
+
+  // 5. Mauersberger-Lowes physical scope guard
+  assert.equal(isLowesApplicable({ scope: "surface", vector: false }, "Br"), true);
+  assert.equal(isLowesApplicable({ scope: "surface", vector: false }, "Br_CMB_lmax13"), true);
+  assert.equal(isLowesApplicable({ scope: "surface", vector: true, energyKind: "ME" }, "ME"), true);
+  assert.equal(isLowesApplicable({ scope: "surface", vector: false }, "T"), false);
+  assert.equal(isLowesApplicable({ scope: "surface", vector: false }, "Bt"), false);
+  assert.equal(isLowesApplicable({ scope: "surface", vector: true, energyKind: "KE" }, "KE"), false);
+  assert.equal(isLowesApplicable({ scope: "volume", vector: false }, "Br"), false);
+  assert.equal(isLowesApplicable({ scope: "volume", vector: true, energyKind: "ME" }, "ME"), false);
+
+  // 6. Dual-unit Y-axis labels
+  assert.match(spectrumYAxisLabel("power", "degree", "K", null, "mT"), /\[K² vs mT²\]/);
+  assert.match(spectrumYAxisLabel("rms", "degree", "K", null, "mT"), /\[K vs mT\]/);
+  assert.equal(spectrumYAxisLabel("fraction", "degree", "K", null, "mT"), "Fraction of total power");
+
+  // 7. Nonuniform longitude: constant field has zero leakage into m > 0 AND sets approximate = true
+  const phiIrreg = [0, 0.25, 0.7, 1.3, 2.0, 2.7, 3.6, 4.4, 5.2, 5.9];
+  const constIrreg = Float64Array.from({ length: thetaGL.length * phiIrreg.length }, () => 2.5);
+  const irregRes = computeSurfaceSpectrum({ theta: thetaGL, phi: phiIrreg, values: constIrreg });
+  assert.equal(irregRes.phiUniform, false);
+  assert.equal(irregRes.approximate, true);
+  assert.ok(Math.abs(irregRes.parsevalRatioM - 1) < 1e-13, `nonuniform constant Parseval M=${irregRes.parsevalRatioM}`);
+  for (let m = 1; m <= irregRes.mmax; m++) {
+    assert.ok(irregRes.Pm[m] < 1e-26, `nonuniform constant Pm[${m}]=${irregRes.Pm[m]} should be 0`);
+  }
+
+  // 8. CSV export includes BOTH degree & order columns in "both" mode and BOTH fields in depth comparison
+  const bothCsv = spectrumToCsv(cut4, { mode: "both", secondary: cut1, label1: "F1", label2: "F2" });
+  const bothRows = bothCsv.trim().split("\n");
+  assert.ok(bothRows[0].includes("P_l(F1)") && bothRows[0].includes("P_l(F2)")
+    && bothRows[0].includes(",m,P_m(F1),P_m(F2)"));
+  assert.equal(bothRows.length, Math.max(cut4.lmax, cut4.mmax) + 2);
+
+  const nr = 3;
+  const r = [0.5, 0.75, 1.0];
+  const vol1 = new Float32Array(nr * thetaGL.length * phiGL.length).fill(1);
+  const vol2 = new Float32Array(nr * thetaGL.length * phiGL.length).fill(2);
+  const v1 = computeVolumeSpectrum({ field: vol1, metadata: { nr, ntheta: thetaGL.length, nphi: phiGL.length, r_inner: 0.5, r_outer: 1 }, coords: { r, theta: thetaGL, phi: phiGL } });
+  const v2 = computeVolumeSpectrum({ field: vol2, metadata: { nr, ntheta: thetaGL.length, nphi: phiGL.length, r_inner: 0.5, r_outer: 1 }, coords: { r, theta: thetaGL, phi: phiGL } });
+  const dualDepthCsv = spectrumToCsv(v1, { mode: "depth-degree", secondary: v2, label1: "Br", label2: "T" });
+  const dRows = dualDepthCsv.trim().split("\n");
+  assert.ok(dRows[0].startsWith("field,r_over_ro,l_0,"));
+  assert.equal(dRows.length, 1 + 2 * nr);
+  assert.ok(dRows[1].startsWith("Br,") && dRows[1 + nr].startsWith("T,"));
+});

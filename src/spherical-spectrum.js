@@ -385,8 +385,41 @@ function createAzimuthalPlan(phi, nphi) {
       transform: fft.transform,
     };
   }
-  // Weighted direct Fourier transform for nonuniform periodic longitude grids.
+  // Exact piecewise-linear periodic Fourier integration for nonuniform longitude grids
+  // (still marked approximate because nonuniform nodes are not discretely orthogonal,
+  // but constant fields integrate with zero leakage into m > 0).
   const phiArr = Float64Array.from(phi, Number);
+  const gaps = new Float64Array(nphi);
+  for (let k = 0; k < nphi; k++) {
+    gaps[k] = k + 1 < nphi ? phiArr[k + 1] - phiArr[k] : phiArr[0] + TAU - phiArr[k];
+  }
+  const maxM = Math.floor(nphi / 2);
+  const wRe = new Float64Array((maxM + 1) * nphi);
+  const wIm = new Float64Array((maxM + 1) * nphi);
+  for (let k = 0; k < nphi; k++) wRe[k] = weights[k];
+  const cosBuf = new Float64Array(nphi);
+  const sinBuf = new Float64Array(nphi);
+  for (let m = 1; m <= maxM; m++) {
+    for (let k = 0; k < nphi; k++) {
+      const ang = m * phiArr[k];
+      cosBuf[k] = Math.cos(ang);
+      sinBuf[k] = -Math.sin(ang);
+    }
+    const scale = 1 / (TAU * m * m);
+    const rowOff = m * nphi;
+    for (let k = 0; k < nphi; k++) {
+      const prev = (k - 1 + nphi) % nphi;
+      const next = (k + 1) % nphi;
+      const invPrev = 1 / Math.max(1e-15, gaps[prev]);
+      const invCurr = 1 / Math.max(1e-15, gaps[k]);
+      wRe[rowOff + k] = scale * (
+        (cosBuf[k] - cosBuf[prev]) * invPrev - (cosBuf[next] - cosBuf[k]) * invCurr
+      );
+      wIm[rowOff + k] = scale * (
+        (sinBuf[k] - sinBuf[prev]) * invPrev - (sinBuf[next] - sinBuf[k]) * invCurr
+      );
+    }
+  }
   return {
     uniform: false,
     weights,
@@ -398,11 +431,11 @@ function createAzimuthalPlan(phi, nphi) {
       for (let m = 1; m < mCount; m++) {
         let re = 0;
         let im = 0;
+        const rowOff = m * nphi;
         for (let k = 0; k < nphi; k++) {
-          const wv = weights[k] * row[k];
-          const ang = m * phiArr[k];
-          re += wv * Math.cos(ang);
-          im -= wv * Math.sin(ang);
+          const v = row[k];
+          re += wRe[rowOff + k] * v;
+          im += wIm[rowOff + k] * v;
         }
         outRe[m] = re;
         outIm[m] = im;
@@ -546,11 +579,10 @@ function fillVectorBasisColumn(m, lmax, x, sinTheta, seedLogM, aCoeff, bCoeff, c
 
 export function resolveSpectrumLmax(ntheta, nphi, quad, requestedLmax = 0) {
   const nyquistPhi = Math.floor((nphi - 1) / 2);
-  const maxSafe = Math.max(0, Math.min(ntheta - 1, nyquistPhi));
-  const auto = Math.max(0, Math.min(quad.exactLmax, nyquistPhi));
+  const maxExact = Math.max(0, Math.min(quad.exactLmax, nyquistPhi));
   const req = Math.round(Number(requestedLmax) || 0);
-  if (req <= 0) return auto;
-  return Math.max(1, Math.min(req, maxSafe));
+  if (req <= 0) return maxExact;
+  return Math.max(1, Math.min(req, maxExact));
 }
 
 // Core multi-shell spherical harmonic analyzer. Evaluates associated Legendre functions
@@ -760,9 +792,11 @@ function computeShellsSpectrum({
   const RlLowes = new Float64Array(lCount);
   let spectralSumL = 0;
   let symTotal = 0;
+  let asymTotal = 0;
   for (let l = 0; l < lCount; l++) {
     spectralSumL += Pl[l];
     symTotal += PlSym[l];
+    asymTotal += PlAsym[l];
     RlLowes[l] = ((2 * l + 1) / (l + 1)) * Pl[l];
   }
   let spectralSumM = 0;
@@ -770,8 +804,12 @@ function computeShellsSpectrum({
 
   const parsevalRatioL = spatialMeanSq > 0 ? spectralSumL / spatialMeanSq : 1;
   const parsevalRatioM = spatialMeanSq > 0 ? spectralSumM / spatialMeanSq : 1;
-  const zonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
+  // Full-field m=0 fraction agrees with P(m=0)/<f^2> regardless of manual lmax truncation.
+  const zonalFraction = spectralSumM > 0 ? Pm[0] / spectralSumM : 0;
+  const retainedZonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
   const symFraction = spectralSumL > 0 ? symTotal / spectralSumL : 0;
+  const asymFraction = spectralSumL > 0 ? asymTotal / spectralSumL : 0;
+  const approximate = !azPlan.uniform || quad.kind === "cell-cos-theta";
 
   return {
     spectrum: true,
@@ -781,6 +819,7 @@ function computeShellsSpectrum({
     shtMmax,
     quadrature: quad.kind,
     phiUniform: azPlan.uniform,
+    approximate,
     ntheta,
     nphi,
     Pl,
@@ -794,7 +833,9 @@ function computeShellsSpectrum({
     parsevalRatioL,
     parsevalRatioM,
     zonalFraction,
+    retainedZonalFraction,
     symFraction,
+    asymFraction,
     radialMeanSq,
     radialPl,
     radialPm,
@@ -1173,11 +1214,13 @@ function computeVectorShellsSpectrum({
   let polTotal = 0;
   let torTotal = 0;
   let symTotal = 0;
+  let asymTotal = 0;
   for (let l = 0; l < lCount; l++) {
     spectralSumL += Pl[l];
     polTotal += PlPol[l];
     torTotal += PlTor[l];
     symTotal += PlSym[l];
+    asymTotal += PlAsym[l];
     RlLowes[l] = 2 * Pl[l];
   }
   let spectralSumM = 0;
@@ -1187,8 +1230,12 @@ function computeVectorShellsSpectrum({
   const parsevalRatioM = spatialMeanSq > 0 ? spectralSumM / spatialMeanSq : 1;
   const poloidalFraction = spectralSumL > 0 ? polTotal / spectralSumL : 0;
   const toroidalFraction = spectralSumL > 0 ? torTotal / spectralSumL : 0;
-  const zonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
+  // Full-field m=0 fraction agrees with E(m=0)/E_total regardless of manual lmax truncation.
+  const zonalFraction = spectralSumM > 0 ? Pm[0] / spectralSumM : 0;
+  const retainedZonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
   const symFraction = spectralSumL > 0 ? symTotal / spectralSumL : 0;
+  const asymFraction = spectralSumL > 0 ? asymTotal / spectralSumL : 0;
+  const approximate = !azPlan.uniform || quad.kind === "cell-cos-theta";
 
   return {
     spectrum: true,
@@ -1199,6 +1246,7 @@ function computeVectorShellsSpectrum({
     shtMmax,
     quadrature: quad.kind,
     phiUniform: azPlan.uniform,
+    approximate,
     ntheta,
     nphi,
     Pl,
@@ -1220,7 +1268,9 @@ function computeVectorShellsSpectrum({
     poloidalFraction,
     toroidalFraction,
     zonalFraction,
+    retainedZonalFraction,
     symFraction,
+    asymFraction,
     radialMeanSq,
     radialPl,
     radialPm,
@@ -1252,8 +1302,16 @@ function selectVolumeRadialShells(metadata, coords, rMin, rMax) {
     throw new Error("No radial shells fall inside the requested radial range.");
   }
   const radii = Float64Array.from(shellRadii);
-  const { weights: rWeights } = radialVolumeWeights(radii);
-  return { shellIndices, radii, rWeights };
+  const { weights: rWeights, totalVolumeFactor } = radialVolumeWeights(radii);
+  return { shellIndices, radii, rWeights, totalVolumeFactor };
+}
+
+function annotateCutoffMetadata(result, nt, np, quad, requestedLmax) {
+  const maxExactLmax = Math.max(0, Math.min(quad.exactLmax, Math.floor((np - 1) / 2)));
+  const req = Math.round(Number(requestedLmax) || 0);
+  result.maxExactLmax = maxExactLmax;
+  result.lmaxCapped = req > 0 && req > maxExactLmax;
+  return result;
 }
 
 export function computeSurfaceSpectrum({ values, theta, phi, ntheta, nphi, lmax = 0 }, report = () => {}) {
@@ -1280,7 +1338,7 @@ export function computeSurfaceSpectrum({ values, theta, phi, ntheta, nphi, lmax 
     includeRadialMaps: false,
   }, report);
   result.scope = "surface";
-  return result;
+  return annotateCutoffMetadata(result, nt, np, quad, lmax);
 }
 
 export function computeVolumeSpectrum({
@@ -1298,7 +1356,7 @@ export function computeVolumeSpectrum({
     throw new Error("Volume dimensions do not match the field.");
   }
 
-  const { shellIndices, radii, rWeights } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
+  const { shellIndices, radii, rWeights, totalVolumeFactor } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
   const quad = detectLatitudeQuadrature(coords?.theta ?? null, ntheta);
   const azPlan = createAzimuthalPlan(coords?.phi ?? null, nphi);
   const resolvedLmax = resolveSpectrumLmax(ntheta, nphi, quad, lmax);
@@ -1319,7 +1377,8 @@ export function computeVolumeSpectrum({
   result.radii = radii;
   result.rOuter = Number(metadata.r_outer) || radii[radii.length - 1] || 1;
   result.shellCount = shellIndices.length;
-  return result;
+  result.totalVolumeFactor = totalVolumeFactor;
+  return annotateCutoffMetadata(result, ntheta, nphi, quad, lmax);
 }
 
 export function computeVectorSurfaceSpectrum({
@@ -1352,7 +1411,7 @@ export function computeVectorSurfaceSpectrum({
     energyKind,
   }, report);
   result.scope = "surface";
-  return result;
+  return annotateCutoffMetadata(result, nt, np, quad, lmax);
 }
 
 export function computeVectorVolumeSpectrum({
@@ -1373,7 +1432,7 @@ export function computeVectorVolumeSpectrum({
     }
   }
 
-  const { shellIndices, radii, rWeights } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
+  const { shellIndices, radii, rWeights, totalVolumeFactor } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
   const quad = detectLatitudeQuadrature(coords?.theta ?? null, ntheta);
   const azPlan = createAzimuthalPlan(coords?.phi ?? null, nphi);
   const resolvedLmax = resolveSpectrumLmax(ntheta, nphi, quad, lmax);
@@ -1397,7 +1456,8 @@ export function computeVectorVolumeSpectrum({
   result.radii = radii;
   result.rOuter = Number(metadata.r_outer) || radii[radii.length - 1] || 1;
   result.shellCount = shellIndices.length;
-  return result;
+  result.totalVolumeFactor = totalVolumeFactor;
+  return annotateCutoffMetadata(result, ntheta, nphi, quad, lmax);
 }
 
 export function spectrumToCsv(primary, options = {}) {
@@ -1408,57 +1468,74 @@ export function spectrumToCsv(primary, options = {}) {
 
   const lines = [];
   if (mode === "depth-degree" && primary.radialPl && primary.radii) {
-    const rOuter = primary.rOuter || 1;
-    const cols = ["r_over_ro"];
-    for (let l = 0; l <= primary.lmax; l++) cols.push(`l_${l}`);
+    const hasSecondaryMap = Boolean(secondary?.radialPl && secondary?.radii);
+    const maxL = Math.max(primary.lmax, hasSecondaryMap ? secondary.lmax : 0);
+    const cols = hasSecondaryMap ? ["field", "r_over_ro"] : ["r_over_ro"];
+    for (let l = 0; l <= maxL; l++) cols.push(`l_${l}`);
     lines.push(cols.join(","));
-    const lCount = primary.lmax + 1;
-    for (let s = 0; s < primary.radii.length; s++) {
-      const row = [(primary.radii[s] / rOuter).toPrecision(8)];
-      for (let l = 0; l < lCount; l++) row.push(primary.radialPl[s * lCount + l].toExponential(8));
-      lines.push(row.join(","));
-    }
+    const appendDepthRows = (spec, lbl) => {
+      const rOuter = spec.rOuter || 1;
+      const lCount = spec.lmax + 1;
+      for (let s = 0; s < spec.radii.length; s++) {
+        const row = hasSecondaryMap ? [lbl, (spec.radii[s] / rOuter).toPrecision(8)] : [(spec.radii[s] / rOuter).toPrecision(8)];
+        for (let l = 0; l <= maxL; l++) {
+          row.push(l < lCount ? spec.radialPl[s * lCount + l].toExponential(8) : "");
+        }
+        lines.push(row.join(","));
+      }
+    };
+    appendDepthRows(primary, label1);
+    if (hasSecondaryMap) appendDepthRows(secondary, label2);
     return lines.join("\n") + "\n";
   }
 
   if (mode === "depth-order" && primary.radialPm && primary.radii) {
-    const rOuter = primary.rOuter || 1;
-    const cols = ["r_over_ro"];
-    for (let m = 0; m <= primary.mmax; m++) cols.push(`m_${m}`);
+    const hasSecondaryMap = Boolean(secondary?.radialPm && secondary?.radii);
+    const maxM = Math.max(primary.mmax, hasSecondaryMap ? secondary.mmax : 0);
+    const cols = hasSecondaryMap ? ["field", "r_over_ro"] : ["r_over_ro"];
+    for (let m = 0; m <= maxM; m++) cols.push(`m_${m}`);
     lines.push(cols.join(","));
-    const mCount = primary.mmax + 1;
-    for (let s = 0; s < primary.radii.length; s++) {
-      const row = [(primary.radii[s] / rOuter).toPrecision(8)];
-      for (let m = 0; m < mCount; m++) row.push(primary.radialPm[s * mCount + m].toExponential(8));
-      lines.push(row.join(","));
-    }
+    const appendDepthRows = (spec, lbl) => {
+      const rOuter = spec.rOuter || 1;
+      const mCount = spec.mmax + 1;
+      for (let s = 0; s < spec.radii.length; s++) {
+        const row = hasSecondaryMap ? [lbl, (spec.radii[s] / rOuter).toPrecision(8)] : [(spec.radii[s] / rOuter).toPrecision(8)];
+        for (let m = 0; m <= maxM; m++) {
+          row.push(m < mCount ? spec.radialPm[s * mCount + m].toExponential(8) : "");
+        }
+        lines.push(row.join(","));
+      }
+    };
+    appendDepthRows(primary, label1);
+    if (hasSecondaryMap) appendDepthRows(secondary, label2);
     return lines.join("\n") + "\n";
   }
 
+  const orderColsFor = (spec, lbl) => (spec.vector
+    ? [`E_m(${lbl})`, `E_m_pol(${lbl})`, `E_m_tor(${lbl})`, `E_m_sym(${lbl})`, `E_m_asym(${lbl})`]
+    : [`P_m(${lbl})`]);
+  const orderValsFor = (spec, m) => {
+    if (spec.vector) {
+      const shtLimit = spec.shtMmax ?? spec.lmax;
+      return [
+        m <= spec.mmax ? spec.Pm[m].toExponential(8) : "",
+        m <= shtLimit && spec.PmPol ? spec.PmPol[m].toExponential(8) : "",
+        m <= shtLimit && spec.PmTor ? spec.PmTor[m].toExponential(8) : "",
+        m <= shtLimit && spec.PmSym ? spec.PmSym[m].toExponential(8) : "",
+        m <= shtLimit && spec.PmAsym ? spec.PmAsym[m].toExponential(8) : "",
+      ];
+    }
+    return [m <= spec.mmax ? spec.Pm[m].toExponential(8) : ""];
+  };
+
   if (mode === "order" || mode === "pol-tor-m") {
-    const colsFor = (spec, lbl) => (spec.vector
-      ? [`E_m(${lbl})`, `E_m_pol(${lbl})`, `E_m_tor(${lbl})`, `E_m_sym(${lbl})`, `E_m_asym(${lbl})`]
-      : [`P_m(${lbl})`]);
-    const valsFor = (spec, m) => {
-      if (spec.vector) {
-        const shtLimit = spec.shtMmax ?? spec.lmax;
-        return [
-          m <= spec.mmax ? spec.Pm[m].toExponential(8) : "",
-          m <= shtLimit && spec.PmPol ? spec.PmPol[m].toExponential(8) : "",
-          m <= shtLimit && spec.PmTor ? spec.PmTor[m].toExponential(8) : "",
-          m <= shtLimit && spec.PmSym ? spec.PmSym[m].toExponential(8) : "",
-          m <= shtLimit && spec.PmAsym ? spec.PmAsym[m].toExponential(8) : "",
-        ];
-      }
-      return [m <= spec.mmax ? spec.Pm[m].toExponential(8) : ""];
-    };
-    const header = ["m", ...colsFor(primary, label1)];
-    if (secondary) header.push(...colsFor(secondary, label2));
+    const header = ["m", ...orderColsFor(primary, label1)];
+    if (secondary) header.push(...orderColsFor(secondary, label2));
     lines.push(header.join(","));
     const maxM = Math.max(primary.mmax, secondary ? secondary.mmax : 0);
     for (let m = 0; m <= maxM; m++) {
-      const row = [String(m), ...valsFor(primary, m)];
-      if (secondary) row.push(...valsFor(secondary, m));
+      const row = [String(m), ...orderValsFor(primary, m)];
+      if (secondary) row.push(...orderValsFor(secondary, m));
       lines.push(row.join(","));
     }
     return lines.join("\n") + "\n";
@@ -1484,6 +1561,25 @@ export function spectrumToCsv(primary, options = {}) {
       l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "",
     ];
   };
+
+  if (mode === "both") {
+    const header = ["l", ...degreeColsFor(primary, label1)];
+    if (secondary) header.push(...degreeColsFor(secondary, label2));
+    header.push("m", ...orderColsFor(primary, label1));
+    if (secondary) header.push(...orderColsFor(secondary, label2));
+    lines.push(header.join(","));
+    const maxL = Math.max(primary.lmax, secondary ? secondary.lmax : 0);
+    const maxM = Math.max(primary.mmax, secondary ? secondary.mmax : 0);
+    const rows = Math.max(maxL, maxM);
+    for (let k = 0; k <= rows; k++) {
+      const row = [k <= maxL ? String(k) : "", ...degreeValsFor(primary, k)];
+      if (secondary) row.push(...degreeValsFor(secondary, k));
+      row.push(k <= maxM ? String(k) : "", ...orderValsFor(primary, k));
+      if (secondary) row.push(...orderValsFor(secondary, k));
+      lines.push(row.join(","));
+    }
+    return lines.join("\n") + "\n";
+  }
 
   const header = ["l", ...degreeColsFor(primary, label1)];
   if (secondary) header.push(...degreeColsFor(secondary, label2));

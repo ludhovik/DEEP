@@ -12,7 +12,7 @@ import { createMobileLayout } from "./mobile-layout.js";
 import * as THREE from "three";
 import { createSimulationTimeOverlay, simulationTimeLabel, TIME_BOX_POSITIONS } from "./simulation-time.js";
 import { createMollweideOverlay, sampleRadialSurface, surfaceRange as mollweideRange } from "./mollweide.js";
-import { createSpectrumOverlay, createSpectrumState } from "./spectrum-overlay.js";
+import { createSpectrumOverlay, createSpectrumState, isLowesApplicable } from "./spectrum-overlay.js";
 import { createOverlayFloater, OVERLAY_POSITION_OPTIONS } from "./overlay-floater.js";
 import { LongitudeAverageCache, longitudeDisplayField,
   volumeDisplayValue, longitudeFieldLabel } from "./longitude-average.js";
@@ -3757,6 +3757,18 @@ function assertVisibleFrameFields(frameNumber) {
       const source = calculator ? ` (${params[`phiAvg${calculator[1]}Field`]})` : "";
       return `${label}: ${value}${source}`;
     });
+  if (typeof spectrumState !== "undefined" && spectrumState.show) {
+    const specAvailable = Object.values(getSpectrumFieldOptions());
+    for (const [label, value] of [
+      ["Spectrum", spectrumState.field],
+      ["Spectrum compare", spectrumState.compareField],
+    ]) {
+      if (!value || specAvailable.includes(value)) continue;
+      const calculator = /^PHI:([1-4])$/.exec(value);
+      const source = calculator ? ` (${params[`phiAvg${calculator[1]}Field`]})` : "";
+      missing.push(`${label}: ${value}${source}`);
+    }
+  }
   if (missing.length) throw new Error(`Frame ${frameNumber} is missing selected fields: ${missing.join("; ")}. `
     + "The previous frame and field selections were kept. Choose an available field or hide the affected layer.");
 }
@@ -6531,22 +6543,44 @@ function getSpectrumFieldOptions() {
   return Object.fromEntries(entries);
 }
 
-async function computeSingleFieldSpectrum(fieldName, context) {
+function snapshotSpectrumRequest() {
+  const rawRadius = Number(spectrumState.radiusRo);
+  const rawLo = Number(spectrumState.rMinRo);
+  const rawHi = Number(spectrumState.rMaxRo);
+  const lo = Number.isFinite(rawLo) ? rawLo : 0;
+  const hi = Number.isFinite(rawHi) ? rawHi : 1;
+  return {
+    field: spectrumState.field,
+    compareField: spectrumState.compareField,
+    scope: spectrumState.scope,
+    radiusRo: Number.isFinite(rawRadius) ? rawRadius : 1,
+    rLoFrac: Math.min(lo, hi),
+    rHiFrac: Math.max(lo, hi),
+    maxDegree: Math.max(0, Math.round(Number(spectrumState.maxDegree) || 0)),
+    plotMode: spectrumState.plotMode,
+    normalization: spectrumState.normalization,
+    scale: spectrumState.scale,
+    excludeZero: Boolean(spectrumState.excludeZero),
+  };
+}
+
+async function computeSingleFieldSpectrum(fieldName, context, request = snapshotSpectrumRequest()) {
   const settings = context.params;
-  const reqLmax = Math.max(0, Math.round(Number(spectrumState.maxDegree) || 0));
-  const rLoFrac = Math.min(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
-  const rHiFrac = Math.max(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
+  const reqLmax = request.maxDegree;
+  const rLoFrac = request.rLoFrac;
+  const rHiFrac = request.rHiFrac;
+  const reqRadiusRo = request.radiusRo;
 
   const vecSpec = parseVectorEnergyField(fieldName);
   if (vecSpec) {
     const ref = resolveFieldSource(vecSpec.components[0], settings);
     const rOuter = Number(ref.meta.r_outer) || 1;
-    const scope = spectrumState.scope;
+    const scope = request.scope;
     const cacheKey = JSON.stringify([
       "VEC", ref.basePath, vecSpec.kind, vecSpec.rawComponents,
       vecSpec.rawComponents.map(n => ref.meta.field_domains?.[n] || null),
       ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
-      scope, scope === "surface" ? roundedCacheNumber(spectrumState.radiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)],
+      scope, scope === "surface" ? roundedCacheNumber(reqRadiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)],
       reqLmax, settings.magneticVolumeDomain,
     ]);
     const cached = spectrumCache.get(cacheKey);
@@ -6569,13 +6603,12 @@ async function computeSingleFieldSpectrum(fieldName, context) {
       rMax: Math.min(...domains.map(d => d.rMax)),
     };
     if (domain.rMin > domain.rMax) {
-      domain.rMin = domains[0].rMin;
-      domain.rMax = domains[0].rMax;
+      throw new Error(`Vector components for ${vecSpec.label} have no overlapping radial domain.`);
     }
 
     let result, scopeLabel;
     if (scope === "surface") {
-      const targetR = spectrumState.radiusRo * rOuter;
+      const targetR = reqRadiusRo * rOuter;
       const sampleR = sampleRadialSurface(vrVol, ref.coords, targetR, domain.rMin, domain.rMax);
       const sampleT = sampleRadialSurface(vtVol, ref.coords, targetR, domain.rMin, domain.rMax);
       const sampleP = sampleRadialSurface(vpVol, ref.coords, targetR, domain.rMin, domain.rMax);
@@ -6592,9 +6625,15 @@ async function computeSingleFieldSpectrum(fieldName, context) {
       }, `Computing ${vecSpec.label} spectrum`);
       scopeLabel = `r/r_o = ${Number((sampleR.radius / rOuter).toPrecision(4))}${sampleR.clamped ? " (clamped)" : ""}`;
     } else {
-      let rMin = Math.max(domain.rMin, rLoFrac * rOuter);
-      let rMax = Math.min(domain.rMax, rHiFrac * rOuter);
-      if (rMin > rMax) { rMin = domain.rMin; rMax = domain.rMax; }
+      const rMin = Math.max(domain.rMin, rLoFrac * rOuter);
+      const rMax = Math.min(domain.rMax, rHiFrac * rOuter);
+      const tol = 1e-9 * Math.max(1, Math.abs(rOuter));
+      if (rMin > rMax + tol) {
+        throw new Error(
+          `No radial shells for ${vecSpec.label} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
+          + `(field domain is [${(domain.rMin / rOuter).toFixed(2)}, ${(domain.rMax / rOuter).toFixed(2)}]).`
+        );
+      }
       result = await runGeometryJob("vector-volume-spectrum", {
         vr: vrVol,
         vt: vtVol,
@@ -6609,10 +6648,10 @@ async function computeSingleFieldSpectrum(fieldName, context) {
         lmax: reqLmax,
         includeRadialMaps: true,
         energyKind: vecSpec.kind,
-      }, `Computing ${vecSpec.label} volume spectrum`);
+      }, `Computing ${vecSpec.label} volume mean spectrum`);
       const r0 = result.radii?.[0] ?? rMin;
       const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
-      scopeLabel = `volume r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
+      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
     }
 
     let unitText = "";
@@ -6625,7 +6664,13 @@ async function computeSingleFieldSpectrum(fieldName, context) {
         return "";
       });
     }
-    const entry = { result, label: vecSpec.label, unit: unitText, scopeLabel };
+    const entry = {
+      result,
+      label: vecSpec.label,
+      unit: unitText,
+      scopeLabel,
+      lowesValid: isLowesApplicable(result, vecSpec.kind),
+    };
     if (spectrumCache.size >= 16) {
       const oldest = spectrumCache.keys().next().value;
       spectrumCache.delete(oldest);
@@ -6639,13 +6684,13 @@ async function computeSingleFieldSpectrum(fieldName, context) {
   const phiCalc = phiCalculation(fieldName, settings);
   const surfaceInfo = isPhi ? null : ref.meta.surface_fields?.[ref.rawName];
   const rOuter = Number(ref.meta.r_outer) || 1;
-  const scope = surfaceInfo ? "surface" : spectrumState.scope;
+  const scope = surfaceInfo ? "surface" : request.scope;
 
   const cacheKey = JSON.stringify([
     ref.basePath, ref.rawName, phiCalc, surfaceInfo || null,
     ref.meta.field_domains?.[ref.rawName] || null,
     ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
-    scope, scope === "surface" ? roundedCacheNumber(spectrumState.radiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)],
+    scope, surfaceInfo ? "stored" : (scope === "surface" ? roundedCacheNumber(reqRadiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)]),
     reqLmax, settings.magneticVolumeDomain,
   ]);
   const cached = spectrumCache.get(cacheKey);
@@ -6676,7 +6721,7 @@ async function computeSingleFieldSpectrum(fieldName, context) {
       settings.magneticVolumeDomain
     );
     if (scope === "surface") {
-      const sample = sampleRadialSurface(volume, ref.coords, spectrumState.radiusRo * rOuter, domain.rMin, domain.rMax);
+      const sample = sampleRadialSurface(volume, ref.coords, reqRadiusRo * rOuter, domain.rMin, domain.rMax);
       result = await runGeometryJob("surface-spectrum", {
         values: sample.surface,
         theta: ref.coords.theta,
@@ -6687,9 +6732,15 @@ async function computeSingleFieldSpectrum(fieldName, context) {
       }, `Computing spectrum: ${fieldLabel}`);
       scopeLabel = `r/r_o = ${Number((sample.radius / rOuter).toPrecision(4))}${sample.clamped ? " (clamped)" : ""}`;
     } else {
-      let rMin = Math.max(domain.rMin, rLoFrac * rOuter);
-      let rMax = Math.min(domain.rMax, rHiFrac * rOuter);
-      if (rMin > rMax) { rMin = domain.rMin; rMax = domain.rMax; }
+      const rMin = Math.max(domain.rMin, rLoFrac * rOuter);
+      const rMax = Math.min(domain.rMax, rHiFrac * rOuter);
+      const tol = 1e-9 * Math.max(1, Math.abs(rOuter));
+      if (rMin > rMax + tol) {
+        throw new Error(
+          `No radial shells for ${fieldLabel} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
+          + `(field domain is [${(domain.rMin / rOuter).toFixed(2)}, ${(domain.rMax / rOuter).toFixed(2)}]).`
+        );
+      }
       const workerField = volume?.mode
         ? (volume.mode === "mean"
           ? { mean: volume.mean, mode: volume.mode, nphi: volume.nphi }
@@ -6706,17 +6757,23 @@ async function computeSingleFieldSpectrum(fieldName, context) {
         rMax,
         lmax: reqLmax,
         includeRadialMaps: true,
-      }, `Computing volume spectrum: ${fieldLabel}`);
+      }, `Computing volume mean spectrum: ${fieldLabel}`);
       const r0 = result.radii?.[0] ?? rMin;
       const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
-      scopeLabel = `volume r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
+      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
     }
   }
 
   const unitText = typeof resolveFieldUnit === "function"
     ? withCapturedRenderContext(context, () => resolveFieldUnit(fieldLabel, fieldName))
     : "";
-  const entry = { result, label: fieldLabel, unit: unitText, scopeLabel };
+  const entry = {
+    result,
+    label: fieldLabel,
+    unit: unitText,
+    scopeLabel,
+    lowesValid: isLowesApplicable(result, ref.rawName),
+  };
   if (spectrumCache.size >= 16) {
     const oldest = spectrumCache.keys().next().value;
     spectrumCache.delete(oldest);
@@ -6737,20 +6794,29 @@ async function rebuildSpectrum() {
     spectrumOverlay.update({ errorMessage: "No displayable fields in this dataset." });
     return;
   }
-  if (!available.includes(spectrumState.field)) spectrumState.field = available[0];
-  if (spectrumState.compareField && !available.includes(spectrumState.compareField)) {
-    spectrumState.compareField = "";
+  const req = snapshotSpectrumRequest();
+  if (!available.includes(req.field)) {
+    spectrumOverlay.update({
+      errorMessage: `Selected field "${req.field}" is unavailable in this frame or dataset.`,
+    });
+    return;
+  }
+  if (req.compareField && !available.includes(req.compareField)) {
+    spectrumOverlay.update({
+      errorMessage: `Comparison field "${req.compareField}" is unavailable in this frame or dataset.`,
+    });
+    return;
   }
 
   const context = captureRenderContext();
   spectrumOverlay.update({
-    loadingMessage: `Computing ${spectrumState.scope === "volume" ? "volume " : ""}spectrum…`,
+    loadingMessage: `Computing ${req.scope === "volume" ? "volume mean " : ""}spectrum…`,
   });
   try {
-    const primary = await computeSingleFieldSpectrum(spectrumState.field, context);
+    const primary = await computeSingleFieldSpectrum(req.field, context, req);
     if (myVersion !== spectrumRequestVersion || !spectrumState.show) return;
-    const secondary = spectrumState.compareField
-      ? await computeSingleFieldSpectrum(spectrumState.compareField, context)
+    const secondary = req.compareField
+      ? await computeSingleFieldSpectrum(req.compareField, context, req)
       : null;
     if (myVersion !== spectrumRequestVersion || !spectrumState.show) return;
     spectrumOverlay.update({
@@ -6762,10 +6828,12 @@ async function rebuildSpectrum() {
       unit2: secondary?.unit || "",
       scopeLabel1: primary.scopeLabel,
       scopeLabel2: secondary?.scopeLabel || "",
-      plotMode: spectrumState.plotMode,
-      normalization: spectrumState.normalization,
-      scale: spectrumState.scale,
-      excludeZero: spectrumState.excludeZero,
+      lowesValid1: primary.lowesValid,
+      lowesValid2: secondary ? secondary.lowesValid : true,
+      plotMode: req.plotMode,
+      normalization: req.normalization,
+      scale: req.scale,
+      excludeZero: req.excludeZero,
     });
   } catch (err) {
     if (err?.name === "AbortError" || myVersion !== spectrumRequestVersion) return;
@@ -6801,7 +6869,7 @@ function buildSpectrumControls(gui) {
     });
   const scopeCtrl = folder.add(spectrumState, "scope", {
     "Surface / radial r/r_o": "surface",
-    "Volume-integrated (r² dr)": "volume",
+    "Volume mean (r²-weighted)": "volume",
   }).name("Region").onChange(() => {
     syncControls();
     if (spectrumState.show) refresh();
@@ -6837,7 +6905,7 @@ function buildSpectrumControls(gui) {
     "Power P / Energy E": "power",
     "RMS amplitude √P / √(2E)": "rms",
     "Normalized fraction": "fraction",
-    "Mauersberger–Lowes R(ℓ)": "lowes",
+    "Mauersberger–Lowes R(ℓ) (surface B_r / ME)": "lowes",
   }).name("Normalization").onChange(() => { if (spectrumState.show) refresh(); });
   folder.add(spectrumState, "scale", {
     "Log–log": "log-log",
@@ -6861,13 +6929,17 @@ function buildSpectrumControls(gui) {
     const valid = Object.values(getSpectrumFieldOptions());
     if (valid.length && !valid.includes(spectrumState.field)) {
       const m = /^PHI:([1-4])$/.exec(String(spectrumState.field || ""));
-      const src = m ? params[`phiAvg${m[1]}Field`] : null;
-      spectrumState.field = src && valid.includes(src) ? src : valid[0];
-      fieldCtrl.updateDisplay();
+      if (m) {
+        const src = params[`phiAvg${m[1]}Field`];
+        spectrumState.field = src && valid.includes(src) ? src : valid[0];
+        fieldCtrl.updateDisplay();
+      }
     }
     if (spectrumState.compareField && !valid.includes(spectrumState.compareField)) {
-      spectrumState.compareField = "";
-      compareCtrl.updateDisplay();
+      if (/^PHI:([1-4])$/.test(String(spectrumState.compareField || ""))) {
+        spectrumState.compareField = "";
+        compareCtrl.updateDisplay();
+      }
     }
     const storedOnly = isStoredSurfaceField(spectrumState.field)
       && (!spectrumState.compareField || isStoredSurfaceField(spectrumState.compareField));
@@ -7847,8 +7919,46 @@ function applyViewStateParams(snapshot) {
           && !Object.prototype.hasOwnProperty.call(snap.params, key)) params[key] = DEFAULT_VIEW_PARAMS[key];
     }
   }
+  // Calculator definitions must be restored before validating derived selections,
+  // regardless of the JSON property order in a saved or partial view.
+  if (snapshot.params && snapshot.version && !("phiAvgCount" in snap.params)) params.phiAvgCount = 0;
+  const failedPhiSlots = new Set();
+  if (Object.prototype.hasOwnProperty.call(snap.params, "phiAvgCount")) {
+    applySnapshotParam("phiAvgCount", snap.params.phiAvgCount);
+  }
+  for (let i = 1; i <= 4; i++) {
+    const fKey = `phiAvg${i}Field`;
+    if (Object.prototype.hasOwnProperty.call(snap.params, fKey)) {
+      if (!applySnapshotParam(fKey, snap.params[fKey])) failedPhiSlots.add(i);
+    }
+  }
+  for (let i = 1; i <= 4; i++) {
+    const mKey = `phiAvg${i}Mode`;
+    if (Object.prototype.hasOwnProperty.call(snap.params, mKey)) {
+      if (failedPhiSlots.has(i) || !applySnapshotParam(mKey, snap.params[mKey])) failedPhiSlots.add(i);
+    }
+  }
+
+  const skippedFields = [];
+  const appliedKeys = new Set();
+  for (const [key, value] of Object.entries(snap.params || {})) {
+    if (key.startsWith("phiAvg")) {
+      const phiField = /^phiAvg([1-4])Field$/.exec(key);
+      if (phiField && failedPhiSlots.has(Number(phiField[1]))) skippedFields.push(String(value));
+      continue;
+    }
+    const depPhi = key.endsWith("Field") ? /^PHI:([1-4])$/.exec(String(value || "")) : null;
+    if (depPhi && failedPhiSlots.has(Number(depPhi[1]))) {
+      skippedFields.push(String(value));
+      continue;
+    }
+    const applied = applySnapshotParam(key, value);
+    if (applied) appliedKeys.add(key);
+    else if (key.endsWith("Field")) skippedFields.push(String(value));
+  }
+
   // View codes created before split meridians used one field/scale per plane.
-  // Mirror those settings to the new left (-s) half when the new keys are absent.
+  // Mirror validated settings to the left (-s) half when the left keys are absent.
   for (const prefix of ["meridian", "meridian2"]) {
     const leftPrefix = `${prefix}Left`;
     const independentKey = `${prefix}IndependentSides`;
@@ -7868,22 +7978,11 @@ function applyViewStateParams(snapshot) {
     for (const suffix of ["Field", "Scale", "Min", "Max", "Colormap", "Opacity"]) {
       const oldKey = `${prefix}${suffix}`;
       const newKey = `${leftPrefix}${suffix}`;
-      if (Object.prototype.hasOwnProperty.call(snap.params, oldKey)
+      if (appliedKeys.has(oldKey)
         && !Object.prototype.hasOwnProperty.call(snap.params, newKey)) {
-        params[newKey] = snap.params[oldKey];
+        applySnapshotParam(newKey, snap.params[oldKey]);
       }
     }
-  }
-  // Calculator definitions must be restored before validating derived selections,
-  // regardless of the JSON property order in a saved or partial view.
-  if (snapshot.params && snapshot.version && !("phiAvgCount" in snap.params)) params.phiAvgCount = 0;
-  for (const [key, value] of Object.entries(snap.params)) {
-    if (key.startsWith("phiAvg")) applySnapshotParam(key, value);
-  }
-  const skippedFields = [];
-  for (const [key, value] of Object.entries(snap.params || {})) {
-    const applied = applySnapshotParam(key, value);
-    if (!applied && key.endsWith("Field")) skippedFields.push(String(value));
   }
   refreshPhiAverageSelections();
   syncLinkedMeridianSide("meridian");
