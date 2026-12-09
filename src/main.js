@@ -6493,17 +6493,153 @@ async function buildMollweideImage(context, ref, stops, generation) {
 }
 
 // Experimental local spherical-spectrum analyzer (self-contained for easy removal).
+function parseVectorEnergyField(fieldName) {
+  const secondary = isSecondaryFieldName(fieldName);
+  const raw = secondary ? rawSecondaryFieldName(fieldName) : String(fieldName || "");
+  if (raw !== "VEC:KE" && raw !== "VEC:ME") return null;
+  const kind = raw === "VEC:KE" ? "KE" : "ME";
+  const prefix = secondary ? secondaryPrefix() : "";
+  const rawComponents = kind === "KE" ? ["ur", "ut", "up"] : ["Br", "Bt", "Bp"];
+  const components = rawComponents.map(name => `${prefix}${name}`);
+  return {
+    kind,
+    secondary,
+    magnetic: kind === "ME",
+    rawComponents,
+    components,
+    label: secondary ? `${prefix}${kind}` : kind,
+  };
+}
+
+function getSpectrumFieldOptions() {
+  const entries = [];
+  const hasAll = (metaObj, names) => Boolean(metaObj?.fields && names.every(n => Boolean(metaObj.fields[n])));
+  if (hasAll(metadata, ["ur", "ut", "up"])) entries.push(["KE (½|u|²)", "VEC:KE"]);
+  if (hasAll(metadata, ["Br", "Bt", "Bp"])) entries.push(["ME (½|B|²)", "VEC:ME"]);
+  if (secondaryDataset?.metadata) {
+    const prefix = secondaryPrefix();
+    if (hasAll(secondaryDataset.metadata, ["ur", "ut", "up"])) {
+      entries.push([`${prefix}KE (½|u|²)`, `${prefix}VEC:KE`]);
+    }
+    if (hasAll(secondaryDataset.metadata, ["Br", "Bt", "Bp"])) {
+      entries.push([`${prefix}ME (½|B|²)`, `${prefix}VEC:ME`]);
+    }
+  }
+  for (const [label, value] of Object.entries(getMollweideFieldOptions())) {
+    entries.push([label, value]);
+  }
+  return Object.fromEntries(entries);
+}
+
 async function computeSingleFieldSpectrum(fieldName, context) {
   const settings = context.params;
+  const reqLmax = Math.max(0, Math.round(Number(spectrumState.maxDegree) || 0));
+  const rLoFrac = Math.min(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
+  const rHiFrac = Math.max(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
+
+  const vecSpec = parseVectorEnergyField(fieldName);
+  if (vecSpec) {
+    const ref = resolveFieldSource(vecSpec.components[0], settings);
+    const rOuter = Number(ref.meta.r_outer) || 1;
+    const scope = spectrumState.scope;
+    const cacheKey = JSON.stringify([
+      "VEC", ref.basePath, vecSpec.kind, vecSpec.rawComponents,
+      vecSpec.rawComponents.map(n => ref.meta.field_domains?.[n] || null),
+      ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
+      scope, scope === "surface" ? roundedCacheNumber(spectrumState.radiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)],
+      reqLmax, settings.magneticVolumeDomain,
+    ]);
+    const cached = spectrumCache.get(cacheKey);
+    if (cached) return cached;
+
+    const [vrVol, vtVol, vpVol] = await Promise.all(
+      vecSpec.components.map(comp => loadDisplayField(comp, context, { requireCurrentContext: false })),
+    );
+    const domains = [vrVol, vtVol, vpVol].map((vol, i) => fieldRadialDomain(
+      ref.meta,
+      ref.coords,
+      vol?.viewerDomain || {
+        ...ref.meta.field_domains?.[vecSpec.rawComponents[i]],
+        magnetic: vecSpec.magnetic,
+      },
+      settings.magneticVolumeDomain,
+    ));
+    const domain = {
+      rMin: Math.max(...domains.map(d => d.rMin)),
+      rMax: Math.min(...domains.map(d => d.rMax)),
+    };
+    if (domain.rMin > domain.rMax) {
+      domain.rMin = domains[0].rMin;
+      domain.rMax = domains[0].rMax;
+    }
+
+    let result, scopeLabel;
+    if (scope === "surface") {
+      const targetR = spectrumState.radiusRo * rOuter;
+      const sampleR = sampleRadialSurface(vrVol, ref.coords, targetR, domain.rMin, domain.rMax);
+      const sampleT = sampleRadialSurface(vtVol, ref.coords, targetR, domain.rMin, domain.rMax);
+      const sampleP = sampleRadialSurface(vpVol, ref.coords, targetR, domain.rMin, domain.rMax);
+      result = await runGeometryJob("vector-surface-spectrum", {
+        vr: sampleR.surface,
+        vt: sampleT.surface,
+        vp: sampleP.surface,
+        theta: ref.coords.theta,
+        phi: ref.coords.phi,
+        ntheta: ref.meta.ntheta,
+        nphi: ref.meta.nphi,
+        lmax: reqLmax,
+        energyKind: vecSpec.kind,
+      }, `Computing ${vecSpec.label} spectrum`);
+      scopeLabel = `r/r_o = ${Number((sampleR.radius / rOuter).toPrecision(4))}${sampleR.clamped ? " (clamped)" : ""}`;
+    } else {
+      let rMin = Math.max(domain.rMin, rLoFrac * rOuter);
+      let rMax = Math.min(domain.rMax, rHiFrac * rOuter);
+      if (rMin > rMax) { rMin = domain.rMin; rMax = domain.rMax; }
+      result = await runGeometryJob("vector-volume-spectrum", {
+        vr: vrVol,
+        vt: vtVol,
+        vp: vpVol,
+        metadata: {
+          nr: ref.meta.nr, ntheta: ref.meta.ntheta, nphi: ref.meta.nphi,
+          r_inner: ref.meta.r_inner, r_outer: ref.meta.r_outer,
+        },
+        coords: ref.coords,
+        rMin,
+        rMax,
+        lmax: reqLmax,
+        includeRadialMaps: true,
+        energyKind: vecSpec.kind,
+      }, `Computing ${vecSpec.label} volume spectrum`);
+      const r0 = result.radii?.[0] ?? rMin;
+      const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
+      scopeLabel = `volume r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
+    }
+
+    let unitText = "";
+    if (typeof resolveFieldUnit === "function") {
+      unitText = withCapturedRenderContext(context, () => {
+        for (const comp of vecSpec.components) {
+          const found = resolveFieldUnit(comp, comp);
+          if (found) return found;
+        }
+        return "";
+      });
+    }
+    const entry = { result, label: vecSpec.label, unit: unitText, scopeLabel };
+    if (spectrumCache.size >= 16) {
+      const oldest = spectrumCache.keys().next().value;
+      spectrumCache.delete(oldest);
+    }
+    spectrumCache.set(cacheKey, entry);
+    return entry;
+  }
+
   const isPhi = /^PHI:([1-4])$/.test(String(fieldName || ""));
   const ref = resolveFieldSource(fieldName, settings);
   const phiCalc = phiCalculation(fieldName, settings);
   const surfaceInfo = isPhi ? null : ref.meta.surface_fields?.[ref.rawName];
   const rOuter = Number(ref.meta.r_outer) || 1;
   const scope = surfaceInfo ? "surface" : spectrumState.scope;
-  const reqLmax = Math.max(0, Math.round(Number(spectrumState.maxDegree) || 0));
-  const rLoFrac = Math.min(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
-  const rHiFrac = Math.max(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
 
   const cacheKey = JSON.stringify([
     ref.basePath, ref.rawName, phiCalc, surfaceInfo || null,
@@ -6596,7 +6732,7 @@ async function rebuildSpectrum() {
     return;
   }
   spectrumOverlay.setVisible(true);
-  const available = Object.values(getMollweideFieldOptions());
+  const available = Object.values(getSpectrumFieldOptions());
   if (!available.length) {
     spectrumOverlay.update({ errorMessage: "No displayable fields in this dataset." });
     return;
@@ -6639,9 +6775,9 @@ async function rebuildSpectrum() {
 }
 
 function buildSpectrumControls(gui) {
-  const available = Object.values(getMollweideFieldOptions());
+  const available = Object.values(getSpectrumFieldOptions());
   if (available.length > 0 && !available.includes(spectrumState.field)) {
-    spectrumState.field = chooseField(["Br", "Br_CMB_lmax13", "T", "C", "ur"], available);
+    spectrumState.field = chooseField(["Br", "Br_CMB_lmax13", "VEC:ME", "VEC:KE", "T", "C", "ur"], available);
   }
   if (spectrumState.compareField && !available.includes(spectrumState.compareField)) {
     spectrumState.compareField = "";
@@ -6654,11 +6790,11 @@ function buildSpectrumControls(gui) {
     if (spectrumState.show) refresh();
   });
 
-  const fieldCtrl = folder.add(spectrumState, "field", getMollweideFieldOptions()).name("Field").onChange(() => {
+  const fieldCtrl = folder.add(spectrumState, "field", getSpectrumFieldOptions()).name("Field").onChange(() => {
     syncControls();
     if (spectrumState.show) refresh();
   });
-  const compareCtrl = folder.add(spectrumState, "compareField", { None: "", ...getMollweideFieldOptions() })
+  const compareCtrl = folder.add(spectrumState, "compareField", { None: "", ...getSpectrumFieldOptions() })
     .name("Compare with").onChange(() => {
       syncControls();
       if (spectrumState.show) refresh();
@@ -6680,12 +6816,14 @@ function buildSpectrumControls(gui) {
     if (spectrumState.show) refresh();
   });
   const modeCtrl = folder.add(spectrumState, "plotMode", {
-    "Degree P(ℓ)": "degree",
-    "Order P(m)": "order",
-    "Both P(ℓ) & P(m)": "both",
+    "Degree P(ℓ) / E(ℓ)": "degree",
+    "Order P(m) / E(m)": "order",
+    "Both ℓ & m": "both",
+    "Poloidal / toroidal (ℓ)": "pol-tor",
+    "Poloidal / toroidal (m)": "pol-tor-m",
     "Symmetry split (sym / asym)": "symmetry",
-    "Depth × ℓ map P(r, ℓ)": "depth-degree",
-    "Depth × m map P(r, m)": "depth-order",
+    "Depth × ℓ map (r, ℓ)": "depth-degree",
+    "Depth × m map (r, m)": "depth-order",
   }).name("Plot").onChange(() => {
     if ((spectrumState.plotMode === "depth-degree" || spectrumState.plotMode === "depth-order")
       && spectrumState.scope !== "volume" && !isStoredSurfaceField(spectrumState.field)) {
@@ -6696,8 +6834,8 @@ function buildSpectrumControls(gui) {
     if (spectrumState.show) refresh();
   });
   folder.add(spectrumState, "normalization", {
-    "Mean square P": "power",
-    "RMS amplitude √P": "rms",
+    "Power P / Energy E": "power",
+    "RMS amplitude √P / √(2E)": "rms",
     "Normalized fraction": "fraction",
     "Mauersberger–Lowes R(ℓ)": "lowes",
   }).name("Normalization").onChange(() => { if (spectrumState.show) refresh(); });
@@ -6714,13 +6852,13 @@ function buildSpectrumControls(gui) {
   });
 
   function isStoredSurfaceField(name) {
-    if (!name || /^PHI:([1-4])$/.test(String(name))) return false;
+    if (!name || /^PHI:([1-4])$/.test(String(name)) || parseVectorEnergyField(name)) return false;
     const ref = resolveFieldSource(name);
     return Boolean(ref.meta.surface_fields?.[ref.rawName]);
   }
 
   function syncControls() {
-    const valid = Object.values(getMollweideFieldOptions());
+    const valid = Object.values(getSpectrumFieldOptions());
     if (valid.length && !valid.includes(spectrumState.field)) {
       const m = /^PHI:([1-4])$/.exec(String(spectrumState.field || ""));
       const src = m ? params[`phiAvg${m[1]}Field`] : null;
@@ -6741,12 +6879,12 @@ function buildSpectrumControls(gui) {
 
   phiAwareFieldControllers.push({
     controller: fieldCtrl,
-    kind: "mollweide",
+    getOptions: () => getSpectrumFieldOptions(),
     onRefresh: syncControls,
   });
   phiAwareFieldControllers.push({
     controller: compareCtrl,
-    getOptions: () => ({ None: "", ...getMollweideFieldOptions() }),
+    getOptions: () => ({ None: "", ...getSpectrumFieldOptions() }),
     onRefresh: syncControls,
   });
   enhanceChoice(fieldCtrl);

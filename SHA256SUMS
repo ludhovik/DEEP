@@ -47,9 +47,9 @@ fb9dda62b3d19b93d101d8c2663c604fc4f83860b63f1891e4a8b2aa5a97d6e3  ./requirements
 94ea8356254b61ba0fa5d9680d01812d1dec0fe9ec6fbe75a5be15d2bca268d3  ./src/command-settings.js
 1d8bb89ef264278975d5d5934526b9f8c8bfab7beb6f9f04118e925652daa78b  ./src/command-suggestions.js
 6c48ae0bdfefce102bcb8dc015185608ee674ef3489c0d4662c2b1806b953ab2  ./src/dataset-placement.js
-863532a1b3ec3c55ce5f5573850d8f663ffb8cc6150b11483e79db8f33067e1a  ./src/geometry-jobs.js
+619241d9db9fb41fbaf21c668f5e9a1f78a5d44f638830655d3c32e1d7c8972c  ./src/geometry-jobs.js
 0f70897533ecd79f8de179a5e310d7290ed0084cbdd21d93cf15126b75e5c731  ./src/longitude-average.js
-0151da460c703eacf53d01abc850fb8d9b28da4ec4d99c73ba607cb87bf9eb6f  ./src/main.js
+786f39ae92d0ff4dd4a4fdcb0736a3ae51c07d8765c5db5ce53fd1a616cde281  ./src/main.js
 6d965d742bf50fc0e41f7fc110e5957704bec75da028bf6f921097f4fb94ea36  ./src/mollweide.js
 229cccc87c5f8af80e14fe30218a8536212a061df70969eb7b3ba9e7592bb121  ./src/overlay-floater.js
 fcc86d54dfceedaf3133bb2c29e08f1b41b92ef4d54c88111d5476f774f120ec  ./src/simulation-time.js

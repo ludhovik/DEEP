@@ -7,6 +7,8 @@ import {
   createRealFftPlan,
   computeSurfaceSpectrum,
   computeVolumeSpectrum,
+  computeVectorSurfaceSpectrum,
+  computeVectorVolumeSpectrum,
   spectrumToCsv,
 } from "../src/spherical-spectrum.js";
 import { computeLongitudeAverage, longitudeDisplayField } from "../src/longitude-average.js";
@@ -536,6 +538,396 @@ test("real geometry worker runs surface-spectrum and volume-spectrum without det
     assert.ok(Math.abs(res.Pl[1] - 3) < 1e-5);
     assert.ok(Math.abs(res.parsevalRatioL - 1) < 1e-6);
     assert.ok(progress.some(p => p.fraction === 1));
+  } finally {
+    client.cancelAll();
+  }
+});
+
+test("vector VSH spectrum of uniform Cartesian field matches exact l=1 poloidal energy across GL, Clenshaw-Curtis (with poles), and Fejer-1", () => {
+  // v = a x_hat + b y_hat + c z_hat is purely l=1 poloidal with E = (1/2)(a^2 + b^2 + c^2).
+  // Crucially, at the poles (theta = 0, pi), v_theta and v_phi are non-zero m=1 components!
+  const a = 2.0, b = -1.5, c = 3.0;
+  const exactTotal = 0.5 * (a * a + b * b + c * c);
+  const exactM0 = 0.5 * c * c;
+  const exactM1 = 0.5 * (a * a + b * b);
+
+  const grids = [
+    { name: "GL even (12x24)", theta: Array.from(gaussLegendreNodesWeights(12).nodes, Math.acos), nphi: 24, phi0: 0.17 },
+    { name: "GL odd (11x15)", theta: Array.from(gaussLegendreNodesWeights(11).nodes, Math.acos), nphi: 15, phi0: 0 },
+    { name: "CC even w/ poles (16x24)", theta: Array.from({ length: 16 }, (_, j) => (Math.PI * j) / 15), nphi: 24, phi0: 0.25 },
+    { name: "CC odd w/ poles & mid (15x20)", theta: Array.from({ length: 15 }, (_, j) => (Math.PI * j) / 14), nphi: 20, phi0: 0 },
+    { name: "Fejer-1 even (16x24)", theta: Array.from({ length: 16 }, (_, j) => (Math.PI * (j + 0.5)) / 16), nphi: 24, phi0: 0.1 },
+    { name: "Fejer-1 odd (15x18)", theta: Array.from({ length: 15 }, (_, j) => (Math.PI * (j + 0.5)) / 15), nphi: 18, phi0: 0 },
+  ];
+
+  for (const g of grids) {
+    const nt = g.theta.length;
+    const phi = Array.from({ length: g.nphi }, (_, k) => g.phi0 + (2 * Math.PI * k) / g.nphi);
+    const vr = new Float64Array(nt * g.nphi);
+    const vt = new Float64Array(nt * g.nphi);
+    const vp = new Float64Array(nt * g.nphi);
+    for (let it = 0; it < nt; it++) {
+      const ct = Math.cos(g.theta[it]);
+      const st = Math.sin(g.theta[it]);
+      for (let ip = 0; ip < g.nphi; ip++) {
+        const cp = Math.cos(phi[ip]);
+        const sp = Math.sin(phi[ip]);
+        const idx = it * g.nphi + ip;
+        vr[idx] = (a * cp + b * sp) * st + c * ct;
+        vt[idx] = (a * cp + b * sp) * ct - c * st;
+        vp[idx] = -a * sp + b * cp;
+      }
+    }
+    const res = computeVectorSurfaceSpectrum({ vr, vt, vp, theta: g.theta, phi, ntheta: nt, nphi: g.nphi, energyKind: "KE" });
+    assert.equal(res.vector, true);
+    assert.equal(res.energyKind, "KE");
+    assert.ok(Math.abs(res.spatialMeanSq - exactTotal) < 1e-12, `${g.name} spatial energy`);
+    assert.ok(Math.abs(res.parsevalRatioL - 1) < 1e-12, `${g.name} Parseval L: ${res.parsevalRatioL}`);
+    assert.ok(Math.abs(res.parsevalRatioM - 1) < 1e-12, `${g.name} Parseval M: ${res.parsevalRatioM}`);
+    assert.ok(Math.abs(res.Pl[1] - exactTotal) < 1e-12, `${g.name} E(l=1)`);
+    assert.ok(Math.abs(res.PlPol[1] - exactTotal) < 1e-12, `${g.name} E_pol(l=1)`);
+    assert.ok(res.PlTor[1] < 1e-24, `${g.name} E_tor(l=1) = 0`);
+    assert.ok(Math.abs(res.PlSym[1] - exactM1) < 1e-12, `${g.name} E_sym(l=1) = (a^2+b^2)/2`);
+    assert.ok(Math.abs(res.PlAsym[1] - exactM0) < 1e-12, `${g.name} E_asym(l=1) = c^2/2`);
+    assert.ok(Math.abs(res.Pm[0] - exactM0) < 1e-12, `${g.name} E(m=0)`);
+    assert.ok(Math.abs(res.Pm[1] - exactM1) < 1e-12, `${g.name} E(m=1)`);
+    assert.ok(Math.abs(res.PmPol[0] - exactM0) < 1e-12, `${g.name} E_pol(m=0)`);
+    assert.ok(Math.abs(res.PmPol[1] - exactM1) < 1e-12, `${g.name} E_pol(m=1)`);
+    assert.ok(Math.abs(res.poloidalFraction - 1) < 1e-12);
+    assert.ok(res.toroidalFraction < 1e-24);
+    for (let l = 0; l <= res.lmax; l++) {
+      if (l !== 1) assert.ok(res.Pl[l] < 1e-24, `${g.name} E(l=${l}) = 0`);
+    }
+  }
+});
+
+test("exact 7-mode orthogonal Q/S/T vector superposition matches closed-form E(l), E(m), poloidal/toroidal, and symmetry across all grids", () => {
+  // Mode 1: l=0,m=0 Q (pol, sym): 1.2 e_r                                -> E = 0.72
+  // Mode 2: l=1,m=0 T (tor, sym): 2 sin(t) e_phi                         -> E = 4/3
+  // Mode 3: l=2,m=0 T (tor, asym): 3 cos(t)sin(t) e_phi                  -> E = 0.6
+  // Mode 4: l=2,m=1 S (pol, asym): grad_H [sin(t)cos(t) cos(p-0.5)]      -> E = 0.2
+  // Mode 5: l=2,m=2 T (tor, asym): e_r x grad_H [sin^2(t) sin(2p+0.3)]   -> E = 0.8
+  // Mode 6: l=3,m=2 Q+S (pol, asym): 2 Y e_r + 0.5 grad_H Y, Y=s^2 c cos2p -> E = 8/105 + 6/105 = 2/15
+  // Mode 7: l=3,m=2 T (tor, sym): 0.5 e_r x grad_H [s^2 c sin(2p-0.4)]   -> E = 6/105 = 2/35
+  const evalVec = (t, p) => {
+    const c = Math.cos(t);
+    const s = Math.sin(t);
+    const c2t = Math.cos(2 * t);
+    const vr = 1.2 + 2.0 * s * s * c * Math.cos(2 * p);
+    const vt = c2t * Math.cos(p - 0.5)
+      - 2 * s * Math.cos(2 * p + 0.3)
+      + 0.5 * (2 * s * c * c - s * s * s) * Math.cos(2 * p)
+      - s * c * Math.cos(2 * p - 0.4);
+    const vp = 2.0 * s
+      + 3.0 * c * s
+      - c * Math.sin(p - 0.5)
+      + 2 * s * c * Math.sin(2 * p + 0.3)
+      - s * c * Math.sin(2 * p)
+      + 0.5 * (2 * s * c * c - s * s * s) * Math.sin(2 * p - 0.4);
+    return [vr, vt, vp];
+  };
+
+  const expPlPol = [0.72, 0.0, 0.2, 2 / 15];
+  const expPlTor = [0.0, 4 / 3, 1.4, 2 / 35];
+  const expPl = expPlPol.map((v, i) => v + expPlTor[i]);
+  const expPlSym = [0.72, 4 / 3, 0.0, 2 / 35];
+  const expPlAsym = [0.0, 0.0, 1.6, 2 / 15];
+  const expPmPol = [0.72, 0.2, 2 / 15];
+  const expPmTor = [4 / 3 + 0.6, 0.0, 0.8 + 2 / 35];
+  const expPm = expPmPol.map((v, i) => v + expPmTor[i]);
+  const expPmSym = [0.72 + 4 / 3, 0.0, 2 / 35];
+  const expPmAsym = [0.6, 0.2, 0.8 + 2 / 15];
+  const exactTotal = expPl.reduce((a, b) => a + b, 0);
+
+  const grids = [
+    { name: "GL even (14x24)", theta: Array.from(gaussLegendreNodesWeights(14).nodes, Math.acos), nphi: 24, phi0: 0.13 },
+    { name: "GL odd (13x15)", theta: Array.from(gaussLegendreNodesWeights(13).nodes, Math.acos), nphi: 15, phi0: 0 },
+    { name: "CC even (18x24)", theta: Array.from({ length: 18 }, (_, j) => (Math.PI * j) / 17), nphi: 24, phi0: 0.2 },
+    { name: "CC odd (17x20)", theta: Array.from({ length: 17 }, (_, j) => (Math.PI * j) / 16), nphi: 20, phi0: 0 },
+    { name: "Fejer-1 even (18x24)", theta: Array.from({ length: 18 }, (_, j) => (Math.PI * (j + 0.5)) / 18), nphi: 24, phi0: 0 },
+    { name: "Fejer-1 odd (17x18)", theta: Array.from({ length: 17 }, (_, j) => (Math.PI * (j + 0.5)) / 17), nphi: 18, phi0: 0.07 },
+  ];
+
+  for (const g of grids) {
+    const nt = g.theta.length;
+    const phi = Array.from({ length: g.nphi }, (_, k) => g.phi0 + (2 * Math.PI * k) / g.nphi);
+    const vr = new Float64Array(nt * g.nphi);
+    const vt = new Float64Array(nt * g.nphi);
+    const vp = new Float64Array(nt * g.nphi);
+    for (let it = 0; it < nt; it++) {
+      for (let ip = 0; ip < g.nphi; ip++) {
+        const [r, t, p] = evalVec(g.theta[it], phi[ip]);
+        const idx = it * g.nphi + ip;
+        vr[idx] = r; vt[idx] = t; vp[idx] = p;
+      }
+    }
+    const res = computeVectorSurfaceSpectrum({ vr, vt, vp, theta: g.theta, phi, ntheta: nt, nphi: g.nphi, energyKind: "ME" });
+    assert.ok(Math.abs(res.spatialMeanSq - exactTotal) < 1e-12, `${g.name} total E`);
+    assert.ok(Math.abs(res.parsevalRatioL - 1) < 1e-12, `${g.name} Parseval L`);
+    assert.ok(Math.abs(res.parsevalRatioM - 1) < 1e-12, `${g.name} Parseval M`);
+
+    for (let l = 0; l <= res.lmax; l++) {
+      assert.ok(Math.abs(res.Pl[l] - (expPl[l] || 0)) < 1e-12, `${g.name} Pl[${l}]`);
+      assert.ok(Math.abs(res.PlPol[l] - (expPlPol[l] || 0)) < 1e-12, `${g.name} PlPol[${l}]`);
+      assert.ok(Math.abs(res.PlTor[l] - (expPlTor[l] || 0)) < 1e-12, `${g.name} PlTor[${l}]`);
+      assert.ok(Math.abs(res.PlSym[l] - (expPlSym[l] || 0)) < 1e-12, `${g.name} PlSym[${l}]`);
+      assert.ok(Math.abs(res.PlAsym[l] - (expPlAsym[l] || 0)) < 1e-12, `${g.name} PlAsym[${l}]`);
+    }
+    for (let m = 0; m <= res.shtMmax; m++) {
+      assert.ok(Math.abs(res.Pm[m] - (expPm[m] || 0)) < 1e-12, `${g.name} Pm[${m}]`);
+      assert.ok(Math.abs(res.PmPol[m] - (expPmPol[m] || 0)) < 1e-12, `${g.name} PmPol[${m}]`);
+      assert.ok(Math.abs(res.PmTor[m] - (expPmTor[m] || 0)) < 1e-12, `${g.name} PmTor[${m}]`);
+      assert.ok(Math.abs(res.PmSym[m] - (expPmSym[m] || 0)) < 1e-12, `${g.name} PmSym[${m}]`);
+      assert.ok(Math.abs(res.PmAsym[m] - (expPmAsym[m] || 0)) < 1e-12, `${g.name} PmAsym[${m}]`);
+    }
+  }
+});
+
+test("potential exterior magnetic field B = -grad(Phi) satisfies 2*E_M(l) === Mauersberger-Lowes R(l) from B_r with zero toroidal energy", () => {
+  // Phi(r,t,p) = g1 r^-2 cos(t) + g2 r^-3 sin(t)cos(t)cos(p-0.3) + g3 r^-4 sin^3(t)sin(3p) at r = 1
+  const g1 = 4.0, g2 = 2.5, g3 = 1.8;
+  const ntheta = 16, nphi = 32;
+  const theta = Array.from(gaussLegendreNodesWeights(ntheta).nodes, Math.acos);
+  const phi = Array.from({ length: nphi }, (_, k) => (2 * Math.PI * k) / nphi);
+  const Br = new Float64Array(ntheta * nphi);
+  const Bt = new Float64Array(ntheta * nphi);
+  const Bp = new Float64Array(ntheta * nphi);
+
+  for (let it = 0; it < ntheta; it++) {
+    const c = Math.cos(theta[it]);
+    const s = Math.sin(theta[it]);
+    const c2t = Math.cos(2 * theta[it]);
+    for (let ip = 0; ip < nphi; ip++) {
+      const p = phi[ip];
+      const idx = it * nphi + ip;
+      // B_r = -dPhi/dr at r=1
+      Br[idx] = 2 * g1 * c + 3 * g2 * s * c * Math.cos(p - 0.3) + 4 * g3 * s * s * s * Math.sin(3 * p);
+      // B_theta = -dPhi/dtheta at r=1
+      Bt[idx] = g1 * s - g2 * c2t * Math.cos(p - 0.3) - 3 * g3 * s * s * c * Math.sin(3 * p);
+      // B_phi = -(1/sin t) dPhi/dphi at r=1
+      Bp[idx] = g2 * c * Math.sin(p - 0.3) - 3 * g3 * s * s * Math.cos(3 * p);
+    }
+  }
+
+  const scalarBr = computeSurfaceSpectrum({ values: Br, theta, phi, ntheta, nphi });
+  const vecME = computeVectorSurfaceSpectrum({ vr: Br, vt: Bt, vp: Bp, theta, phi, ntheta, nphi, energyKind: "ME" });
+
+  assert.ok(vecME.toroidalFraction < 1e-26, "potential magnetic field has zero toroidal energy");
+  assert.ok(Math.abs(vecME.parsevalRatioL - 1) < 1e-13);
+  for (let l = 1; l <= 3; l++) {
+    assert.ok(Math.abs(2 * vecME.Pl[l] - scalarBr.RlLowes[l]) < 1e-12, `2*E_M(${l}) === R_Lowes(${l})`);
+    assert.ok(Math.abs(vecME.RlLowes[l] - scalarBr.RlLowes[l]) < 1e-12);
+  }
+  // Axial dipole (l=1,m=0) and (l=2,m=1) belong to dipole family (PlAsym); (l=3,m=3) belongs to quadrupole family (PlSym).
+  assert.ok(vecME.PlSym[1] < 1e-26 && vecME.PlAsym[1] > 1);
+  assert.ok(vecME.PlSym[2] < 1e-26 && vecME.PlAsym[2] > 0.1);
+  assert.ok(vecME.PlAsym[3] < 1e-26 && vecME.PlSym[3] > 0.1);
+});
+
+test("vector volume spectrum integrates Chebyshev shell kinetic energy exactly and excludes inner core", () => {
+  const ri = 0.35, ro = 1.0, nrFluid = 17;
+  const rInner = [0.0, 0.1, 0.2, 0.3];
+  const rFluid = Array.from({ length: nrFluid }, (_, k) =>
+    0.5 * (ri + ro) - 0.5 * (ro - ri) * Math.cos((Math.PI * k) / (nrFluid - 1)));
+  const rAll = [...rInner, ...rFluid];
+
+  const ntheta = 10, nphi = 20;
+  const theta = Array.from(gaussLegendreNodesWeights(ntheta).nodes, Math.acos);
+  const phi = Array.from({ length: nphi }, (_, k) => (2 * Math.PI * k) / nphi);
+  const metadata = { nr: rAll.length, ntheta, nphi, r_inner: 0.0, r_outer: ro };
+
+  // u = sqrt(r) * sin(t) e_phi (pure toroidal l=1, m=0, ES flow):
+  // Shell energy E(r) = (1/2) <r sin^2(t)> = r / 3 (linear in r -> exact under radialVolumeWeights!).
+  const ur = new Float64Array(rAll.length * ntheta * nphi);
+  const ut = new Float64Array(rAll.length * ntheta * nphi);
+  const up = new Float64Array(rAll.length * ntheta * nphi);
+  for (let ir = 0; ir < rAll.length; ir++) {
+    const r = rAll[ir];
+    for (let it = 0; it < ntheta; it++) {
+      const s = Math.sin(theta[it]);
+      for (let ip = 0; ip < nphi; ip++) {
+        const idx = (ir * ntheta + it) * nphi + ip;
+        if (r < ri - 1e-6) {
+          ur[idx] = ut[idx] = up[idx] = 1e6;
+        } else {
+          up[idx] = Math.sqrt(r) * s;
+        }
+      }
+    }
+  }
+
+  const vol = computeVectorVolumeSpectrum({
+    vr: ur, vt: ut, vp: up, metadata, coords: { r: rAll, theta, phi },
+    rMin: ri, rMax: ro, includeRadialMaps: true, energyKind: "KE",
+  });
+
+  const exactVol = (ro ** 3 - ri ** 3) / 3;
+  const exactR1 = (ro ** 4 - ri ** 4) / 4;
+  const exactMeanE = (exactR1 / exactVol) / 3;
+
+  assert.equal(vol.shellCount, nrFluid);
+  assert.ok(Math.abs(vol.spatialMeanSq - exactMeanE) < 1e-13, `mean KE = ${vol.spatialMeanSq} vs ${exactMeanE}`);
+  assert.ok(Math.abs(vol.Pl[1] - exactMeanE) < 1e-13);
+  assert.ok(Math.abs(vol.PlTor[1] - exactMeanE) < 1e-13);
+  assert.ok(vol.PlPol[1] < 1e-26);
+  assert.ok(Math.abs(vol.Pm[0] - exactMeanE) < 1e-13);
+  assert.ok(Math.abs(vol.PmTor[0] - exactMeanE) < 1e-13);
+  assert.ok(Math.abs(vol.toroidalFraction - 1) < 1e-13);
+  assert.ok(Math.abs(vol.zonalFraction - 1) < 1e-13);
+  assert.ok(Math.abs(vol.symFraction - 1) < 1e-13, "solid-body-type rotation is 100% equatorially symmetric");
+  assert.ok(Math.abs(vol.parsevalRatioL - 1) < 1e-13);
+
+  const lCount = vol.lmax + 1;
+  for (let s = 0; s < vol.shellCount; s++) {
+    assert.ok(Math.abs(vol.radialPl[s * lCount + 1] - vol.radii[s] / 3) < 1e-13);
+    assert.ok(Math.abs(vol.radialMeanSq[s] - vol.radii[s] / 3) < 1e-13);
+  }
+});
+
+test("high-degree l=m=180 poloidal+toroidal VSH mode has zero underflow and exact energy split", () => {
+  const m = 180;
+  const ntheta = 192, nphi = 384;
+  const gl = gaussLegendreNodesWeights(ntheta);
+  const theta = Array.from(gl.nodes, Math.acos);
+  const phi = Array.from({ length: nphi }, (_, k) => (2 * Math.PI * k) / nphi);
+
+  let logConst = 0;
+  for (let k = 1; k <= m; k++) logConst += 0.5 * Math.log((2 * k + 1) / (2 * k));
+  const invNorm = 1 / Math.sqrt(m * (m + 1));
+
+  // v = Re(2 * Psi_180^180 + 2 * Phi_180^180): exact E_pol(180) = 1.0, E_tor(180) = 1.0, E_total = 2.0.
+  const vr = new Float64Array(ntheta * nphi);
+  const vt = new Float64Array(ntheta * nphi);
+  const vp = new Float64Array(ntheta * nphi);
+  for (let it = 0; it < ntheta; it++) {
+    const x = gl.nodes[it];
+    const s = Math.sqrt(Math.max(0, 1 - x * x));
+    const lnP = logConst + m * Math.log(s);
+    if (lnP < -700) continue;
+    const P = Math.exp(lnP);
+    const D = (m * x * P) / s;
+    const H = (m * P) / s;
+    for (let ip = 0; ip < nphi; ip++) {
+      const cp = Math.cos(m * phi[ip]);
+      const sp = Math.sin(m * phi[ip]);
+      const idx = it * nphi + ip;
+      // 2 Re(Psi): (2/sqrt(l(l+1))) * (D cos(m p) e_t - H sin(m p) e_p)
+      // 2 Re(Phi): (2/sqrt(l(l+1))) * (H sin(m p) e_t + D cos(m p) e_p)
+      vt[idx] = 2 * invNorm * (D * cp + H * sp);
+      vp[idx] = 2 * invNorm * (D * cp - H * sp);
+    }
+  }
+
+  const res = computeVectorSurfaceSpectrum({ vr, vt, vp, theta, phi, ntheta, nphi, lmax: 185, energyKind: "KE" });
+  assert.ok(Math.abs(res.PlPol[180] - 1.0) < 1e-11, `E_pol(180) = ${res.PlPol[180]}`);
+  assert.ok(Math.abs(res.PlTor[180] - 1.0) < 1e-11, `E_tor(180) = ${res.PlTor[180]}`);
+  assert.ok(Math.abs(res.Pl[180] - 2.0) < 1e-11, `E(180) = ${res.Pl[180]}`);
+  assert.ok(Math.abs(res.PmPol[180] - 1.0) < 1e-11);
+  assert.ok(Math.abs(res.PmTor[180] - 1.0) < 1e-11);
+  assert.ok(Math.abs(res.parsevalRatioL - 1.0) < 1e-11);
+});
+
+test("asymmetric non-folded vector grid, KE/ME series normalizations, CSV export, and real worker vector round-trip work cleanly", async () => {
+  const { buildSpectrumSeries, spectrumYAxisLabel } = await import("../src/spectrum-overlay.js");
+  const { Worker } = await import("node:worker_threads");
+  const { GeometryClient } = await import("../src/geometry-client.js");
+
+  // 1. Asymmetric non-folded grid check with uniform z-vector + solid-body rotation
+  const ntAsym = 64, npAsym = 32;
+  const thetaAsym = Array.from({ length: ntAsym }, (_, j) => {
+    const u = (j + 0.5) / ntAsym;
+    return Math.PI * (u + 0.08 * u * (1 - u));
+  });
+  const phiAsym = Array.from({ length: npAsym }, (_, k) => (2 * Math.PI * k) / npAsym);
+  const vrA = new Float64Array(ntAsym * npAsym);
+  const vtA = new Float64Array(ntAsym * npAsym);
+  const vpA = new Float64Array(ntAsym * npAsym);
+  for (let it = 0; it < ntAsym; it++) {
+    const c = Math.cos(thetaAsym[it]);
+    const s = Math.sin(thetaAsym[it]);
+    for (let ip = 0; ip < npAsym; ip++) {
+      const idx = it * npAsym + ip;
+      vrA[idx] = 2 * c;
+      vtA[idx] = -2 * s;
+      vpA[idx] = 3 * s; // pure toroidal l=1, m=0 -> E_tor = 3
+    }
+  }
+  const asymRes = computeVectorSurfaceSpectrum({ vr: vrA, vt: vtA, vp: vpA, theta: thetaAsym, phi: phiAsym, ntheta: ntAsym, nphi: npAsym, lmax: 12, energyKind: "KE" });
+  // Exact: E_pol(1) = 2, E_tor(1) = 3, total = 5
+  assert.ok(Math.abs(asymRes.PlPol[1] - 2) < 0.02);
+  assert.ok(Math.abs(asymRes.PlTor[1] - 3) < 0.02);
+
+  // 2. Real Web Worker round-trip for vector-volume-spectrum without detaching cached Float32Arrays
+  const client = new GeometryClient(() => {
+    const worker = new Worker(new URL("./helpers/geometry-node-worker.mjs", import.meta.url));
+    const adapter = { postMessage: data => worker.postMessage(data), terminate: () => worker.terminate() };
+    worker.on("message", data => adapter.onmessage?.({ data }));
+    worker.on("error", error => adapter.onerror?.({ message: error.message }));
+    return adapter;
+  });
+
+  const nr = 4, ntheta = 8, nphi = 16;
+  const r = [0.35, 0.55, 0.78, 1.0];
+  const theta = Array.from(gaussLegendreNodesWeights(ntheta).nodes, Math.acos);
+  const phi = Array.from({ length: nphi }, (_, k) => (2 * Math.PI * k) / nphi);
+  const vr = new Float32Array(nr * ntheta * nphi);
+  const vt = new Float32Array(nr * ntheta * nphi);
+  const vp = new Float32Array(nr * ntheta * nphi);
+  for (let ir = 0; ir < nr; ir++) {
+    for (let it = 0; it < ntheta; it++) {
+      const c = Math.cos(theta[it]);
+      const s = Math.sin(theta[it]);
+      for (let ip = 0; ip < nphi; ip++) {
+        const idx = (ir * ntheta + it) * nphi + ip;
+        vr[idx] = 2 * c;   // uniform 2 z_hat -> E_pol(1) = 2
+        vt[idx] = -2 * s;
+        vp[idx] = 3 * s;   // toroidal -> E_tor(1) = 3
+      }
+    }
+  }
+  const origR = vr.slice();
+  try {
+    const res = await client.run("vector-volume-spectrum", {
+      vr, vt, vp,
+      metadata: { nr, ntheta, nphi, r_inner: 0.35, r_outer: 1 },
+      coords: { r, theta, phi },
+      includeRadialMaps: true,
+      energyKind: "KE",
+    });
+
+    assert.equal(vr.length, origR.length, "cached component Float32Array is not detached");
+    assert.deepEqual(vr, origR, "cached component Float32Array is unmodified");
+    assert.equal(res.vector, true);
+    assert.equal(res.energyKind, "KE");
+    assert.ok(Math.abs(res.Pl[1] - 5) < 1e-5);
+    assert.ok(Math.abs(res.PlPol[1] - 2) < 1e-5);
+    assert.ok(Math.abs(res.PlTor[1] - 3) < 1e-5);
+    assert.ok(Math.abs(res.parsevalRatioL - 1) < 1e-6);
+
+    // Series normalizations for vector energy:
+    // fraction: pol + tor === total === 1; RMS = sqrt(2*E) = sqrt(10); Lowes = 2*E = 10
+    const sPol = buildSpectrumSeries(res, { axis: "degree", component: "pol", normalization: "fraction", logX: true });
+    const sTor = buildSpectrumSeries(res, { axis: "degree", component: "tor", normalization: "fraction", logX: true });
+    const sRms = buildSpectrumSeries(res, { axis: "degree", normalization: "rms", logX: true });
+    const sLowes = buildSpectrumSeries(res, { axis: "degree", normalization: "lowes", logX: true });
+    const mPol = buildSpectrumSeries(res, { axis: "order", component: "pol", normalization: "fraction", excludeZero: false });
+    const mTor = buildSpectrumSeries(res, { axis: "order", component: "tor", normalization: "fraction", excludeZero: false });
+
+    assert.ok(Math.abs(sPol[0].y - 0.4) < 1e-5);
+    assert.ok(Math.abs(sTor[0].y - 0.6) < 1e-5);
+    assert.ok(Math.abs(mPol[0].y - 0.4) < 1e-5);
+    assert.ok(Math.abs(mTor[0].y - 0.6) < 1e-5);
+    assert.ok(Math.abs(sRms[0].y - Math.sqrt(10)) < 1e-4);
+    assert.ok(Math.abs(sLowes[0].y - 10) < 1e-4);
+
+    assert.match(spectrumYAxisLabel("power", "degree", "m/s", "KE"), /Kinetic energy E_K \[\(m\/s\)²\]/);
+    assert.match(spectrumYAxisLabel("power", "degree", "mT", "ME"), /Magnetic energy E_M \[mT²\]/);
+    assert.match(spectrumYAxisLabel("rms", "order", "m/s", "KE"), /RMS amplitude √\(2E\) \[m\/s\]/);
+
+    const degCsv = spectrumToCsv(res, { mode: "pol-tor", label1: "KE" });
+    assert.ok(degCsv.startsWith("l,E_l(KE),E_l_pol(KE),E_l_tor(KE),E_l_sym(KE),E_l_asym(KE)\n"));
+    const ordCsv = spectrumToCsv(res, { mode: "pol-tor-m", label1: "KE" });
+    assert.ok(ordCsv.startsWith("m,E_m(KE),E_m_pol(KE),E_m_tor(KE),E_m_sym(KE),E_m_asym(KE)\n"));
   } finally {
     client.cancelAll();
   }

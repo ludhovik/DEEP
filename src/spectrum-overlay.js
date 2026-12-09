@@ -59,52 +59,99 @@ function formatPowerTick(exp) {
   return `10${sup}`;
 }
 
-export function spectrumYAxisLabel(normalization, plotMode, unitText = "") {
+function formatSquaredUnit(unitText) {
   const u = unitText ? String(unitText).trim() : "";
-  if (normalization === "fraction") return "Fraction of total power";
-  if (normalization === "lowes" && plotMode !== "order" && plotMode !== "depth-order") {
-    return u ? `Mauersberger–Lowes R(ℓ) [${u}²]` : "Mauersberger–Lowes R(ℓ)";
+  if (!u) return "";
+  return /[\/\s]/.test(u) ? `(${u})²` : `${u}²`;
+}
+
+export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energyKind = null) {
+  const u = unitText ? String(unitText).trim() : "";
+  const sq = formatSquaredUnit(u);
+  if (normalization === "fraction") {
+    return energyKind ? "Fraction of total energy" : "Fraction of total power";
+  }
+  if (normalization === "lowes" && plotMode !== "order" && plotMode !== "pol-tor-m" && plotMode !== "depth-order") {
+    return sq ? `Mauersberger–Lowes R(ℓ) [${sq}]` : "Mauersberger–Lowes R(ℓ)";
   }
   if (normalization === "rms") {
+    if (energyKind) return u ? `RMS amplitude √(2E) [${u}]` : "RMS amplitude √(2E)";
     return u ? `RMS amplitude √P [${u}]` : "RMS amplitude √P";
   }
-  return u ? `Mean-square power P [${u}²]` : "Mean-square power P";
+  if (energyKind === "KE") return sq ? `Kinetic energy E_K [${sq}]` : "Kinetic energy E_K";
+  if (energyKind === "ME") return sq ? `Magnetic energy E_M [${sq}]` : "Magnetic energy E_M";
+  if (energyKind) return sq ? `Vector energy E [${sq}]` : "Vector energy E";
+  return sq ? `Mean-square power P [${sq}]` : "Mean-square power P";
 }
 
 // Pure series builder: applies normalization, Mauersberger-Lowes conversion,
-// and consistent total-power denominators for symmetry splits.
+// vector RMS/energy conventions, and consistent total-power denominators for splits.
 export function buildSpectrumSeries(result, {
   axis = "degree",
-  component = "total", // "total" | "sym" | "asym"
+  component = "total", // "total" | "sym" | "asym" | "pol" | "tor" | "pol-tor-total"
   normalization = "power",
   excludeZero = false,
   logX = false,
 } = {}) {
   if (!result) return [];
   const isDegree = axis === "degree";
-  const baseTotal = isDegree ? result.Pl : result.Pm;
-  const raw = !isDegree
-    ? result.Pm
-    : component === "sym"
-      ? result.PlSym
-      : component === "asym"
-        ? result.PlAsym
-        : result.Pl;
-
   const start = excludeZero || logX ? 1 : 0;
+
+  let end;
+  let readRaw;
+  let readBase;
+
+  if (isDegree) {
+    const rawArr = component === "pol"
+      ? result.PlPol
+      : component === "tor"
+        ? result.PlTor
+        : component === "sym"
+          ? result.PlSym
+          : component === "asym"
+            ? result.PlAsym
+            : result.Pl;
+    if (!rawArr) return [];
+    end = rawArr.length;
+    readRaw = k => rawArr[k];
+    readBase = k => result.Pl[k];
+  } else if (component === "pol" || component === "tor" || component === "pol-tor-total") {
+    if (!result.PmPol || !result.PmTor) return [];
+    const shtLimit = Number.isInteger(result.shtMmax) ? result.shtMmax : result.lmax;
+    end = Math.min(result.Pm.length, shtLimit + 1);
+    readRaw = component === "pol"
+      ? k => result.PmPol[k]
+      : component === "tor"
+        ? k => result.PmTor[k]
+        : k => result.PmPol[k] + result.PmTor[k];
+    readBase = k => result.PmPol[k] + result.PmTor[k];
+  } else if (component === "sym" || component === "asym") {
+    const rawArr = component === "sym" ? result.PmSym : result.PmAsym;
+    if (!rawArr || !result.PmSym || !result.PmAsym) return [];
+    const shtLimit = Number.isInteger(result.shtMmax) ? result.shtMmax : result.lmax;
+    end = Math.min(result.Pm.length, shtLimit + 1);
+    readRaw = k => rawArr[k];
+    readBase = k => result.PmSym[k] + result.PmAsym[k];
+  } else {
+    if (!result.Pm) return [];
+    end = result.Pm.length;
+    readRaw = k => result.Pm[k];
+    readBase = k => result.Pm[k];
+  }
+
   let denom = 0;
   if (normalization === "fraction") {
-    for (let k = start; k < baseTotal.length; k++) denom += Math.max(0, baseTotal[k]);
+    for (let k = start; k < end; k++) denom += Math.max(0, readBase(k));
     if (!(denom > 0)) denom = 1;
   }
 
   const points = [];
-  for (let k = start; k < raw.length; k++) {
-    let y = Math.max(0, raw[k]);
+  for (let k = start; k < end; k++) {
+    let y = Math.max(0, readRaw(k));
     if (normalization === "lowes" && isDegree) {
-      y *= (2 * k + 1) / (k + 1);
+      y = result.vector ? 2 * y : y * ((2 * k + 1) / (k + 1));
     } else if (normalization === "rms") {
-      y = Math.sqrt(y);
+      y = Math.sqrt(result.vector ? 2 * y : y);
     } else if (normalization === "fraction") {
       y /= denom;
     }
@@ -188,8 +235,22 @@ function paint1DCurves(ctx, width, height, payload) {
     plotMode, normalization, scale, excludeZero, hoverPx,
   } = payload;
 
+  if ((plotMode === "pol-tor" || plotMode === "pol-tor-m") && !primary.vector) {
+    ctx.fillStyle = "#475467";
+    ctx.font = "12.5px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      "Poloidal / toroidal split requires a vector energy field (KE or ME).",
+      width / 2, height / 2, width - 32
+    );
+    return null;
+  }
+
   const logX = scale === "log-log";
   const logY = scale !== "linear";
+  const sym1 = primary.vector ? "E" : "P";
+  const sym2 = secondary?.vector ? "E" : "P";
 
   const curves = [];
   if (plotMode === "degree") {
@@ -224,32 +285,73 @@ function paint1DCurves(ctx, width, height, payload) {
     }
   } else if (plotMode === "both") {
     curves.push({
-      name: `${label1} P(ℓ)`,
+      name: `${label1} ${sym1}(ℓ)`,
       color: "#1d4ed8",
       dash: [],
       points: buildSpectrumSeries(primary, { axis: "degree", normalization, excludeZero, logX }),
     });
     curves.push({
-      name: `${label1} P(m)`,
+      name: `${label1} ${sym1}(m)`,
       color: "#0d9488",
       dash: [5, 3],
       points: buildSpectrumSeries(primary, { axis: "order", normalization, excludeZero, logX }),
     });
     if (secondary) {
       curves.push({
-        name: `${label2} P(ℓ)`,
+        name: `${label2} ${sym2}(ℓ)`,
         color: "#dc2626",
         dash: [],
         points: buildSpectrumSeries(secondary, { axis: "degree", normalization, excludeZero, logX }),
       });
       curves.push({
-        name: `${label2} P(m)`,
+        name: `${label2} ${sym2}(m)`,
         color: "#d97706",
         dash: [5, 3],
         points: buildSpectrumSeries(secondary, { axis: "order", normalization, excludeZero, logX }),
       });
     }
+  } else if (plotMode === "pol-tor" || plotMode === "pol-tor-m") {
+    const axis = plotMode === "pol-tor-m" ? "order" : "degree";
+    const totalComponent = axis === "order" ? "pol-tor-total" : "total";
+    curves.push({
+      name: `${label1} total`,
+      color: "#111827",
+      dash: [],
+      points: buildSpectrumSeries(primary, { axis, component: totalComponent, normalization, excludeZero, logX }),
+    });
+    curves.push({
+      name: "Poloidal",
+      color: "#1d4ed8",
+      dash: [],
+      points: buildSpectrumSeries(primary, { axis, component: "pol", normalization, excludeZero, logX }),
+    });
+    curves.push({
+      name: "Toroidal",
+      color: "#dc2626",
+      dash: [5, 3],
+      points: buildSpectrumSeries(primary, { axis, component: "tor", normalization, excludeZero, logX }),
+    });
+    if (secondary) {
+      curves.push({
+        name: `${label2} total`,
+        color: "#059669",
+        dash: [2, 2],
+        points: buildSpectrumSeries(secondary, {
+          axis,
+          component: axis === "order" && secondary.vector ? "pol-tor-total" : "total",
+          normalization,
+          excludeZero,
+          logX,
+        }),
+      });
+    }
   } else if (plotMode === "symmetry") {
+    const symName = primary.vector
+      ? (primary.energyKind === "ME" ? "Quadrupole (B_r sym)" : "Sym (ES flow)")
+      : "Sym (ℓ+m even)";
+    const asymName = primary.vector
+      ? (primary.energyKind === "ME" ? "Dipole (B_r asym)" : "Antisym (EA flow)")
+      : "Antisym (ℓ+m odd)";
     curves.push({
       name: `${label1} total`,
       color: "#111827",
@@ -257,13 +359,13 @@ function paint1DCurves(ctx, width, height, payload) {
       points: buildSpectrumSeries(primary, { axis: "degree", component: "total", normalization, excludeZero, logX }),
     });
     curves.push({
-      name: "Sym (ℓ+m even)",
+      name: symName,
       color: "#1d4ed8",
       dash: [],
       points: buildSpectrumSeries(primary, { axis: "degree", component: "sym", normalization, excludeZero, logX }),
     });
     curves.push({
-      name: "Antisym (ℓ+m odd)",
+      name: asymName,
       color: "#dc2626",
       dash: [5, 3],
       points: buildSpectrumSeries(primary, { axis: "degree", component: "asym", normalization, excludeZero, logX }),
@@ -397,7 +499,7 @@ function paint1DCurves(ctx, width, height, payload) {
   ctx.font = "500 11.5px system-ui, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "bottom";
-  const xLabel = plotMode === "order"
+  const xLabel = plotMode === "order" || plotMode === "pol-tor-m"
     ? "Azimuthal order m"
     : plotMode === "both"
       ? "Harmonic index (ℓ or m)"
@@ -409,7 +511,7 @@ function paint1DCurves(ctx, width, height, payload) {
   ctx.rotate(-Math.PI / 2);
   ctx.textAlign = "center";
   ctx.textBaseline = "top";
-  ctx.fillText(spectrumYAxisLabel(normalization, plotMode, unit1), 0, 0);
+  ctx.fillText(spectrumYAxisLabel(normalization, plotMode, unit1, primary.vector ? primary.energyKind : null), 0, 0);
   ctx.restore();
 
   // Clip & draw curves
@@ -512,7 +614,7 @@ function paint1DCurves(ctx, width, height, payload) {
       }
     }
     ctx.restore();
-    const sym = plotMode === "order" ? "m" : plotMode === "both" ? "ℓ/m" : "ℓ";
+    const sym = plotMode === "order" || plotMode === "pol-tor-m" ? "m" : plotMode === "both" ? "ℓ/m" : "ℓ";
     hoverInfo = { symbol: sym, index: k, readings };
   }
 
@@ -548,9 +650,11 @@ function paintDepthHeatmap(ctx, width, height, payload) {
 
   const cellValue = (data, arr, cols, s, k) => {
     let v = Math.max(0, arr[s * cols + k]);
-    if (!isOrder && normalization === "lowes") v *= (2 * k + 1) / (k + 1);
-    else if (normalization === "rms") v = Math.sqrt(v);
-    else if (normalization === "fraction") {
+    if (!isOrder && normalization === "lowes") {
+      v = data.vector ? 2 * v : v * ((2 * k + 1) / (k + 1));
+    } else if (normalization === "rms") {
+      v = Math.sqrt(data.vector ? 2 * v : v);
+    } else if (normalization === "fraction") {
       const shellTotal = data.radialMeanSq?.[s] || 0;
       v = shellTotal > 0 ? v / shellTotal : 0;
     }
@@ -597,7 +701,8 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     ctx.font = "600 12px system-ui, sans-serif";
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
-    ctx.fillText(`${title} · ${isOrder ? "P(r, m)" : "P(r, ℓ)"}`, pad.left, top - 4, plotW);
+    const mapSym = data.vector ? "E" : "P";
+    ctx.fillText(`${title} · ${isOrder ? `${mapSym}(r, m)` : `${mapSym}(r, ℓ)`}`, pad.left, top - 4, plotW);
 
     // Render cells
     const xLo = logX ? Math.log10(Math.max(1, startK)) : startK;
@@ -845,15 +950,38 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
     const qLabel = quadNames[p.quadrature] || p.quadrature;
     const parseval = Number.isFinite(p.parsevalRatioL) ? p.parsevalRatioL.toFixed(4) : "—";
     badgeEl.textContent = `${qLabel} · ℓ≤${p.lmax} · Parseval ${parseval}`;
-    const uSq = payload.unit1 ? ` ${payload.unit1}²` : "";
-    const parts = [
-      `⟨f²⟩ = ${formatSci(p.spatialMeanSq, 4)}${uSq}`,
-      `m=0: ${(p.zonalFraction * 100).toFixed(1)}%`,
-      `sym: ${(p.symFraction * 100).toFixed(1)}%`,
-      `asym: ${((1 - p.symFraction) * 100).toFixed(1)}%`,
-    ];
-    if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 0) {
-      parts.push(`P(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
+    const sqUnit = formatSquaredUnit(payload.unit1);
+    const uSq = sqUnit ? ` ${sqUnit}` : "";
+    let parts;
+    if (p.vector) {
+      const energyPrefix = p.energyKind === "KE"
+        ? "E_K = ½⟨|u|²⟩"
+        : p.energyKind === "ME"
+          ? "E_M = ½⟨|B|²⟩"
+          : "E = ½⟨|v|²⟩";
+      const symText = p.energyKind === "ME"
+        ? `dip: ${((1 - p.symFraction) * 100).toFixed(1)}%`
+        : `ES: ${(p.symFraction * 100).toFixed(1)}%`;
+      parts = [
+        `${energyPrefix} = ${formatSci(p.spatialMeanSq, 4)}${uSq}`,
+        `pol: ${((p.poloidalFraction || 0) * 100).toFixed(1)}%`,
+        `tor: ${((p.toroidalFraction || 0) * 100).toFixed(1)}%`,
+        `m=0: ${(p.zonalFraction * 100).toFixed(1)}%`,
+        symText,
+      ];
+      if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 1e-12 * Math.max(1e-30, p.spatialMeanSq)) {
+        parts.push(`E(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
+      }
+    } else {
+      parts = [
+        `⟨f²⟩ = ${formatSci(p.spatialMeanSq, 4)}${uSq}`,
+        `m=0: ${(p.zonalFraction * 100).toFixed(1)}%`,
+        `sym: ${(p.symFraction * 100).toFixed(1)}%`,
+        `asym: ${((1 - p.symFraction) * 100).toFixed(1)}%`,
+      ];
+      if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 0) {
+        parts.push(`P(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
+      }
     }
     metaEl.textContent = parts.join("  ·  ");
   }

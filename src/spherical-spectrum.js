@@ -488,6 +488,62 @@ function buildRecurrenceCoeffs(m, lmax, aCoeff, bCoeff) {
   }
 }
 
+function buildVectorRecurrenceCoeffs(m, lmax, aCoeff, bCoeff, cCoeff, invSqrtLL1) {
+  buildRecurrenceCoeffs(m, lmax, aCoeff, bCoeff);
+  const len = lmax - m + 1;
+  for (let k = 0; k < len; k++) {
+    const l = m + k;
+    cCoeff[k] = k === 0 ? 0 : Math.sqrt(((2 * l + 1) * (l - m) * (l + m)) / (2 * l - 1));
+    invSqrtLL1[k] = l > 0 ? 1 / Math.sqrt(l * (l + 1)) : 0;
+  }
+}
+
+// Evaluate unit-sphere-orthonormal P_l^m(cos theta), D_l^m = dP_l^m/dtheta,
+// and H_l^m = (m / sin theta) * P_l^m for l = m..lmax at one latitude,
+// including exact finite pole limits at sin(theta) = 0 for m = 1.
+function fillVectorBasisColumn(m, lmax, x, sinTheta, seedLogM, aCoeff, bCoeff, cCoeff, pCol, dCol, hCol) {
+  const len = lmax - m + 1;
+  dCol.fill(0, 0, len);
+  hCol.fill(0, 0, len);
+
+  if (sinTheta <= 0) {
+    if (m === 0) {
+      return fillLegendreColumn(0, lmax, x, 0, seedLogM, aCoeff, bCoeff, pCol);
+    }
+    pCol.fill(0, 0, len);
+    if (m === 1) {
+      const south = x < 0;
+      for (let k = 0; k < len; k++) {
+        const l = 1 + k;
+        const mag = 0.5 * Math.sqrt((2 * l + 1) * l * (l + 1));
+        if (south) {
+          hCol[k] = (k & 1) ? -mag : mag;
+          dCol[k] = (k & 1) ? mag : -mag;
+        } else {
+          hCol[k] = mag;
+          dCol[k] = mag;
+        }
+      }
+      return 0;
+    }
+    return len;
+  }
+
+  const firstNz = fillLegendreColumn(m, lmax, x, sinTheta, seedLogM, aCoeff, bCoeff, pCol);
+  if (firstNz >= len) return len;
+  const invSin = 1 / sinTheta;
+  const mInvSin = m * invSin;
+  for (let k = firstNz; k < len; k++) {
+    const l = m + k;
+    if (l === 0) continue;
+    const pk = pCol[k];
+    hCol[k] = mInvSin * pk;
+    const pPrev = k === 0 ? 0 : pCol[k - 1];
+    dCol[k] = (l * x * pk - cCoeff[k] * pPrev) * invSin;
+  }
+  return firstNz;
+}
+
 export function resolveSpectrumLmax(ntheta, nphi, quad, requestedLmax = 0) {
   const nyquistPhi = Math.floor((nphi - 1) / 2);
   const maxSafe = Math.max(0, Math.min(ntheta - 1, nyquistPhi));
@@ -719,8 +775,10 @@ function computeShellsSpectrum({
 
   return {
     spectrum: true,
+    vector: false,
     lmax,
     mmax: pmMax,
+    shtMmax,
     quadrature: quad.kind,
     phiUniform: azPlan.uniform,
     ntheta,
@@ -741,6 +799,461 @@ function computeShellsSpectrum({
     radialPl,
     radialPm,
   };
+}
+
+// Core multi-shell Vector Spherical Harmonic (VSH) energy analyzer for v = (v_r, v_theta, v_phi).
+// Decomposes E = (1/2) <|v|^2> into exact orthonormal (Q, S, T) modes:
+//   Poloidal E_pol(l, m) = (1/2) * mu_m * (|q_lm|^2 + |s_lm|^2)
+//   Toroidal E_tor(l, m) = (1/2) * mu_m * |t_lm|^2
+// Equatorial reflection parity (z -> -z):
+//   Sym  (ES flow / quadrupole B): poloidal (l+m even) + toroidal (l+m odd)
+//   Asym (EA flow / dipole B):     poloidal (l+m odd)  + toroidal (l+m even)
+function computeVectorShellsSpectrum({
+  ntheta, nphi, shellCount, readR, readT, readP, quad, azPlan, lmax, radialWeights,
+  includeRadialMaps = false, energyKind = "vector",
+}, report = () => {}) {
+  const pmMax = Math.floor(nphi / 2);
+  const pmCount = pmMax + 1;
+  const shtMmax = Math.min(lmax, Math.floor((nphi - 1) / 2));
+  const shtMCount = shtMmax + 1;
+  const lCount = lmax + 1;
+
+  const Pl = new Float64Array(lCount);
+  const PlPol = new Float64Array(lCount);
+  const PlTor = new Float64Array(lCount);
+  const PlSym = new Float64Array(lCount);
+  const PlAsym = new Float64Array(lCount);
+  const Pm = new Float64Array(pmCount);
+  const PmPol = new Float64Array(pmCount);
+  const PmTor = new Float64Array(pmCount);
+  const PmSym = new Float64Array(pmCount);
+  const PmAsym = new Float64Array(pmCount);
+  const radialMeanSq = new Float64Array(shellCount);
+  const radialPl = includeRadialMaps ? new Float64Array(shellCount * lCount) : null;
+  const radialPm = includeRadialMaps ? new Float64Array(shellCount * pmCount) : null;
+
+  let spatialMeanSq = 0;
+  let zonalPower = 0;
+
+  const { cosTheta, sinTheta, weights: latWeights, symmetric } = quad;
+  const nPairs = Math.floor(ntheta / 2);
+  const hasMid = symmetric && ntheta % 2 === 1;
+  const latRows = symmetric ? nPairs + (hasMid ? 1 : 0) : ntheta;
+
+  const CHUNK = Math.min(shellCount, 16);
+  const rowR = new Float64Array(nphi);
+  const rowT = new Float64Array(nphi);
+  const rowP = new Float64Array(nphi);
+  const fftRRe = new Float64Array(pmCount);
+  const fftRIm = new Float64Array(pmCount);
+  const fftTRe = new Float64Array(pmCount);
+  const fftTIm = new Float64Array(pmCount);
+  const fftPRe = new Float64Array(pmCount);
+  const fftPIm = new Float64Array(pmCount);
+
+  const chunkEvenSize = CHUNK * latRows;
+  const chunkOddSize = CHUNK * nPairs;
+  const rEvenRe = new Float64Array(shtMCount * chunkEvenSize);
+  const rEvenIm = new Float64Array(shtMCount * chunkEvenSize);
+  const tEvenRe = new Float64Array(shtMCount * chunkEvenSize);
+  const tEvenIm = new Float64Array(shtMCount * chunkEvenSize);
+  const pEvenRe = new Float64Array(shtMCount * chunkEvenSize);
+  const pEvenIm = new Float64Array(shtMCount * chunkEvenSize);
+
+  const rOddRe = symmetric ? new Float64Array(shtMCount * chunkOddSize) : null;
+  const rOddIm = symmetric ? new Float64Array(shtMCount * chunkOddSize) : null;
+  const tOddRe = symmetric ? new Float64Array(shtMCount * chunkOddSize) : null;
+  const tOddIm = symmetric ? new Float64Array(shtMCount * chunkOddSize) : null;
+  const pOddRe = symmetric ? new Float64Array(shtMCount * chunkOddSize) : null;
+  const pOddIm = symmetric ? new Float64Array(shtMCount * chunkOddSize) : null;
+
+  const tempRRe = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+  const tempRIm = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+  const tempTRe = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+  const tempTIm = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+  const tempPRe = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+  const tempPIm = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+
+  const seedLog = makeSeedLogConstants(shtMmax);
+  const aCoeff = new Float64Array(lCount);
+  const bCoeff = new Float64Array(lCount);
+  const cCoeff = new Float64Array(lCount);
+  const invSqrtLL1 = new Float64Array(lCount);
+  const pCol = new Float64Array(lCount);
+  const dCol = new Float64Array(lCount);
+  const hCol = new Float64Array(lCount);
+
+  const qReChunk = new Float64Array(CHUNK * lCount);
+  const qImChunk = new Float64Array(CHUNK * lCount);
+  const sReChunk = new Float64Array(CHUNK * lCount);
+  const sImChunk = new Float64Array(CHUNK * lCount);
+  const tReChunk = new Float64Array(CHUNK * lCount);
+  const tImChunk = new Float64Array(CHUNK * lCount);
+  const phiWeights = azPlan.weights;
+
+  const totalSteps = Math.ceil(shellCount / CHUNK) * shtMCount;
+  let completedSteps = 0;
+
+  for (let s0 = 0; s0 < shellCount; s0 += CHUNK) {
+    const sLen = Math.min(CHUNK, shellCount - s0);
+
+    // Pass 1: Azimuthal FFT on (v_r, v_theta, v_phi), exact spatial energy (1/2)<|v|^2>, and exact E(m).
+    for (let cs = 0; cs < sLen; cs++) {
+      const s = s0 + cs;
+      const rw = radialWeights[s];
+      let shellEnergy = 0;
+      const shellPmOffset = includeRadialMaps ? s * pmCount : 0;
+
+      for (let it = 0; it < ntheta; it++) {
+        const wLatHalf = 0.5 * latWeights[it];
+        let rowSq = 0;
+        for (let ip = 0; ip < nphi; ip++) {
+          const vr = readR(s, it, ip);
+          const vt = readT(s, it, ip);
+          const vp = readP(s, it, ip);
+          if (!Number.isFinite(vr) || !Number.isFinite(vt) || !Number.isFinite(vp)) {
+            throw new Error("Cannot compute vector energy spectrum of a field containing non-finite values.");
+          }
+          rowR[ip] = vr;
+          rowT[ip] = vt;
+          rowP[ip] = vp;
+          rowSq += phiWeights[ip] * (vr * vr + vt * vt + vp * vp);
+        }
+        shellEnergy += 0.5 * wLatHalf * rowSq;
+        azPlan.transform(rowR, fftRRe, fftRIm, pmCount);
+        azPlan.transform(rowT, fftTRe, fftTIm, pmCount);
+        azPlan.transform(rowP, fftPRe, fftPIm, pmCount);
+
+        for (let m = 0; m < pmCount; m++) {
+          const mu = m === 0 || (nphi % 2 === 0 && m === pmMax) ? 1 : 2;
+          const e = 0.5 * mu * wLatHalf * (
+            fftRRe[m] * fftRRe[m] + fftRIm[m] * fftRIm[m]
+            + fftTRe[m] * fftTRe[m] + fftTIm[m] * fftTIm[m]
+            + fftPRe[m] * fftPRe[m] + fftPIm[m] * fftPIm[m]
+          );
+          Pm[m] += rw * e;
+          if (includeRadialMaps) radialPm[shellPmOffset + m] += e;
+        }
+
+        if (symmetric) {
+          const base = it * shtMCount;
+          for (let m = 0; m < shtMCount; m++) {
+            tempRRe[base + m] = fftRRe[m];
+            tempRIm[base + m] = fftRIm[m];
+            tempTRe[base + m] = fftTRe[m];
+            tempTIm[base + m] = fftTIm[m];
+            tempPRe[base + m] = fftPRe[m];
+            tempPIm[base + m] = fftPIm[m];
+          }
+        } else {
+          for (let m = 0; m < shtMCount; m++) {
+            const dst = (m * sLen + cs) * latRows + it;
+            rEvenRe[dst] = fftRRe[m];
+            rEvenIm[dst] = fftRIm[m];
+            tEvenRe[dst] = fftTRe[m];
+            tEvenIm[dst] = fftTIm[m];
+            pEvenRe[dst] = fftPRe[m];
+            pEvenIm[dst] = fftPIm[m];
+          }
+        }
+      }
+
+      radialMeanSq[s] = shellEnergy;
+      spatialMeanSq += rw * shellEnergy;
+
+      if (symmetric) {
+        for (let m = 0; m < shtMCount; m++) {
+          const evenBase = (m * sLen + cs) * latRows;
+          const oddBase = (m * sLen + cs) * nPairs;
+          for (let j = 0; j < nPairs; j++) {
+            const k = ntheta - 1 - j;
+            const nIdx = j * shtMCount + m;
+            const sIdx = k * shtMCount + m;
+            rEvenRe[evenBase + j] = tempRRe[nIdx] + tempRRe[sIdx];
+            rEvenIm[evenBase + j] = tempRIm[nIdx] + tempRIm[sIdx];
+            rOddRe[oddBase + j] = tempRRe[nIdx] - tempRRe[sIdx];
+            rOddIm[oddBase + j] = tempRIm[nIdx] - tempRIm[sIdx];
+
+            tEvenRe[evenBase + j] = tempTRe[nIdx] + tempTRe[sIdx];
+            tEvenIm[evenBase + j] = tempTIm[nIdx] + tempTIm[sIdx];
+            tOddRe[oddBase + j] = tempTRe[nIdx] - tempTRe[sIdx];
+            tOddIm[oddBase + j] = tempTIm[nIdx] - tempTIm[sIdx];
+
+            pEvenRe[evenBase + j] = tempPRe[nIdx] + tempPRe[sIdx];
+            pEvenIm[evenBase + j] = tempPIm[nIdx] + tempPIm[sIdx];
+            pOddRe[oddBase + j] = tempPRe[nIdx] - tempPRe[sIdx];
+            pOddIm[oddBase + j] = tempPIm[nIdx] - tempPIm[sIdx];
+          }
+          if (hasMid) {
+            const mIdx = nPairs * shtMCount + m;
+            rEvenRe[evenBase + nPairs] = tempRRe[mIdx];
+            rEvenIm[evenBase + nPairs] = tempRIm[mIdx];
+            tEvenRe[evenBase + nPairs] = tempTRe[mIdx];
+            tEvenIm[evenBase + nPairs] = tempTIm[mIdx];
+            pEvenRe[evenBase + nPairs] = tempPRe[mIdx];
+            pEvenIm[evenBase + nPairs] = tempPIm[mIdx];
+          }
+        }
+      }
+    }
+
+    // Pass 2: Shared VSH basis (P_l^m, D_l^m, H_l^m) projection across all shells in this chunk.
+    for (let m = 0; m < shtMCount; m++) {
+      const len = lmax - m + 1;
+      const mu = m === 0 ? 1 : 2;
+      buildVectorRecurrenceCoeffs(m, lmax, aCoeff, bCoeff, cCoeff, invSqrtLL1);
+      qReChunk.fill(0, 0, sLen * len);
+      qImChunk.fill(0, 0, sLen * len);
+      sReChunk.fill(0, 0, sLen * len);
+      sImChunk.fill(0, 0, sLen * len);
+      tReChunk.fill(0, 0, sLen * len);
+      tImChunk.fill(0, 0, sLen * len);
+
+      for (let j = 0; j < latRows; j++) {
+        const firstNz = fillVectorBasisColumn(
+          m, lmax, cosTheta[j], sinTheta[j], seedLog[m], aCoeff, bCoeff, cCoeff, pCol, dCol, hCol,
+        );
+        if (firstNz >= len) continue;
+        const wHalf = 0.5 * latWeights[j];
+
+        if (symmetric) {
+          const isMid = hasMid && j === nPairs;
+          const firstEven = firstNz + (firstNz & 1);
+          const firstOdd = firstNz + ((firstNz & 1) ? 0 : 1);
+          for (let cs = 0; cs < sLen; cs++) {
+            const eIdx = (m * sLen + cs) * latRows + j;
+            const rER = wHalf * rEvenRe[eIdx];
+            const rEI = wHalf * rEvenIm[eIdx];
+            const tER = wHalf * tEvenRe[eIdx];
+            const tEI = wHalf * tEvenIm[eIdx];
+            const pER = wHalf * pEvenRe[eIdx];
+            const pEI = wHalf * pEvenIm[eIdx];
+            const cBase = cs * len;
+
+            if (isMid) {
+              // At equator (theta = pi/2): even k has P, H nonzero (D = 0); odd k has D nonzero (P = H = 0).
+              for (let k = firstEven; k < len; k += 2) {
+                const P = pCol[k];
+                const H = hCol[k];
+                const ci = cBase + k;
+                qReChunk[ci] += rER * P;
+                qImChunk[ci] += rEI * P;
+                sReChunk[ci] += pEI * H;
+                sImChunk[ci] -= pER * H;
+                tReChunk[ci] -= tEI * H;
+                tImChunk[ci] += tER * H;
+              }
+              for (let k = firstOdd; k < len; k += 2) {
+                const D = dCol[k];
+                const ci = cBase + k;
+                sReChunk[ci] += tER * D;
+                sImChunk[ci] += tEI * D;
+                tReChunk[ci] += pER * D;
+                tImChunk[ci] += pEI * D;
+              }
+            } else {
+              const oIdx = (m * sLen + cs) * nPairs + j;
+              const rOR = wHalf * rOddRe[oIdx];
+              const rOI = wHalf * rOddIm[oIdx];
+              const tOR = wHalf * tOddRe[oIdx];
+              const tOI = wHalf * tOddIm[oIdx];
+              const pOR = wHalf * pOddRe[oIdx];
+              const pOI = wHalf * pOddIm[oIdx];
+
+              // Even k (l+m even): P, H are even in x; D is odd in x.
+              for (let k = firstEven; k < len; k += 2) {
+                const P = pCol[k];
+                const D = dCol[k];
+                const H = hCol[k];
+                const ci = cBase + k;
+                qReChunk[ci] += rER * P;
+                qImChunk[ci] += rEI * P;
+                sReChunk[ci] += tOR * D + pEI * H;
+                sImChunk[ci] += tOI * D - pER * H;
+                tReChunk[ci] += pOR * D - tEI * H;
+                tImChunk[ci] += pOI * D + tER * H;
+              }
+              // Odd k (l+m odd): P, H are odd in x; D is even in x.
+              for (let k = firstOdd; k < len; k += 2) {
+                const P = pCol[k];
+                const D = dCol[k];
+                const H = hCol[k];
+                const ci = cBase + k;
+                qReChunk[ci] += rOR * P;
+                qImChunk[ci] += rOI * P;
+                sReChunk[ci] += tER * D + pOI * H;
+                sImChunk[ci] += tEI * D - pOR * H;
+                tReChunk[ci] += pER * D - tOI * H;
+                tImChunk[ci] += pEI * D + tOR * H;
+              }
+            }
+          }
+        } else {
+          for (let cs = 0; cs < sLen; cs++) {
+            const idx = (m * sLen + cs) * latRows + j;
+            const rR = wHalf * rEvenRe[idx];
+            const rI = wHalf * rEvenIm[idx];
+            const tR = wHalf * tEvenRe[idx];
+            const tI = wHalf * tEvenIm[idx];
+            const pR = wHalf * pEvenRe[idx];
+            const pI = wHalf * pEvenIm[idx];
+            const cBase = cs * len;
+            for (let k = firstNz; k < len; k++) {
+              const P = pCol[k];
+              const D = dCol[k];
+              const H = hCol[k];
+              const ci = cBase + k;
+              qReChunk[ci] += rR * P;
+              qImChunk[ci] += rI * P;
+              sReChunk[ci] += tR * D + pI * H;
+              sImChunk[ci] += tI * D - pR * H;
+              tReChunk[ci] += pR * D - tI * H;
+              tImChunk[ci] += pI * D + tR * H;
+            }
+          }
+        }
+      }
+
+      for (let cs = 0; cs < sLen; cs++) {
+        const s = s0 + cs;
+        const rw = radialWeights[s];
+        const cBase = cs * len;
+        const rPlOffset = includeRadialMaps ? s * lCount : 0;
+        for (let k = 0; k < len; k++) {
+          const l = m + k;
+          const ci = cBase + k;
+          const inv = invSqrtLL1[k];
+          const qr = qReChunk[ci];
+          const qi = qImChunk[ci];
+          const sr = sReChunk[ci] * inv;
+          const si = sImChunk[ci] * inv;
+          const tr = tReChunk[ci] * inv;
+          const ti = tImChunk[ci] * inv;
+
+          const ePol = 0.5 * mu * (qr * qr + qi * qi + sr * sr + si * si);
+          const eTor = 0.5 * mu * (tr * tr + ti * ti);
+          const eTot = ePol + eTor;
+          const wPol = rw * ePol;
+          const wTor = rw * eTor;
+          const wTot = wPol + wTor;
+
+          Pl[l] += wTot;
+          PlPol[l] += wPol;
+          PlTor[l] += wTor;
+          PmPol[m] += wPol;
+          PmTor[m] += wTor;
+
+          if ((k & 1) === 0) {
+            PlSym[l] += wPol;
+            PlAsym[l] += wTor;
+            PmSym[m] += wPol;
+            PmAsym[m] += wTor;
+          } else {
+            PlAsym[l] += wPol;
+            PlSym[l] += wTor;
+            PmAsym[m] += wPol;
+            PmSym[m] += wTor;
+          }
+
+          if (m === 0) zonalPower += wTot;
+          if (includeRadialMaps) radialPl[rPlOffset + l] += eTot;
+        }
+      }
+
+      completedSteps++;
+      if (completedSteps % 8 === 0 || completedSteps === totalSteps) {
+        report({ label: `Computing ${energyKind} spectrum`, fraction: completedSteps / Math.max(1, totalSteps) });
+      }
+    }
+  }
+
+  // For full 3-component vectors, 2 * E(l) = <|v_l|^2> matches Mauersberger-Lowes R(l) directly.
+  const RlLowes = new Float64Array(lCount);
+  let spectralSumL = 0;
+  let polTotal = 0;
+  let torTotal = 0;
+  let symTotal = 0;
+  for (let l = 0; l < lCount; l++) {
+    spectralSumL += Pl[l];
+    polTotal += PlPol[l];
+    torTotal += PlTor[l];
+    symTotal += PlSym[l];
+    RlLowes[l] = 2 * Pl[l];
+  }
+  let spectralSumM = 0;
+  for (let m = 0; m < pmCount; m++) spectralSumM += Pm[m];
+
+  const parsevalRatioL = spatialMeanSq > 0 ? spectralSumL / spatialMeanSq : 1;
+  const parsevalRatioM = spatialMeanSq > 0 ? spectralSumM / spatialMeanSq : 1;
+  const poloidalFraction = spectralSumL > 0 ? polTotal / spectralSumL : 0;
+  const toroidalFraction = spectralSumL > 0 ? torTotal / spectralSumL : 0;
+  const zonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
+  const symFraction = spectralSumL > 0 ? symTotal / spectralSumL : 0;
+
+  return {
+    spectrum: true,
+    vector: true,
+    energyKind,
+    lmax,
+    mmax: pmMax,
+    shtMmax,
+    quadrature: quad.kind,
+    phiUniform: azPlan.uniform,
+    ntheta,
+    nphi,
+    Pl,
+    PlPol,
+    PlTor,
+    PlSym,
+    PlAsym,
+    RlLowes,
+    Pm,
+    PmPol,
+    PmTor,
+    PmSym,
+    PmAsym,
+    spatialMeanSq,
+    spectralSumL,
+    spectralSumM,
+    parsevalRatioL,
+    parsevalRatioM,
+    poloidalFraction,
+    toroidalFraction,
+    zonalFraction,
+    symFraction,
+    radialMeanSq,
+    radialPl,
+    radialPm,
+  };
+}
+
+function selectVolumeRadialShells(metadata, coords, rMin, rMax) {
+  const { nr } = metadata;
+  const rAxis = coords?.r
+    ? Float64Array.from(coords.r, Number)
+    : Float64Array.from({ length: nr }, (_, ir) => {
+        const ri = Number(metadata.r_inner ?? 0);
+        const ro = Number(metadata.r_outer ?? 1);
+        return ri + ((ro - ri) * ir) / (nr - 1);
+      });
+  const rScale = Math.max(1, Math.abs(rAxis[rAxis.length - 1]) || 1);
+  const tol = 1e-9 * rScale;
+
+  const shellIndices = [];
+  const shellRadii = [];
+  for (let ir = 0; ir < nr; ir++) {
+    const r = rAxis[ir];
+    if (r >= rMin - tol && r <= rMax + tol) {
+      shellIndices.push(ir);
+      shellRadii.push(r);
+    }
+  }
+  if (shellIndices.length === 0) {
+    throw new Error("No radial shells fall inside the requested radial range.");
+  }
+  const radii = Float64Array.from(shellRadii);
+  const { weights: rWeights } = radialVolumeWeights(radii);
+  return { shellIndices, radii, rWeights };
 }
 
 export function computeSurfaceSpectrum({ values, theta, phi, ntheta, nphi, lmax = 0 }, report = () => {}) {
@@ -785,34 +1298,10 @@ export function computeVolumeSpectrum({
     throw new Error("Volume dimensions do not match the field.");
   }
 
-  const rAxis = coords?.r
-    ? Float64Array.from(coords.r, Number)
-    : Float64Array.from({ length: nr }, (_, ir) => {
-        const ri = Number(metadata.r_inner ?? 0);
-        const ro = Number(metadata.r_outer ?? 1);
-        return ri + ((ro - ri) * ir) / (nr - 1);
-      });
-  const rScale = Math.max(1, Math.abs(rAxis[rAxis.length - 1]) || 1);
-  const tol = 1e-9 * rScale;
-
-  const shellIndices = [];
-  const shellRadii = [];
-  for (let ir = 0; ir < nr; ir++) {
-    const r = rAxis[ir];
-    if (r >= rMin - tol && r <= rMax + tol) {
-      shellIndices.push(ir);
-      shellRadii.push(r);
-    }
-  }
-  if (shellIndices.length === 0) {
-    throw new Error("No radial shells fall inside the requested radial range.");
-  }
-
+  const { shellIndices, radii, rWeights } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
   const quad = detectLatitudeQuadrature(coords?.theta ?? null, ntheta);
   const azPlan = createAzimuthalPlan(coords?.phi ?? null, nphi);
   const resolvedLmax = resolveSpectrumLmax(ntheta, nphi, quad, lmax);
-  const radii = Float64Array.from(shellRadii);
-  const { weights: rWeights } = radialVolumeWeights(radii);
   const stride = ntheta * nphi;
 
   const result = computeShellsSpectrum({
@@ -825,6 +1314,84 @@ export function computeVolumeSpectrum({
     lmax: resolvedLmax,
     radialWeights: rWeights,
     includeRadialMaps,
+  }, report);
+  result.scope = "volume";
+  result.radii = radii;
+  result.rOuter = Number(metadata.r_outer) || radii[radii.length - 1] || 1;
+  result.shellCount = shellIndices.length;
+  return result;
+}
+
+export function computeVectorSurfaceSpectrum({
+  vr, vt, vp, theta, phi, ntheta, nphi, lmax = 0, energyKind = "vector",
+}, report = () => {}) {
+  const nt = Number.isInteger(ntheta) ? ntheta : theta?.length;
+  const np = Number.isInteger(nphi) ? nphi : phi?.length;
+  if (!Number.isInteger(nt) || !Number.isInteger(np) || nt < 2 || np < 2) {
+    throw new Error("Vector surface spectrum requires valid (ntheta, nphi) dimensions.");
+  }
+  const expected = nt * np;
+  if (!vr || !vt || !vp || vr.length !== expected || vt.length !== expected || vp.length !== expected) {
+    throw new Error("Vector surface component lengths do not match ntheta * nphi.");
+  }
+  const quad = detectLatitudeQuadrature(theta, nt);
+  const azPlan = createAzimuthalPlan(phi, np);
+  const resolvedLmax = resolveSpectrumLmax(nt, np, quad, lmax);
+  const result = computeVectorShellsSpectrum({
+    ntheta: nt,
+    nphi: np,
+    shellCount: 1,
+    readR: (_s, it, ip) => vr[it * np + ip],
+    readT: (_s, it, ip) => vt[it * np + ip],
+    readP: (_s, it, ip) => vp[it * np + ip],
+    quad,
+    azPlan,
+    lmax: resolvedLmax,
+    radialWeights: new Float64Array([1]),
+    includeRadialMaps: false,
+    energyKind,
+  }, report);
+  result.scope = "surface";
+  return result;
+}
+
+export function computeVectorVolumeSpectrum({
+  vr, vt, vp, metadata, coords, rMin = -Infinity, rMax = Infinity, lmax = 0,
+  includeRadialMaps = true, energyKind = "vector",
+}, report = () => {}) {
+  const { nr, ntheta, nphi } = metadata || {};
+  if (![nr, ntheta, nphi].every(n => Number.isInteger(n) && n >= 2)) {
+    throw new Error("Vector volume spectrum requires valid (nr, ntheta, nphi) dimensions.");
+  }
+  const expected = nr * ntheta * nphi;
+  for (const comp of [vr, vt, vp]) {
+    const len = comp?.mode
+      ? (comp.mode === "mean" ? comp.mean?.length * comp.nphi : comp.source?.length)
+      : comp?.length;
+    if (len !== expected) {
+      throw new Error("Vector volume dimensions do not match the component fields.");
+    }
+  }
+
+  const { shellIndices, radii, rWeights } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
+  const quad = detectLatitudeQuadrature(coords?.theta ?? null, ntheta);
+  const azPlan = createAzimuthalPlan(coords?.phi ?? null, nphi);
+  const resolvedLmax = resolveSpectrumLmax(ntheta, nphi, quad, lmax);
+  const stride = ntheta * nphi;
+
+  const result = computeVectorShellsSpectrum({
+    ntheta,
+    nphi,
+    shellCount: shellIndices.length,
+    readR: (s, it, ip) => volumeDisplayValue(vr, shellIndices[s] * stride + it * nphi + ip),
+    readT: (s, it, ip) => volumeDisplayValue(vt, shellIndices[s] * stride + it * nphi + ip),
+    readP: (s, it, ip) => volumeDisplayValue(vp, shellIndices[s] * stride + it * nphi + ip),
+    quad,
+    azPlan,
+    lmax: resolvedLmax,
+    radialWeights: rWeights,
+    includeRadialMaps,
+    energyKind,
   }, report);
   result.scope = "volume";
   result.radii = radii;
@@ -868,47 +1435,63 @@ export function spectrumToCsv(primary, options = {}) {
     return lines.join("\n") + "\n";
   }
 
-  if (mode === "order") {
-    const header = ["m", `P_m(${label1})`];
-    if (secondary) header.push(`P_m(${label2})`);
+  if (mode === "order" || mode === "pol-tor-m") {
+    const colsFor = (spec, lbl) => (spec.vector
+      ? [`E_m(${lbl})`, `E_m_pol(${lbl})`, `E_m_tor(${lbl})`, `E_m_sym(${lbl})`, `E_m_asym(${lbl})`]
+      : [`P_m(${lbl})`]);
+    const valsFor = (spec, m) => {
+      if (spec.vector) {
+        const shtLimit = spec.shtMmax ?? spec.lmax;
+        return [
+          m <= spec.mmax ? spec.Pm[m].toExponential(8) : "",
+          m <= shtLimit && spec.PmPol ? spec.PmPol[m].toExponential(8) : "",
+          m <= shtLimit && spec.PmTor ? spec.PmTor[m].toExponential(8) : "",
+          m <= shtLimit && spec.PmSym ? spec.PmSym[m].toExponential(8) : "",
+          m <= shtLimit && spec.PmAsym ? spec.PmAsym[m].toExponential(8) : "",
+        ];
+      }
+      return [m <= spec.mmax ? spec.Pm[m].toExponential(8) : ""];
+    };
+    const header = ["m", ...colsFor(primary, label1)];
+    if (secondary) header.push(...colsFor(secondary, label2));
     lines.push(header.join(","));
     const maxM = Math.max(primary.mmax, secondary ? secondary.mmax : 0);
     for (let m = 0; m <= maxM; m++) {
-      const row = [String(m), m <= primary.mmax ? primary.Pm[m].toExponential(8) : ""];
-      if (secondary) row.push(m <= secondary.mmax ? secondary.Pm[m].toExponential(8) : "");
+      const row = [String(m), ...valsFor(primary, m)];
+      if (secondary) row.push(...valsFor(secondary, m));
       lines.push(row.join(","));
     }
     return lines.join("\n") + "\n";
   }
 
-  const header = [
-    "l",
-    `P_l(${label1})`,
-    `P_l_sym(${label1})`,
-    `P_l_asym(${label1})`,
-    `R_l_lowes(${label1})`,
-  ];
-  if (secondary) {
-    header.push(`P_l(${label2})`, `P_l_sym(${label2})`, `P_l_asym(${label2})`, `R_l_lowes(${label2})`);
-  }
+  const degreeColsFor = (spec, lbl) => (spec.vector
+    ? [`E_l(${lbl})`, `E_l_pol(${lbl})`, `E_l_tor(${lbl})`, `E_l_sym(${lbl})`, `E_l_asym(${lbl})`]
+    : [`P_l(${lbl})`, `P_l_sym(${lbl})`, `P_l_asym(${lbl})`, `R_l_lowes(${lbl})`]);
+  const degreeValsFor = (spec, l) => {
+    if (spec.vector) {
+      return [
+        l <= spec.lmax ? spec.Pl[l].toExponential(8) : "",
+        l <= spec.lmax && spec.PlPol ? spec.PlPol[l].toExponential(8) : "",
+        l <= spec.lmax && spec.PlTor ? spec.PlTor[l].toExponential(8) : "",
+        l <= spec.lmax ? spec.PlSym[l].toExponential(8) : "",
+        l <= spec.lmax ? spec.PlAsym[l].toExponential(8) : "",
+      ];
+    }
+    return [
+      l <= spec.lmax ? spec.Pl[l].toExponential(8) : "",
+      l <= spec.lmax ? spec.PlSym[l].toExponential(8) : "",
+      l <= spec.lmax ? spec.PlAsym[l].toExponential(8) : "",
+      l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "",
+    ];
+  };
+
+  const header = ["l", ...degreeColsFor(primary, label1)];
+  if (secondary) header.push(...degreeColsFor(secondary, label2));
   lines.push(header.join(","));
   const maxL = Math.max(primary.lmax, secondary ? secondary.lmax : 0);
   for (let l = 0; l <= maxL; l++) {
-    const row = [
-      String(l),
-      l <= primary.lmax ? primary.Pl[l].toExponential(8) : "",
-      l <= primary.lmax ? primary.PlSym[l].toExponential(8) : "",
-      l <= primary.lmax ? primary.PlAsym[l].toExponential(8) : "",
-      l <= primary.lmax ? primary.RlLowes[l].toExponential(8) : "",
-    ];
-    if (secondary) {
-      row.push(
-        l <= secondary.lmax ? secondary.Pl[l].toExponential(8) : "",
-        l <= secondary.lmax ? secondary.PlSym[l].toExponential(8) : "",
-        l <= secondary.lmax ? secondary.PlAsym[l].toExponential(8) : "",
-        l <= secondary.lmax ? secondary.RlLowes[l].toExponential(8) : "",
-      );
-    }
+    const row = [String(l), ...degreeValsFor(primary, l)];
+    if (secondary) row.push(...degreeValsFor(secondary, l));
     lines.push(row.join(","));
   }
   return lines.join("\n") + "\n";
