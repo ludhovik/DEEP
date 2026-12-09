@@ -291,6 +291,8 @@ export function createRealFftPlan(n) {
     throw new Error("Azimuthal FFT requires at least two longitude points.");
   }
   const invN = 1 / n;
+  const pairMax = Math.floor((n - 1) / 2);
+  const even = n % 2 === 0;
   if (isPowerOfTwo(n)) {
     const re = new Float64Array(n);
     const im = new Float64Array(n);
@@ -307,6 +309,21 @@ export function createRealFftPlan(n) {
           outIm[m] = im[m] * invN;
         }
       },
+      // Synthesize real signal out[k] = inRe[0] + sum_{m=1}^{pairMax} 2 Re(in[m] e^{+i 2pi m k / n}) + even*inRe[n/2]*(-1)^k
+      inverse(inRe, inIm, out) {
+        re.fill(0);
+        im.fill(0);
+        re[0] = inRe[0];
+        for (let m = 1; m <= pairMax; m++) {
+          re[m] = inRe[m];
+          im[m] = -inIm[m];
+          re[n - m] = inRe[m];
+          im[n - m] = inIm[m];
+        }
+        if (even) re[n >> 1] = inRe[n >> 1];
+        fftRadix2(re, im, false);
+        for (let k = 0; k < n; k++) out[k] = re[k];
+      },
     };
   }
 
@@ -318,6 +335,8 @@ export function createRealFftPlan(n) {
   const bIm = new Float64Array(mLen);
   const aRe = new Float64Array(mLen);
   const aIm = new Float64Array(mLen);
+  const fullRe = new Float64Array(n);
+  const fullIm = new Float64Array(n);
 
   for (let k = 0; k < n; k++) {
     const mod = (k * k) % (2 * n);
@@ -358,6 +377,35 @@ export function createRealFftPlan(n) {
         const cIm = aIm[m];
         outRe[m] = (cRe * chirpRe[m] - cIm * chirpIm[m]) * invN;
         outIm[m] = (cRe * chirpIm[m] + cIm * chirpRe[m]) * invN;
+      }
+    },
+    inverse(inRe, inIm, out) {
+      fullRe.fill(0);
+      fullIm.fill(0);
+      fullRe[0] = inRe[0];
+      for (let m = 1; m <= pairMax; m++) {
+        fullRe[m] = inRe[m];
+        fullIm[m] = -inIm[m];
+        fullRe[n - m] = inRe[m];
+        fullIm[n - m] = inIm[m];
+      }
+      if (even) fullRe[n >> 1] = inRe[n >> 1];
+      aRe.fill(0);
+      aIm.fill(0);
+      for (let k = 0; k < n; k++) {
+        aRe[k] = fullRe[k] * chirpRe[k] - fullIm[k] * chirpIm[k];
+        aIm[k] = fullRe[k] * chirpIm[k] + fullIm[k] * chirpRe[k];
+      }
+      fftRadix2(aRe, aIm, false);
+      for (let i = 0; i < mLen; i++) {
+        const tRe = aRe[i] * bRe[i] - aIm[i] * bIm[i];
+        const tIm = aRe[i] * bIm[i] + aIm[i] * bRe[i];
+        aRe[i] = tRe;
+        aIm[i] = tIm;
+      }
+      fftRadix2(aRe, aIm, true);
+      for (let k = 0; k < n; k++) {
+        out[k] = aRe[k] * chirpRe[k] - aIm[k] * chirpIm[k];
       }
     },
   };
@@ -435,8 +483,15 @@ function maxMatrixAmplification(C, rows, cols) {
   return Math.sqrt(cols * maxNorm2);
 }
 
+function wrapAnglePi(a) {
+  let x = (a + Math.PI) % TAU;
+  if (x < 0) x += TAU;
+  return x - Math.PI;
+}
+
 function createAzimuthalPlan(phi, nphi) {
   const weights = longitudeWeights(phi, nphi);
+  const maxM = Math.floor(nphi / 2);
   let uniform = true;
   if (phi != null) {
     const step = TAU / nphi;
@@ -454,23 +509,135 @@ function createAzimuthalPlan(phi, nphi) {
     return {
       uniform: true,
       weights,
+      fitMmax: maxM,
       transform: fft.transform,
     };
   }
 
-  // Nonuniform trigonometric harmonic fit:
-  // On well-conditioned grids, exact trigonometric collocation (A * c = f in shifted angle psi = phi - phi_0)
-  // reproduces EVERY resolvable Fourier mode 0 <= m <= floor((nphi-1)/2) (and Nyquist for even nphi) to
-  // machine precision and matches the uniform DFT continuously across the uniformity tolerance.
-  // On severely clustered/ill-conditioned grids, it steps down to conditioned weighted least squares.
   const phiArr = Float64Array.from(phi, Number);
   const phi0 = phiArr[0];
-  const psi = new Float64Array(nphi);
-  for (let k = 0; k < nphi; k++) psi[k] = phiArr[k] - phi0;
-
-  const maxM = Math.floor(nphi / 2);
   const pairMmax = Math.floor((nphi - 1) / 2);
   const hasNyquist = nphi % 2 === 0;
+
+  // Tier 1: O(N log N) Taylor-FFT preconditioned trigonometric collocation for nearly uniform
+  // grids of ANY size (including nphi > 512). By Bernstein's inequality, contraction is guaranteed
+  // whenever max_k |maxM * delta_k| <= 0.4, giving machine-precision coefficients up to full Nyquist.
+  let meanShift = 0;
+  for (let k = 0; k < nphi; k++) {
+    meanShift += wrapAnglePi(phiArr[k] - phi0 - (TAU * k) / nphi);
+  }
+  const phiRef = phi0 + meanShift / nphi;
+  const delta = new Float64Array(nphi);
+  let maxDelta = 0;
+  for (let k = 0; k < nphi; k++) {
+    const d = wrapAnglePi(phiArr[k] - phiRef - (TAU * k) / nphi);
+    delta[k] = d;
+    if (Math.abs(d) > maxDelta) maxDelta = Math.abs(d);
+  }
+  if (maxDelta > 0 && maxM * maxDelta <= 0.4) {
+    const fft = createRealFftPlan(nphi);
+    const fullCount = maxM + 1;
+    const uDelta = Float64Array.from(delta, d => d / maxDelta);
+    const uPow = new Float64Array(nphi);
+    const cRe = new Float64Array(fullCount);
+    const cIm = new Float64Array(fullCount);
+    const dRe = new Float64Array(fullCount);
+    const dIm = new Float64Array(fullCount);
+    const rRe = new Float64Array(fullCount);
+    const rIm = new Float64Array(fullCount);
+    const evalBuf = new Float64Array(nphi);
+    const derivBuf = new Float64Array(nphi);
+    const resBuf = new Float64Array(nphi);
+    const maxEta = maxM * maxDelta;
+
+    const evalAtNodes = (inRe, inIm, out) => {
+      fft.inverse(inRe, inIm, out);
+      uPow.fill(1);
+      dRe[0] = 0;
+      dIm[0] = 0;
+      for (let m = 1; m <= pairMmax; m++) {
+        dRe[m] = inRe[m];
+        dIm[m] = inIm[m];
+      }
+      let nyqScale = 1;
+      let nyqSign = 1;
+      let etaPow = 1;
+      for (let p = 1; p <= 24; p++) {
+        etaPow *= maxEta / p;
+        if (etaPow < 1e-17) break;
+        const scaleStep = maxDelta / p;
+        for (let m = 1; m <= pairMmax; m++) {
+          const f = m * scaleStep;
+          const prevRe = dRe[m];
+          const prevIm = dIm[m];
+          dRe[m] = -f * prevIm;
+          dIm[m] = f * prevRe;
+        }
+        if (hasNyquist) {
+          if ((p & 1) === 1) {
+            dRe[maxM] = 0;
+            dIm[maxM] = 0;
+          } else {
+            nyqSign = -nyqSign;
+            nyqScale *= (maxEta * maxEta) / (p * (p - 1));
+            dRe[maxM] = nyqSign * nyqScale * inRe[maxM];
+            dIm[maxM] = 0;
+          }
+        }
+        fft.inverse(dRe, dIm, derivBuf);
+        for (let k = 0; k < nphi; k++) {
+          uPow[k] *= uDelta[k];
+          out[k] += uPow[k] * derivBuf[k];
+        }
+      }
+    };
+
+    return {
+      uniform: false,
+      weights,
+      fitMmax: maxM,
+      transform(row, outRe, outIm, mCount) {
+        let rowNorm = 0;
+        for (let k = 0; k < nphi; k++) {
+          const av = Math.abs(row[k]);
+          if (av > rowNorm) rowNorm = av;
+        }
+        if (rowNorm === 0) {
+          for (let m = 0; m < mCount; m++) { outRe[m] = 0; outIm[m] = 0; }
+          return;
+        }
+        fft.transform(row, cRe, cIm, fullCount);
+        const tol = 1e-14 * rowNorm;
+        for (let iter = 0; iter < 50; iter++) {
+          evalAtNodes(cRe, cIm, evalBuf);
+          let maxRes = 0;
+          for (let k = 0; k < nphi; k++) {
+            const r = row[k] - evalBuf[k];
+            resBuf[k] = r;
+            const ar = Math.abs(r);
+            if (ar > maxRes) maxRes = ar;
+          }
+          if (maxRes <= tol) break;
+          fft.transform(resBuf, rRe, rIm, fullCount);
+          for (let m = 0; m < fullCount; m++) {
+            cRe[m] += rRe[m];
+            cIm[m] += rIm[m];
+          }
+        }
+        for (let m = 0; m < mCount; m++) {
+          outRe[m] = cRe[m];
+          outIm[m] = m === 0 || (hasNyquist && m === maxM) ? 0 : cIm[m];
+        }
+      },
+    };
+  }
+
+  // Tier 2 & 3: General nonuniform trigonometric harmonic fit.
+  // Well-conditioned grids up to nphi <= 512 use exact square trigonometric collocation;
+  // ill-conditioned or very large nonuniform grids step down via conditioned weighted least squares
+  // and report their exact fitted cutoff fitMmax so uncomputed orders are never exported as zero.
+  const psi = new Float64Array(nphi);
+  for (let k = 0; k < nphi; k++) psi[k] = phiArr[k] - phi0;
   const MAX_AMP = 50;
 
   const buildBasis = (mPair, includeNyquist) => {
@@ -493,7 +660,6 @@ function createAzimuthalPlan(phi, nphi) {
   let fitPairM = 0;
   let fitNyquist = false;
 
-  // 1. Try exact square trigonometric collocation (fast O(nphi^3) once per spectrum for nphi <= 512).
   if (nphi <= 512) {
     const { A } = buildBasis(pairMmax, hasNyquist);
     const I = new Float64Array(nphi * nphi);
@@ -506,8 +672,6 @@ function createAzimuthalPlan(phi, nphi) {
     }
   }
 
-  // 2. Fallback for ill-conditioned / very large nonuniform grids: weighted least squares
-  // (A^T W A) c = A^T W f stepping down the fitted harmonic band until well-conditioned.
   if (!coeffsMat) {
     let mTry = Math.min(pairMmax, 128);
     while (mTry >= 1) {
@@ -540,8 +704,9 @@ function createAzimuthalPlan(phi, nphi) {
     }
   }
 
-  const wRe = new Float64Array((maxM + 1) * nphi);
-  const wIm = new Float64Array((maxM + 1) * nphi);
+  const fitMmax = fitNyquist ? maxM : fitPairM;
+  const wRe = new Float64Array((fitMmax + 1) * nphi);
+  const wIm = new Float64Array((fitMmax + 1) * nphi);
   if (coeffsMat) {
     for (let k = 0; k < nphi; k++) wRe[k] = coeffsMat[k];
     for (let m = 1; m <= fitPairM; m++) {
@@ -565,13 +730,14 @@ function createAzimuthalPlan(phi, nphi) {
   return {
     uniform: false,
     weights,
-    fitMmax: fitNyquist ? maxM : fitPairM,
+    fitMmax,
     transform(row, outRe, outIm, mCount) {
+      const limit = Math.min(mCount, fitMmax + 1);
       let sum0 = 0;
       for (let k = 0; k < nphi; k++) sum0 += wRe[k] * row[k];
       outRe[0] = sum0;
       outIm[0] = 0;
-      for (let m = 1; m < mCount; m++) {
+      for (let m = 1; m < limit; m++) {
         let re = 0;
         let im = 0;
         const rowOff = m * nphi;
@@ -582,6 +748,10 @@ function createAzimuthalPlan(phi, nphi) {
         }
         outRe[m] = re;
         outIm[m] = im;
+      }
+      for (let m = limit; m < mCount; m++) {
+        outRe[m] = 0;
+        outIm[m] = 0;
       }
     },
   };
@@ -733,11 +903,16 @@ export function resolveSpectrumLmax(ntheta, nphi, quad, requestedLmax = 0) {
 function computeShellsSpectrum({
   ntheta, nphi, shellCount, readValue, quad, azPlan, lmax, radialWeights, includeRadialMaps = false,
 }, report = () => {}) {
-  const pmMax = Math.floor(nphi / 2);
+  const gridMmax = Math.floor(nphi / 2);
+  const fitMmax = Number.isInteger(azPlan.fitMmax) ? Math.min(gridMmax, Math.max(0, azPlan.fitMmax)) : gridMmax;
+  const pmMax = fitMmax;
   const pmCount = pmMax + 1;
-  const shtMmax = Math.min(lmax, Math.floor((nphi - 1) / 2));
+  const shtMmax = Math.min(lmax, Math.floor((nphi - 1) / 2), fitMmax);
   const shtMCount = shtMmax + 1;
   const lCount = lmax + 1;
+  const completeLmax = Math.min(lmax, shtMmax);
+  const ordersTruncated = pmMax < gridMmax;
+  const incompleteDegrees = lmax > completeLmax;
 
   const Pl = new Float64Array(lCount);
   const PlSym = new Float64Array(lCount);
@@ -805,7 +980,7 @@ function computeShellsSpectrum({
         azPlan.transform(rowBuf, fftRe, fftIm, pmCount);
 
         for (let m = 0; m < pmCount; m++) {
-          const mu = m === 0 || (nphi % 2 === 0 && m === pmMax) ? 1 : 2;
+          const mu = m === 0 || (nphi % 2 === 0 && m === gridMmax) ? 1 : 2;
           const p = mu * wLatHalf * (fftRe[m] * fftRe[m] + fftIm[m] * fftIm[m]);
           Pm[m] += rw * p;
           if (includeRadialMaps) radialPm[shellPmOffset + m] += p;
@@ -948,7 +1123,8 @@ function computeShellsSpectrum({
   const parsevalRatioL = spatialMeanSq > 0 ? spectralSumL / spatialMeanSq : 1;
   const parsevalRatioM = spatialMeanSq > 0 ? spectralSumM / spatialMeanSq : 1;
   // Full-field m=0 fraction agrees with P(m=0)/<f^2> regardless of manual lmax truncation.
-  const zonalFraction = spectralSumM > 0 ? Pm[0] / spectralSumM : 0;
+  const zonalDenom = ordersTruncated ? spatialMeanSq : spectralSumM;
+  const zonalFraction = zonalDenom > 0 ? Math.min(1, Pm[0] / zonalDenom) : 0;
   const retainedZonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
   const symFraction = spectralSumL > 0 ? symTotal / spectralSumL : 0;
   const asymFraction = spectralSumL > 0 ? asymTotal / spectralSumL : 0;
@@ -959,7 +1135,11 @@ function computeShellsSpectrum({
     vector: false,
     lmax,
     mmax: pmMax,
+    gridMmax,
     shtMmax,
+    completeLmax,
+    ordersTruncated,
+    incompleteDegrees,
     quadrature: quad.kind,
     phiUniform: azPlan.uniform,
     approximate,
@@ -996,11 +1176,16 @@ function computeVectorShellsSpectrum({
   ntheta, nphi, shellCount, readR, readT, readP, quad, azPlan, lmax, radialWeights,
   includeRadialMaps = false, energyKind = "vector",
 }, report = () => {}) {
-  const pmMax = Math.floor(nphi / 2);
+  const gridMmax = Math.floor(nphi / 2);
+  const fitMmax = Number.isInteger(azPlan.fitMmax) ? Math.min(gridMmax, Math.max(0, azPlan.fitMmax)) : gridMmax;
+  const pmMax = fitMmax;
   const pmCount = pmMax + 1;
-  const shtMmax = Math.min(lmax, Math.floor((nphi - 1) / 2));
+  const shtMmax = Math.min(lmax, Math.floor((nphi - 1) / 2), fitMmax);
   const shtMCount = shtMmax + 1;
   const lCount = lmax + 1;
+  const completeLmax = Math.min(lmax, shtMmax);
+  const ordersTruncated = pmMax < gridMmax;
+  const incompleteDegrees = lmax > completeLmax;
 
   const Pl = new Float64Array(lCount);
   const PlPol = new Float64Array(lCount);
@@ -1113,7 +1298,7 @@ function computeVectorShellsSpectrum({
         azPlan.transform(rowP, fftPRe, fftPIm, pmCount);
 
         for (let m = 0; m < pmCount; m++) {
-          const mu = m === 0 || (nphi % 2 === 0 && m === pmMax) ? 1 : 2;
+          const mu = m === 0 || (nphi % 2 === 0 && m === gridMmax) ? 1 : 2;
           const e = 0.5 * mu * wLatHalf * (
             fftRRe[m] * fftRRe[m] + fftRIm[m] * fftRIm[m]
             + fftTRe[m] * fftTRe[m] + fftTIm[m] * fftTIm[m]
@@ -1385,7 +1570,8 @@ function computeVectorShellsSpectrum({
   const poloidalFraction = spectralSumL > 0 ? polTotal / spectralSumL : 0;
   const toroidalFraction = spectralSumL > 0 ? torTotal / spectralSumL : 0;
   // Full-field m=0 fraction agrees with E(m=0)/E_total regardless of manual lmax truncation.
-  const zonalFraction = spectralSumM > 0 ? Pm[0] / spectralSumM : 0;
+  const zonalDenom = ordersTruncated ? spatialMeanSq : spectralSumM;
+  const zonalFraction = zonalDenom > 0 ? Math.min(1, Pm[0] / zonalDenom) : 0;
   const retainedZonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
   const symFraction = spectralSumL > 0 ? symTotal / spectralSumL : 0;
   const asymFraction = spectralSumL > 0 ? asymTotal / spectralSumL : 0;
@@ -1397,7 +1583,11 @@ function computeVectorShellsSpectrum({
     energyKind,
     lmax,
     mmax: pmMax,
+    gridMmax,
     shtMmax,
+    completeLmax,
+    ordersTruncated,
+    incompleteDegrees,
     quadrature: quad.kind,
     phiUniform: azPlan.uniform,
     approximate,
@@ -1433,7 +1623,7 @@ function computeVectorShellsSpectrum({
   };
 }
 
-function selectVolumeRadialShells(metadata, coords, rMin, rMax) {
+function selectVolumeRadialShells(metadata, coords, rMin, rMax, indexStart = null, indexEnd = null) {
   const { nr } = metadata;
   const rAxis = coords?.r
     ? Float64Array.from(coords.r, Number)
@@ -1442,16 +1632,43 @@ function selectVolumeRadialShells(metadata, coords, rMin, rMax) {
         const ro = Number(metadata.r_outer ?? 1);
         return ri + ((ro - ri) * ir) / (nr - 1);
       });
-  const rScale = Math.max(1, Math.abs(rAxis[rAxis.length - 1]) || 1);
-  const tol = 1e-6 * rScale;
-
   const shellIndices = [];
   const shellRadii = [];
-  for (let ir = 0; ir < nr; ir++) {
-    const r = rAxis[ir];
-    if (r >= rMin - tol && r <= rMax + tol) {
+
+  if (Number.isInteger(indexStart) && Number.isInteger(indexEnd)) {
+    const lo = Math.max(0, indexStart);
+    const hi = Math.min(nr - 1, indexEnd);
+    for (let ir = lo; ir <= hi; ir++) {
       shellIndices.push(ir);
-      shellRadii.push(r);
+      shellRadii.push(rAxis[ir]);
+    }
+  } else {
+    const rScale = Math.max(1, Math.abs(rAxis[rAxis.length - 1]) || 1);
+    const tol = 1e-6 * rScale;
+    if (Number.isFinite(rMin) && Number.isFinite(rMax) && Math.abs(rMax - rMin) <= 1e-12 * rScale) {
+      // Explicit single-radius request: snap to the single nearest shell within tolerance.
+      const target = 0.5 * (rMin + rMax);
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let ir = 0; ir < nr; ir++) {
+        const dist = Math.abs(rAxis[ir] - target);
+        if (dist <= tol && dist < bestDist) {
+          bestDist = dist;
+          bestIdx = ir;
+        }
+      }
+      if (bestIdx >= 0) {
+        shellIndices.push(bestIdx);
+        shellRadii.push(rAxis[bestIdx]);
+      }
+    } else {
+      for (let ir = 0; ir < nr; ir++) {
+        const r = rAxis[ir];
+        if (r >= rMin - tol && r <= rMax + tol) {
+          shellIndices.push(ir);
+          shellRadii.push(r);
+        }
+      }
     }
   }
   if (shellIndices.length === 0) {
@@ -1498,7 +1715,8 @@ export function computeSurfaceSpectrum({ values, theta, phi, ntheta, nphi, lmax 
 }
 
 export function computeVolumeSpectrum({
-  field, metadata, coords, rMin = -Infinity, rMax = Infinity, lmax = 0, includeRadialMaps = true,
+  field, metadata, coords, rMin = -Infinity, rMax = Infinity, indexStart = null, indexEnd = null,
+  lmax = 0, includeRadialMaps = true,
 }, report = () => {}) {
   const { nr, ntheta, nphi } = metadata || {};
   if (![nr, ntheta, nphi].every(n => Number.isInteger(n) && n >= 2)) {
@@ -1512,7 +1730,9 @@ export function computeVolumeSpectrum({
     throw new Error("Volume dimensions do not match the field.");
   }
 
-  const { shellIndices, radii, rWeights, totalVolumeFactor } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
+  const { shellIndices, radii, rWeights, totalVolumeFactor } = selectVolumeRadialShells(
+    metadata, coords, rMin, rMax, indexStart, indexEnd,
+  );
   const quad = detectLatitudeQuadrature(coords?.theta ?? null, ntheta);
   const azPlan = createAzimuthalPlan(coords?.phi ?? null, nphi);
   const resolvedLmax = resolveSpectrumLmax(ntheta, nphi, quad, lmax);
@@ -1571,8 +1791,8 @@ export function computeVectorSurfaceSpectrum({
 }
 
 export function computeVectorVolumeSpectrum({
-  vr, vt, vp, metadata, coords, rMin = -Infinity, rMax = Infinity, lmax = 0,
-  includeRadialMaps = true, energyKind = "vector",
+  vr, vt, vp, metadata, coords, rMin = -Infinity, rMax = Infinity, indexStart = null, indexEnd = null,
+  lmax = 0, includeRadialMaps = true, energyKind = "vector",
 }, report = () => {}) {
   const { nr, ntheta, nphi } = metadata || {};
   if (![nr, ntheta, nphi].every(n => Number.isInteger(n) && n >= 2)) {
@@ -1588,7 +1808,9 @@ export function computeVectorVolumeSpectrum({
     }
   }
 
-  const { shellIndices, radii, rWeights, totalVolumeFactor } = selectVolumeRadialShells(metadata, coords, rMin, rMax);
+  const { shellIndices, radii, rWeights, totalVolumeFactor } = selectVolumeRadialShells(
+    metadata, coords, rMin, rMax, indexStart, indexEnd,
+  );
   const quad = detectLatitudeQuadrature(coords?.theta ?? null, ntheta);
   const azPlan = createAzimuthalPlan(coords?.phi ?? null, nphi);
   const resolvedLmax = resolveSpectrumLmax(ntheta, nphi, quad, lmax);
@@ -1635,15 +1857,19 @@ export function spectrumToCsv(primary, options = {}) {
   const lines = [];
   if (mode === "depth-degree" && primary.radialPl && primary.radii) {
     const hasSecondaryMap = Boolean(secondary?.radialPl && secondary?.radii);
+    const anyIncomplete = Boolean(primary.incompleteDegrees || (hasSecondaryMap && secondary.incompleteDegrees));
     const maxL = Math.max(primary.lmax, hasSecondaryMap ? secondary.lmax : 0);
     const cols = hasSecondaryMap ? ["field", "r_over_ro"] : ["r_over_ro"];
+    if (anyIncomplete) cols.push("complete_lmax");
     for (let l = 0; l <= maxL; l++) cols.push(`l_${l}`);
     lines.push(cols.join(","));
     const appendDepthRows = (spec, lbl) => {
       const rOuter = spec.rOuter || 1;
       const lCount = spec.lmax + 1;
+      const compLmax = Number.isInteger(spec.completeLmax) ? spec.completeLmax : spec.lmax;
       for (let s = 0; s < spec.radii.length; s++) {
         const row = hasSecondaryMap ? [lbl, (spec.radii[s] / rOuter).toPrecision(8)] : [(spec.radii[s] / rOuter).toPrecision(8)];
+        if (anyIncomplete) row.push(String(compLmax));
         for (let l = 0; l <= maxL; l++) {
           row.push(l < lCount ? spec.radialPl[s * lCount + l].toExponential(8) : "");
         }
@@ -1730,13 +1956,21 @@ export function spectrumToCsv(primary, options = {}) {
     if (spec.vector) {
       const cols = [`E_l(${lbl})`, `E_l_pol(${lbl})`, `E_l_tor(${lbl})`, `E_l_sym(${lbl})`, `E_l_asym(${lbl})`];
       if (withLowes) cols.push(`R_l_lowes_Br(${lbl})`);
+      if (spec.incompleteDegrees) cols.push(`complete(${lbl})`);
       return cols;
     }
     const cols = [`P_l(${lbl})`, `P_l_sym(${lbl})`, `P_l_asym(${lbl})`];
     if (withLowes) cols.push(`R_l_lowes(${lbl})`);
+    if (spec.incompleteDegrees) cols.push(`complete(${lbl})`);
     return cols;
   };
   const degreeValsFor = (spec, l, withLowes) => {
+    const compLmax = Number.isInteger(spec.completeLmax) ? spec.completeLmax : spec.lmax;
+    const compVal = l > spec.lmax
+      ? ""
+      : l <= compLmax
+        ? "true"
+        : `false(m<=${spec.shtMmax ?? compLmax})`;
     if (spec.vector) {
       const vals = [
         l <= spec.lmax ? spec.Pl[l].toExponential(8) : "",
@@ -1748,6 +1982,7 @@ export function spectrumToCsv(primary, options = {}) {
       if (withLowes) {
         vals.push(l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "");
       }
+      if (spec.incompleteDegrees) vals.push(compVal);
       return vals;
     }
     const vals = [
@@ -1758,6 +1993,7 @@ export function spectrumToCsv(primary, options = {}) {
     if (withLowes) {
       vals.push(l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "");
     }
+    if (spec.incompleteDegrees) vals.push(compVal);
     return vals;
   };
 

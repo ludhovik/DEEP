@@ -1262,3 +1262,216 @@ test("re-audit regressions: nonuniform longitude preserves high orders continuou
   assert.equal(topTick.y, cbTop, "max label 0.4 sits at top of colourbar");
   assert.ok(Math.abs(decTick.y - expectedDecY) < 1e-6, `10−¹ tick at y=${decTick.y}, expected ${expectedDecY}`);
 });
+
+test("c67adc7 audit regressions: large perturbed longitude preserves high orders via Taylor-FFT, fit truncation propagates everywhere without fake zeros, and single-shell depth heatmap renders a centred band with restricted hover", async () => {
+  const {
+    paintSpectrumCanvas, formatSpectrumBadge, formatSpectrumSummary,
+  } = await import("../src/spectrum-overlay.js");
+
+  // 1. Exact 144 x 513 audit counterexample: f = sin^129(theta) cos(129 phi) with phi[6] shifted by 2e-5 rad.
+  //    Taylor-FFT collocation must recover exact Pm[129], Pl[129], and raw ME Pl[129] to ~1e-13.
+  const nt513 = 144;
+  const np513 = 513;
+  const theta144 = Array.from(gaussLegendreNodesWeights(nt513).nodes, Math.acos);
+  const phi513Unif = Array.from({ length: np513 }, (_, k) => (2 * Math.PI * k) / np513);
+  const phi513Pert = phi513Unif.slice();
+  phi513Pert[6] += 2e-5;
+
+  const evalSect129 = phiGrid => {
+    const out = new Float64Array(nt513 * np513);
+    const cos129 = Float64Array.from(phiGrid, p => Math.cos(129 * p));
+    for (let it = 0; it < nt513; it++) {
+      const s = Math.sin(theta144[it]) ** 129;
+      const off = it * np513;
+      for (let ip = 0; ip < np513; ip++) out[off + ip] = s * cos129[ip];
+    }
+    return out;
+  };
+  const valsUnif = evalSect129(phi513Unif);
+  const valsPert = evalSect129(phi513Pert);
+
+  const scUnif = computeSurfaceSpectrum({ values: valsUnif, theta: theta144, phi: phi513Unif, lmax: 129 });
+  const scPert = computeSurfaceSpectrum({ values: valsPert, theta: theta144, phi: phi513Pert, lmax: 129 });
+  assert.equal(scPert.phiUniform, false);
+  assert.equal(scPert.mmax, 256);
+  assert.equal(scPert.gridMmax, 256);
+  assert.equal(scPert.ordersTruncated, false);
+  assert.equal(scPert.incompleteDegrees, false);
+  assert.ok(Math.abs(scPert.Pm[129] - scUnif.Pm[129]) < 1e-12,
+    `513-phi perturbed Pm[129]=${scPert.Pm[129]} vs uniform ${scUnif.Pm[129]}`);
+  assert.ok(Math.abs(scPert.Pl[129] - scUnif.Pl[129]) < 1e-12,
+    `513-phi perturbed Pl[129]=${scPert.Pl[129]} vs uniform ${scUnif.Pl[129]}`);
+  assert.ok(scPert.Pm[0] < 1e-26, `513-phi perturbed DC leakage Pm[0]=${scPert.Pm[0]}`);
+
+  const zeros513 = new Float64Array(nt513 * np513);
+  const meUnif = computeVectorSurfaceSpectrum({
+    vr: valsUnif, vt: zeros513, vp: zeros513, theta: theta144, phi: phi513Unif, lmax: 129, energyKind: "ME",
+  });
+  const mePert = computeVectorSurfaceSpectrum({
+    vr: valsPert, vt: zeros513, vp: zeros513, theta: theta144, phi: phi513Pert, lmax: 129, energyKind: "ME",
+  });
+  assert.ok(Math.abs(mePert.Pl[129] - meUnif.Pl[129]) < 1e-12,
+    `513-phi perturbed raw ME Pl[129]=${mePert.Pl[129]} vs uniform ${meUnif.Pl[129]}`);
+  assert.ok(Math.abs(mePert.Pm[129] - meUnif.Pm[129]) < 1e-12);
+
+  // Also test even-nphi > 512 perturbed grid (both high pair modes m=200,259 and grid-aligned Nyquist cosine m=260)
+  const np520 = 520;
+  const thetaSmall = Array.from(gaussLegendreNodesWeights(16).nodes, Math.acos);
+  const phi520 = Array.from({ length: np520 }, (_, k) => (2 * Math.PI * k) / np520);
+  phi520[0] += 1.5e-5;
+  phi520[17] -= 2e-5;
+  const phiRef520 = (1.5e-5 - 2e-5) / np520;
+  const vals520 = Float64Array.from(thetaSmall.flatMap(() =>
+    phi520.map(p => 0.7 + Math.cos(200 * p) + 0.4 * Math.sin(259 * p) + 0.5 * Math.cos(260 * (p - phiRef520)))));
+  const res520 = computeSurfaceSpectrum({ values: vals520, theta: thetaSmall, phi: phi520, lmax: 8 });
+  assert.equal(res520.mmax, 260);
+  assert.equal(res520.ordersTruncated, false);
+  assert.ok(Math.abs(res520.Pm[0] - 0.49) < 1e-12);
+  assert.ok(Math.abs(res520.Pm[200] - 0.5) < 1e-12);
+  assert.ok(Math.abs(res520.Pm[259] - 0.08) < 1e-12);
+  assert.ok(Math.abs(res520.Pm[260] - 0.25) < 1e-12);
+
+  // 2. Ill-conditioned clustered longitude grid where WLS steps down:
+  //    fitted cutoff must propagate to mmax, Pm, completeLmax, CSV, summary, badge, and plot hover (never fake zeros).
+  const ntheta20 = 20;
+  const theta20 = Array.from(gaussLegendreNodesWeights(ntheta20).nodes, Math.acos);
+  const phiClustered = Array.from({ length: 16 }, (_, k) => (Math.PI * k) / 16);
+  const clVals = Float64Array.from(theta20.flatMap(t => phiClustered.map(p => 2 + Math.cos(t) + Math.sin(t) * Math.cos(p))));
+  const clRes = computeSurfaceSpectrum({ values: clVals, theta: theta20, phi: phiClustered });
+  assert.equal(clRes.gridMmax, 8);
+  assert.ok(clRes.mmax < clRes.gridMmax, `expected truncated mmax < 8, got ${clRes.mmax}`);
+  assert.equal(clRes.ordersTruncated, true);
+  assert.equal(clRes.Pm.length, clRes.mmax + 1, "unfitted orders must not be stored as numeric zeros");
+  assert.equal(clRes.incompleteDegrees, true);
+  assert.equal(clRes.completeLmax, clRes.shtMmax);
+  assert.ok(clRes.completeLmax < clRes.lmax);
+
+  // Order CSV stops strictly at fitted mmax (no fake zero rows for unfitted orders)
+  const clOrderLines = spectrumToCsv(clRes, { mode: "order", label1: "F" }).trim().split("\n");
+  assert.equal(clOrderLines.length, clRes.mmax + 2);
+  assert.equal(clOrderLines.at(-1).split(",")[0], String(clRes.mmax));
+
+  // Degree CSV explicitly flags complete(F) as true for l <= completeLmax and false(m<=...) for l > completeLmax
+  const clDegLines = spectrumToCsv(clRes, { mode: "degree", label1: "F" }).trim().split("\n");
+  assert.equal(clDegLines[0], "l,P_l(F),P_l_sym(F),P_l_asym(F),complete(F)");
+  assert.equal(clDegLines[1 + clRes.completeLmax].split(",").at(-1), "true");
+  assert.equal(clDegLines[1 + clRes.lmax].split(",").at(-1), `false(m<=${clRes.shtMmax})`);
+
+  // Vector spectrum on clustered grid also propagates fitMmax and incompleteDegrees
+  const zeros20 = new Float64Array(ntheta20 * 16);
+  const clVec = computeVectorSurfaceSpectrum({
+    vr: clVals, vt: zeros20, vp: zeros20, theta: theta20, phi: phiClustered, energyKind: "ME",
+  });
+  assert.equal(clVec.ordersTruncated, true);
+  assert.equal(clVec.mmax, clRes.mmax);
+  assert.equal(clVec.Pm.length, clVec.mmax + 1);
+  assert.equal(clVec.incompleteDegrees, true);
+  const clVecOrdLines = spectrumToCsv(clVec, { mode: "order", label1: "ME" }).trim().split("\n");
+  assert.equal(clVecOrdLines.length, clVec.mmax + 2);
+
+  // Badge and summary explicitly surface fit cutoff and incomplete degrees
+  const badge = formatSpectrumBadge(clRes);
+  assert.match(badge, new RegExp(`m≤${clRes.mmax}/${clRes.gridMmax} \\(fit cutoff\\)`));
+  assert.match(badge, new RegExp(`complete ℓ≤${clRes.completeLmax}`));
+  const summary = formatSpectrumSummary({ primary: clRes, unit1: "" });
+  assert.match(summary, /nonuniform φ fit cutoff/i);
+  assert.match(summary, /unavailable/i);
+  assert.match(summary, /incomplete/i);
+
+  // Volume spectrum on clustered grid exports complete_lmax in depth-degree CSV and omits unfitted orders in depth-order CSV
+  const clVolArr = new Float32Array(2 * ntheta20 * 16);
+  clVolArr.set(clVals, 0);
+  clVolArr.set(clVals, ntheta20 * 16);
+  const clVol = computeVolumeSpectrum({
+    field: clVolArr,
+    metadata: { nr: 2, ntheta: ntheta20, nphi: 16, r_inner: 0.5, r_outer: 1.0 },
+    coords: { r: [0.5, 1.0], theta: theta20, phi: phiClustered },
+  });
+  const clDepthDeg = spectrumToCsv(clVol, { mode: "depth-degree", label1: "F" }).trim().split("\n");
+  assert.ok(clDepthDeg[0].startsWith("r_over_ro,complete_lmax,l_0,"));
+  assert.equal(clDepthDeg[1].split(",")[1], String(clVol.completeLmax));
+  const clDepthOrd = spectrumToCsv(clVol, { mode: "depth-order", label1: "F" }).trim().split("\n");
+  assert.equal(clDepthOrd[0].split(",").at(-1), `m_${clVol.mmax}`);
+
+  // Direct computeVolumeSpectrum with tight neighbor [0.35, 0.7, 0.9999995232, 1.0] and rMin=rMax=1 snaps ONLY to r=1
+  const rTight = Float32Array.from([0.35, 0.7, 0.9999995232, 1.0]);
+  const tightVol = new Float32Array(4 * 4 * 4);
+  tightVol.fill(1, 3 * 16, 4 * 16);
+  const tightDirect = computeVolumeSpectrum({
+    field: tightVol,
+    metadata: { nr: 4, ntheta: 4, nphi: 4, r_inner: 0.35, r_outer: 1.0 },
+    coords: {
+      r: rTight,
+      theta: Array.from(gaussLegendreNodesWeights(4).nodes, Math.acos),
+      phi: [0, Math.PI / 2, Math.PI, 1.5 * Math.PI],
+    },
+    rMin: 1, rMax: 1,
+  });
+  assert.equal(tightDirect.shellCount, 1);
+  assert.equal(tightDirect.radii[0], 1);
+  assert.ok(Math.abs(tightDirect.spatialMeanSq - 1.0) < 1e-12);
+
+  // 3. Single-shell depth heatmap draws a centred multi-pixel band (not a 1px strip at bottom),
+  //    labels the single shell, and restricts hover strictly to the plotted band.
+  const makeRecCanvas = () => {
+    const rects = [];
+    const texts = [];
+    const ctx = {
+      fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "", textBaseline: "",
+      setTransform() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, save() {}, restore() {}, translate() {}, rotate() {}, clip() {}, rect() {},
+      arc() {}, fill() {}, setLineDash() {}, measureText: t => ({ width: String(t).length * 6 }),
+      fillRect(x, y, w, h) { rects.push({ x, y, w, h, fill: this.fillStyle }); },
+      fillText(text, x, y) { texts.push({ text: String(text), x, y }); },
+    };
+    return { canvas: { width: 0, height: 0, getContext: () => ctx }, rects, texts };
+  };
+
+  const singleSpec = {
+    spectrum: true, vector: false, scope: "volume", lmax: 8, mmax: 8,
+    radii: Float64Array.from([1.0]), rOuter: 1.0, shellCount: 1,
+    radialMeanSq: Float64Array.from([1.0]),
+    radialPl: Float64Array.from({ length: 9 }, (_, l) => 0.5 ** l),
+    radialPm: Float64Array.from({ length: 9 }, (_, l) => 0.5 ** l),
+  };
+  const width = 540, height = 340;
+  // pad = { left: 56, right: 64, top: 28, bottom: 42 } -> plotW = 420, panelH = 270, centerY = 28 + 135 = 163
+  const recSingle = makeRecCanvas();
+  const hoverBand = paintSpectrumCanvas(recSingle.canvas, {
+    primary: singleSpec, label1: "T", scopeLabel1: "r/r_o = 1 (1 shell)",
+    plotMode: "depth-degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: 56 + 210, y: 28 + 135 },
+  });
+  // Data cells are rgb(...) rects strictly inside the plot area (excluding right colourbar x >= 56 + 420)
+  const cellRects = recSingle.rects.filter(r => r.fill.startsWith("rgb(") && r.x < 56 + 420);
+  assert.ok(cellRects.length > 0, "single-shell heatmap renders visible coloured cells");
+  assert.ok(cellRects.every(r => r.h >= 18 && r.y > 28 + 80 && r.y + r.h < 28 + 270 - 80),
+    `single-shell band must be a centred multi-pixel strip, got y=${cellRects[0].y}, h=${cellRects[0].h}`);
+  const yAxisTexts = recSingle.texts.filter(t => t.x < 56 && t.text !== "Radius r / r_o");
+  assert.equal(yAxisTexts.length, 1, `single-shell Y-axis should have 1 tick, got ${JSON.stringify(yAxisTexts)}`);
+  assert.equal(yAxisTexts[0].text, "1.000");
+  assert.ok(recSingle.texts.some(t => /Single radial shell/i.test(t.text)), "single-shell caption is rendered");
+  assert.ok(hoverBand && hoverBand.index === 4 && hoverBand.rOverRo === 1, "hover inside centred band returns shell data");
+
+  // Hover in blank space above or below the centred band returns null
+  const hoverAbove = paintSpectrumCanvas(makeRecCanvas().canvas, {
+    primary: singleSpec, label1: "T", scopeLabel1: "r/r_o = 1 (1 shell)",
+    plotMode: "depth-degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: 56 + 210, y: 28 + 20 },
+  });
+  const hoverBelow = paintSpectrumCanvas(makeRecCanvas().canvas, {
+    primary: singleSpec, label1: "T", scopeLabel1: "r/r_o = 1 (1 shell)",
+    plotMode: "depth-degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: 56 + 210, y: 28 + 250 },
+  });
+  assert.equal(hoverAbove, null, "hover over blank space above single-shell band returns null");
+  assert.equal(hoverBelow, null, "hover over blank space below single-shell band returns null");
+
+  // 1-D degree plot marks hovered incomplete degrees (l > completeLmax) with incomplete: true
+  const hoverInc = paintSpectrumCanvas(makeRecCanvas().canvas, {
+    primary: clRes, label1: "F", scopeLabel1: "surface",
+    plotMode: "degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: 66 + (540 - 66 - 18) * (clRes.lmax / Math.max(1, clRes.lmax)), y: 120 },
+  });
+  assert.ok(hoverInc && hoverInc.readings[0].incomplete === true && hoverInc.readings[0].incompleteMmax === clRes.shtMmax);
+});

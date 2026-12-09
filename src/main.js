@@ -6572,6 +6572,39 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
   const rHiFrac = request.rHiFrac;
   const reqRadiusRo = request.radiusRo;
 
+  // Intersect a field's validated shell index range [domStart, domEnd] with the user's requested
+  // radial interval [reqLo, reqHi] without re-expanding single-shell boundaries by tolerance.
+  const intersectShellIndices = (rAxis, domStart, domEnd, reqLo, reqHi, rOuter) => {
+    const rScale = Math.max(1, Math.abs(rOuter));
+    const tol = 1e-6 * rScale;
+    const loIdx = Math.max(0, domStart);
+    const hiIdx = Math.min(rAxis.length - 1, domEnd);
+    if (loIdx > hiIdx) return null;
+    if (Math.abs(reqHi - reqLo) <= 1e-12 * rScale) {
+      const target = 0.5 * (reqLo + reqHi);
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = loIdx; i <= hiIdx; i++) {
+        const dist = Math.abs(rAxis[i] - target);
+        if (dist <= tol && dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      return bestIdx >= 0 ? { start: bestIdx, end: bestIdx } : null;
+    }
+    let start = -1;
+    let end = -1;
+    for (let i = loIdx; i <= hiIdx; i++) {
+      const rv = rAxis[i];
+      if (rv >= reqLo - tol && rv <= reqHi + tol) {
+        if (start < 0) start = i;
+        end = i;
+      }
+    }
+    return start >= 0 && end >= start ? { start, end } : null;
+  };
+
   const vecSpec = parseVectorEnergyField(fieldName);
   if (vecSpec) {
     const ref = resolveFieldSource(vecSpec.components[0], settings);
@@ -6602,14 +6635,17 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
     if (domains.some(d => d.hasShells === false || !Number.isFinite(d.rMin) || !Number.isFinite(d.rMax))) {
       throw new Error(`Vector components for ${vecSpec.label} have no valid radial shells in the dataset.`);
     }
-    const tol = 1e-6 * Math.max(1, Math.abs(rOuter));
-    const domain = {
-      rMin: Math.max(...domains.map(d => d.rMin)),
-      rMax: Math.min(...domains.map(d => d.rMax)),
-    };
-    if (domain.rMin > domain.rMax + tol) {
+    const domStart = Math.max(...domains.map(d => d.start));
+    const domEnd = Math.min(...domains.map(d => d.end));
+    if (domStart > domEnd) {
       throw new Error(`Vector components for ${vecSpec.label} have no overlapping radial domain.`);
     }
+    const domain = {
+      start: domStart,
+      end: domEnd,
+      rMin: ref.coords.r[domStart],
+      rMax: ref.coords.r[domEnd],
+    };
 
     let result, scopeLabel;
     if (scope === "surface") {
@@ -6630,9 +6666,10 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
       }, `Computing ${vecSpec.label} spectrum`);
       scopeLabel = `r/r_o = ${Number((sampleR.radius / rOuter).toPrecision(4))}${sampleR.clamped ? " (clamped)" : ""}`;
     } else {
-      const rMin = Math.max(domain.rMin, rLoFrac * rOuter);
-      const rMax = Math.min(domain.rMax, rHiFrac * rOuter);
-      if (rMin > rMax + tol) {
+      const selected = intersectShellIndices(
+        ref.coords.r, domain.start, domain.end, rLoFrac * rOuter, rHiFrac * rOuter, rOuter,
+      );
+      if (!selected) {
         throw new Error(
           `No radial shells for ${vecSpec.label} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
           + `(field domain is [${(domain.rMin / rOuter).toFixed(2)}, ${(domain.rMax / rOuter).toFixed(2)}]).`
@@ -6647,16 +6684,19 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
           r_inner: ref.meta.r_inner, r_outer: ref.meta.r_outer,
         },
         coords: ref.coords,
-        rMin,
-        rMax,
+        rMin: ref.coords.r[selected.start],
+        rMax: ref.coords.r[selected.end],
+        indexStart: selected.start,
+        indexEnd: selected.end,
         lmax: reqLmax,
         includeRadialMaps: true,
         energyKind: vecSpec.kind,
       }, `Computing ${vecSpec.label} volume mean spectrum`);
-      const r0 = result.radii?.[0] ?? rMin;
-      const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
-      const shellWord = result.shellCount === 1 ? "shell" : "shells";
-      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} ${shellWord})`;
+      const r0 = result.radii?.[0] ?? ref.coords.r[selected.start];
+      const r1 = result.radii?.[result.radii.length - 1] ?? ref.coords.r[selected.end];
+      scopeLabel = result.shellCount === 1
+        ? `r/r_o = ${Number((r0 / rOuter).toPrecision(4))} (1 shell)`
+        : `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
     }
 
     let unitText = "";
@@ -6740,10 +6780,10 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
       }, `Computing spectrum: ${fieldLabel}`);
       scopeLabel = `r/r_o = ${Number((sample.radius / rOuter).toPrecision(4))}${sample.clamped ? " (clamped)" : ""}`;
     } else {
-      const rMin = Math.max(domain.rMin, rLoFrac * rOuter);
-      const rMax = Math.min(domain.rMax, rHiFrac * rOuter);
-      const tol = 1e-6 * Math.max(1, Math.abs(rOuter));
-      if (rMin > rMax + tol) {
+      const selected = intersectShellIndices(
+        ref.coords.r, domain.start, domain.end, rLoFrac * rOuter, rHiFrac * rOuter, rOuter,
+      );
+      if (!selected) {
         throw new Error(
           `No radial shells for ${fieldLabel} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
           + `(field domain is [${(domain.rMin / rOuter).toFixed(2)}, ${(domain.rMax / rOuter).toFixed(2)}]).`
@@ -6761,15 +6801,18 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
           r_inner: ref.meta.r_inner, r_outer: ref.meta.r_outer,
         },
         coords: ref.coords,
-        rMin,
-        rMax,
+        rMin: ref.coords.r[selected.start],
+        rMax: ref.coords.r[selected.end],
+        indexStart: selected.start,
+        indexEnd: selected.end,
         lmax: reqLmax,
         includeRadialMaps: true,
       }, `Computing volume mean spectrum: ${fieldLabel}`);
-      const r0 = result.radii?.[0] ?? rMin;
-      const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
-      const shellWord = result.shellCount === 1 ? "shell" : "shells";
-      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} ${shellWord})`;
+      const r0 = result.radii?.[0] ?? ref.coords.r[selected.start];
+      const r1 = result.radii?.[result.radii.length - 1] ?? ref.coords.r[selected.end];
+      scopeLabel = result.shellCount === 1
+        ? `r/r_o = ${Number((r0 / rOuter).toPrecision(4))} (1 shell)`
+        : `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
     }
   }
 

@@ -48,6 +48,18 @@ test("core-only worker geometry stays inside ICB and domain without cells return
   assert.equal(miss.hasShells,false);
   assert.equal(miss.empty,true);
   assert.ok(Number.isNaN(miss.rMin)&&Number.isNaN(miss.rMax));
+
+  // Explicit single-radius domain r=1 with a closely spaced interior neighbor (0.9999995232 within 1e-6)
+  // must snap ONLY to the exact r=1 shell (index 3), never include index 2.
+  const tightMeta={nr:4,ntheta:4,nphi:8,r_inner:.35,r_outer:1};
+  const tightCoords={r:Float32Array.from([.35,.7,.9999995232,1]),theta:[.1,1,2,3],phi:coords.phi};
+  const exactBnd=fieldRadialDomain(tightMeta,tightCoords,{r_min:1,r_max:1});
+  assert.equal(exactBnd.start,3);
+  assert.equal(exactBnd.end,3);
+  assert.equal(exactBnd.shellCount,1);
+  assert.equal(exactBnd.hasShells,true);
+  assert.equal(exactBnd.rMin,1);
+  assert.equal(exactBnd.rMax,1);
 });
 
 test("legend labels use text nodes and omit hidden, empty and transparent surfaces", () => {

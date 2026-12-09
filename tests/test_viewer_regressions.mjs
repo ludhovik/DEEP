@@ -4933,4 +4933,39 @@ test("spectrum analyzer rejects invalid radial bounds (incl. rMax=0), prevents d
     () => ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext()),
     /no valid radial shells/i
   );
+
+  // 8. Outer-boundary domain {r_min: 1, r_max: 1} with closely spaced interior neighbor 0.9999995232
+  //    must select ONLY shell index 3 (r = 1), never average in shell 2.
+  const rTight = Float32Array.from([0.35, 0.7, 0.9999995232, 1.0]);
+  const tightMeta = {
+    nr: rTight.length, ntheta: 4, nphi: 4, r_inner: 0.35, r_outer: 1.0,
+    fields: { T: "T.f32", ur: "ur.f32", ut: "ut.f32", up: "up.f32" },
+    field_domains: {
+      T: { r_min: 1, r_max: 1 },
+      ur: { r_min: 1, r_max: 1 },
+      ut: { r_min: 1, r_max: 1 },
+      up: { r_min: 1, r_max: 1 },
+    },
+  };
+  const tightBoundaryOne = new Float32Array(rTight.length * 4 * 4);
+  tightBoundaryOne.fill(1, 3 * 16, 4 * 16); // 1 on r=1 shell only, 0 on all interior shells
+  const tightZero = new Float32Array(rTight.length * 4 * 4);
+  ctx.metadata = tightMeta;
+  ctx.coords = { r: rTight, theta: Float32Array.from(glTheta), phi: Float32Array.from(phi) };
+  ctx.loadField = async (name) => (name === "T" || name === "ur" ? tightBoundaryOne : tightZero);
+  ctx.spectrumCache.clear();
+  ctx.spectrumState.scope = "volume";
+  ctx.spectrumState.rMinRo = 0.0;
+  ctx.spectrumState.rMaxRo = 1.0;
+
+  const tightScalar = await ctx.computeSingleFieldSpectrum("T", ctx.captureRenderContext());
+  assert.equal(tightScalar.result.shellCount, 1, "scalar boundary-only field must select only r=1, not neighbor 0.9999995232");
+  assert.equal(tightScalar.result.radii[0], 1);
+  assert.ok(Math.abs(tightScalar.result.spatialMeanSq - 1.0) < 1e-12,
+    `expected exact boundary mean square 1.0, got ${tightScalar.result.spatialMeanSq}`);
+
+  const tightVec = await ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext());
+  assert.equal(tightVec.result.shellCount, 1, "vector boundary-only field must select only r=1");
+  assert.ok(Math.abs(tightVec.result.spatialMeanSq - 0.5) < 1e-12,
+    `expected exact boundary raw KE 0.5, got ${tightVec.result.spatialMeanSq}`);
 });

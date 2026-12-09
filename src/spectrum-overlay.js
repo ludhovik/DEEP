@@ -333,12 +333,17 @@ function paint1DCurves(ctx, width, height, payload) {
   const disp1 = `${label1}${formatUnitSuffix(u1)}`;
   const disp2 = `${label2}${formatUnitSuffix(u2)}`;
 
+  const degreeMeta = spec => (spec?.incompleteDegrees && Number.isInteger(spec.completeLmax)
+    ? { incompleteAbove: spec.completeLmax, incompleteMmax: spec.shtMmax ?? spec.completeLmax }
+    : {});
+
   const curves = [];
   if (plotMode === "degree") {
     curves.push({
       name: disp1,
       color: "#1d4ed8",
       dash: [],
+      ...degreeMeta(primary),
       points: buildSpectrumSeries(primary, { axis: "degree", normalization, excludeZero, logX }),
     });
     if (secondary) {
@@ -346,6 +351,7 @@ function paint1DCurves(ctx, width, height, payload) {
         name: disp2,
         color: "#dc2626",
         dash: [],
+        ...degreeMeta(secondary),
         points: buildSpectrumSeries(secondary, { axis: "degree", normalization, excludeZero, logX }),
       });
     }
@@ -369,6 +375,7 @@ function paint1DCurves(ctx, width, height, payload) {
       name: `${disp1} ${sym1}(ℓ)`,
       color: "#1d4ed8",
       dash: [],
+      ...degreeMeta(primary),
       points: buildSpectrumSeries(primary, { axis: "degree", normalization, excludeZero, logX }),
     });
     curves.push({
@@ -382,6 +389,7 @@ function paint1DCurves(ctx, width, height, payload) {
         name: `${disp2} ${sym2}(ℓ)`,
         color: "#dc2626",
         dash: [],
+        ...degreeMeta(secondary),
         points: buildSpectrumSeries(secondary, { axis: "degree", normalization, excludeZero, logX }),
       });
       curves.push({
@@ -395,22 +403,26 @@ function paint1DCurves(ctx, width, height, payload) {
     const axis = plotMode === "pol-tor-m" ? "order" : "degree";
     const totalComponent = axis === "order" ? "pol-tor-total" : "total";
     const bandSuffix = axis === "order" ? ` (ℓ≤${primary.lmax})` : "";
+    const meta1 = axis === "degree" ? degreeMeta(primary) : {};
     curves.push({
       name: `${disp1} total${bandSuffix}`,
       color: "#111827",
       dash: [],
+      ...meta1,
       points: buildSpectrumSeries(primary, { axis, component: totalComponent, normalization, excludeZero, logX }),
     });
     curves.push({
       name: `Poloidal${bandSuffix}`,
       color: "#1d4ed8",
       dash: [],
+      ...meta1,
       points: buildSpectrumSeries(primary, { axis, component: "pol", normalization, excludeZero, logX }),
     });
     curves.push({
       name: `Toroidal${bandSuffix}`,
       color: "#dc2626",
       dash: [5, 3],
+      ...meta1,
       points: buildSpectrumSeries(primary, { axis, component: "tor", normalization, excludeZero, logX }),
     });
     if (secondary) {
@@ -419,6 +431,7 @@ function paint1DCurves(ctx, width, height, payload) {
         name: `${disp2} total${secBand}`,
         color: "#059669",
         dash: [2, 2],
+        ...(axis === "degree" ? degreeMeta(secondary) : {}),
         points: buildSpectrumSeries(secondary, {
           axis,
           component: axis === "order" && secondary.vector ? "pol-tor-total" : "total",
@@ -435,22 +448,26 @@ function paint1DCurves(ctx, width, height, payload) {
     const asymName = primary.vector
       ? (primary.energyKind === "ME" ? "Dipole-family parity (B_r asym)" : "EA parity (u_r asym)")
       : "Antisym parity (ℓ+m odd)";
+    const meta1 = degreeMeta(primary);
     curves.push({
       name: `${disp1} total`,
       color: "#111827",
       dash: [],
+      ...meta1,
       points: buildSpectrumSeries(primary, { axis: "degree", component: "total", normalization, excludeZero, logX }),
     });
     curves.push({
       name: symName,
       color: "#1d4ed8",
       dash: [],
+      ...meta1,
       points: buildSpectrumSeries(primary, { axis: "degree", component: "sym", normalization, excludeZero, logX }),
     });
     curves.push({
       name: asymName,
       color: "#dc2626",
       dash: [5, 3],
+      ...meta1,
       points: buildSpectrumSeries(primary, { axis: "degree", component: "asym", normalization, excludeZero, logX }),
     });
     if (secondary) {
@@ -458,6 +475,7 @@ function paint1DCurves(ctx, width, height, payload) {
         name: `${disp2} total`,
         color: "#059669",
         dash: [2, 2],
+        ...degreeMeta(secondary),
         points: buildSpectrumSeries(secondary, { axis: "degree", component: "total", normalization, excludeZero, logX }),
       });
     }
@@ -613,6 +631,36 @@ function paint1DCurves(ctx, width, height, payload) {
   ctx.rect(pad.left, pad.top, plotW, plotH);
   ctx.clip();
 
+  // If nonuniform longitude fitting truncated m below lmax, mark the incomplete degree region l > completeLmax.
+  const incompleteCutoffs = [];
+  for (const curve of curves) {
+    if (Number.isInteger(curve.incompleteAbove) && curve.incompleteAbove >= xMin && curve.incompleteAbove < xMax) {
+      if (!incompleteCutoffs.some(c => c.completeLmax === curve.incompleteAbove && c.mmax === curve.incompleteMmax)) {
+        incompleteCutoffs.push({ completeLmax: curve.incompleteAbove, mmax: curve.incompleteMmax });
+      }
+    }
+  }
+  for (const cut of incompleteCutoffs) {
+    const xCut = mapX(cut.completeLmax + 0.5);
+    if (xCut > pad.left && xCut < pad.left + plotW) {
+      ctx.fillStyle = "rgba(245, 158, 11, 0.08)";
+      ctx.fillRect(xCut, pad.top, pad.left + plotW - xCut, plotH);
+      ctx.strokeStyle = "#d97706";
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(xCut, pad.top);
+      ctx.lineTo(xCut, pad.top + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#b45309";
+      ctx.font = "10px system-ui, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(`ℓ>${cut.completeLmax} incomplete (m≤${cut.mmax})`, xCut + 4, pad.top + 4, Math.max(20, pad.left + plotW - xCut - 8));
+    }
+  }
+
   const floorY = logY ? 10 ** (yLo - 1) : -Infinity;
   for (const curve of curves) {
     ctx.strokeStyle = curve.color;
@@ -694,7 +742,13 @@ function paint1DCurves(ctx, width, height, payload) {
     for (const curve of curves) {
       const pt = curve.points.find(p => p.x === k);
       if (!pt) continue;
-      readings.push({ name: curve.name, color: curve.color, value: pt.y });
+      const incomplete = Number.isInteger(curve.incompleteAbove) && k > curve.incompleteAbove;
+      readings.push({
+        name: curve.name,
+        color: curve.color,
+        value: pt.y,
+        ...(incomplete ? { incomplete: true, incompleteMmax: curve.incompleteMmax } : {}),
+      });
       if (!logY || pt.y > floorY) {
         const py = mapY(pt.y);
         if (py >= pad.top && py <= pad.top + plotH) {
@@ -799,6 +853,12 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     const rOuter = data.rOuter || 1;
     const rMin = data.radii[0] / rOuter;
     const rMax = data.radii[rows - 1] / rOuter;
+    const singleShell = rows === 1 || Math.abs(rMax - rMin) <= 1e-12;
+    const bandH = singleShell
+      ? Math.min(Math.max(12, panelH - 12), Math.max(18, Math.min(36, Math.round(panelH * 0.28))))
+      : panelH;
+    const bandTop = singleShell ? top + (panelH - bandH) / 2 : top;
+    const bandBottom = bandTop + bandH;
 
     // Panel title
     ctx.fillStyle = "#0f172a";
@@ -811,23 +871,25 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       : unit
         ? (normalization === "rms" ? ` [${unit}]` : ` [${formatSquaredUnit(unit)}]`)
         : "";
+    const truncNote = isOrder && data.ordersTruncated
+      ? ` (m≤${data.mmax}/${data.gridMmax})`
+      : !isOrder && data.incompleteDegrees
+        ? ` (complete ℓ≤${data.completeLmax})`
+        : "";
     const scopeSuffix = scopeLabel ? ` · ${scopeLabel}` : "";
-    ctx.fillText(`${title}${unitNote} · ${isOrder ? `${mapSym}(r, m)` : `${mapSym}(r, ℓ)`}${scopeSuffix}`, pad.left, top - 4, plotW);
+    ctx.fillText(
+      `${title}${unitNote} · ${isOrder ? `${mapSym}(r, m)` : `${mapSym}(r, ℓ)`}${truncNote}${scopeSuffix}`,
+      pad.left, top - 4, plotW
+    );
 
-    // Light background so unavailable high-k bins beyond a lower-cutoff panel stay clearly blank.
+    // Light background so unavailable high-k bins and blank margins around a single shell stay clear.
     ctx.fillStyle = "#f8fafc";
     ctx.fillRect(pad.left, top, plotW, panelH);
 
     // Render cells on the shared horizontal harmonic scale
-    for (let s = 0; s < rows; s++) {
-      const rLo = s === 0 ? rMin : 0.5 * (data.radii[s - 1] + data.radii[s]) / rOuter;
-      const rHi = s === rows - 1 ? rMax : 0.5 * (data.radii[s] + data.radii[s + 1]) / rOuter;
-      const y1 = top + (1 - (rHi - rMin) / Math.max(1e-9, rMax - rMin)) * panelH;
-      const y2 = top + (1 - (rLo - rMin) / Math.max(1e-9, rMax - rMin)) * panelH;
-      const cellH = Math.max(1, y2 - y1 + 0.5);
-
+    if (singleShell) {
       for (let k = startK; k < cols; k++) {
-        const v = cellValue(data, arr, cols, s, k);
+        const v = cellValue(data, arr, cols, 0, k);
         const t = logC
           ? (v > 0 ? (Math.log10(v) - cLo) / Math.max(1e-9, cHi - cLo) : 0)
           : (v - cLo) / Math.max(1e-9, cHi - cLo);
@@ -835,7 +897,41 @@ function paintDepthHeatmap(ctx, width, height, payload) {
         const x1 = k === startK ? pad.left : mapX(k - 0.5);
         const x2 = k === sharedKMax ? pad.left + plotW : Math.min(pad.left + plotW, mapX(k + 0.5));
         ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
-        ctx.fillRect(x1, y1, Math.max(1, x2 - x1 + 0.5), cellH);
+        ctx.fillRect(x1, bandTop, Math.max(1, x2 - x1 + 0.5), bandH);
+      }
+      const bandW = cols - 1 < sharedKMax ? Math.max(1, Math.min(plotW, mapX(cols - 0.5) - pad.left)) : plotW;
+      ctx.strokeStyle = "#475569";
+      ctx.lineWidth = 0.9;
+      ctx.strokeRect(pad.left, bandTop, bandW, bandH);
+      if (top + panelH - bandBottom >= 18) {
+        ctx.fillStyle = "#475569";
+        ctx.font = "11px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText(
+          `Single radial shell at r/r_o = ${rMin.toFixed(3)} — use 1-D View for full curve detail`,
+          pad.left + plotW / 2, Math.min(top + panelH - 14, bandBottom + 8), plotW - 12
+        );
+      }
+    } else {
+      for (let s = 0; s < rows; s++) {
+        const rLo = s === 0 ? rMin : 0.5 * (data.radii[s - 1] + data.radii[s]) / rOuter;
+        const rHi = s === rows - 1 ? rMax : 0.5 * (data.radii[s] + data.radii[s + 1]) / rOuter;
+        const y1 = top + (1 - (rHi - rMin) / Math.max(1e-9, rMax - rMin)) * panelH;
+        const y2 = top + (1 - (rLo - rMin) / Math.max(1e-9, rMax - rMin)) * panelH;
+        const cellH = Math.max(1, y2 - y1 + 0.5);
+
+        for (let k = startK; k < cols; k++) {
+          const v = cellValue(data, arr, cols, s, k);
+          const t = logC
+            ? (v > 0 ? (Math.log10(v) - cLo) / Math.max(1e-9, cHi - cLo) : 0)
+            : (v - cLo) / Math.max(1e-9, cHi - cLo);
+          const rgb = sampleHeatmapRgb(t);
+          const x1 = k === startK ? pad.left : mapX(k - 0.5);
+          const x2 = k === sharedKMax ? pad.left + plotW : Math.min(pad.left + plotW, mapX(k + 0.5));
+          ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+          ctx.fillRect(x1, y1, Math.max(1, x2 - x1 + 0.5), cellH);
+        }
       }
     }
 
@@ -852,6 +948,27 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       ctx.restore();
     }
 
+    if (!isOrder && data.incompleteDegrees && Number.isInteger(data.completeLmax) && data.completeLmax < cols - 1) {
+      const xInc = Math.min(pad.left + plotW, mapX(data.completeLmax + 0.5));
+      if (xInc > pad.left && xInc < pad.left + plotW) {
+        ctx.save();
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xInc, bandTop);
+        ctx.lineTo(xInc, bandBottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#b45309";
+        ctx.font = "9.5px system-ui, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(`ℓ>${data.completeLmax} inc. (m≤${data.shtMmax})`, xInc + 3, top + 3, Math.max(20, pad.left + plotW - xInc - 6));
+        ctx.restore();
+      }
+    }
+
     ctx.strokeStyle = "#475569";
     ctx.lineWidth = 1.1;
     ctx.strokeRect(pad.left, top, plotW, panelH);
@@ -861,10 +978,19 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     ctx.font = "10.5px system-ui, sans-serif";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (const frac of [0, 0.5, 1]) {
-      const rv = rMin + frac * (rMax - rMin);
-      const py = top + (1 - frac) * panelH;
-      ctx.fillText(rv.toFixed(2), pad.left - 6, py);
+    if (singleShell) {
+      const midY = bandTop + bandH / 2;
+      ctx.beginPath();
+      ctx.moveTo(pad.left - 4, midY);
+      ctx.lineTo(pad.left, midY);
+      ctx.stroke();
+      ctx.fillText(rMin.toFixed(3), pad.left - 6, midY);
+    } else {
+      for (const frac of [0, 0.5, 1]) {
+        const rv = rMin + frac * (rMax - rMin);
+        const py = top + (1 - frac) * panelH;
+        ctx.fillText(rv.toFixed(2), pad.left - 6, py);
+      }
     }
 
     // X ticks on bottom panel (shared across all panels)
@@ -895,26 +1021,35 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       ctx.fillText(isOrder ? "Azimuthal order m" : "Spherical harmonic degree ℓ", pad.left + plotW / 2, height - 6);
     }
 
-    // Hover readout inside this heatmap panel (blank unavailable bins return no reading)
-    if (hoverPx && hoverPx.x >= pad.left && hoverPx.x <= pad.left + plotW
-      && hoverPx.y >= top && hoverPx.y <= top + panelH) {
+    // Hover readout inside plotted data only (blank margins around a single shell or past cutoff return no reading)
+    const yInData = hoverPx && hoverPx.y >= bandTop && hoverPx.y <= bandBottom;
+    if (hoverPx && hoverPx.x >= pad.left && hoverPx.x <= pad.left + plotW && yInData) {
       const xf = (hoverPx.x - pad.left) / plotW;
-      const yf = 1 - (hoverPx.y - top) / panelH;
       const kRaw = logX ? 10 ** (xLo + xf * (xHi - xLo)) : xLo + xf * (xHi - xLo);
       const k = clamp(Math.round(kRaw), startK, sharedKMax);
       if (k < cols) {
-        const targetR = rMin + yf * (rMax - rMin);
-        let bestS = 0, bestDist = Infinity;
-        for (let s = 0; s < rows; s++) {
-          const d = Math.abs(data.radii[s] / rOuter - targetR);
-          if (d < bestDist) { bestDist = d; bestS = s; }
+        let bestS = 0;
+        if (!singleShell) {
+          const yf = 1 - (hoverPx.y - top) / panelH;
+          const targetR = rMin + yf * (rMax - rMin);
+          let bestDist = Infinity;
+          for (let s = 0; s < rows; s++) {
+            const d = Math.abs(data.radii[s] / rOuter - targetR);
+            if (d < bestDist) { bestDist = d; bestS = s; }
+          }
         }
         const v = cellValue(data, arr, cols, bestS, k);
+        const incomplete = !isOrder && data.incompleteDegrees && Number.isInteger(data.completeLmax) && k > data.completeLmax;
         hoverInfo = {
           symbol: isOrder ? "m" : "ℓ",
           index: k,
           rOverRo: data.radii[bestS] / rOuter,
-          readings: [{ name: title, color: "#1d4ed8", value: v }],
+          readings: [{
+            name: title,
+            color: "#1d4ed8",
+            value: v,
+            ...(incomplete ? { incomplete: true, incompleteMmax: data.shtMmax ?? data.completeLmax } : {}),
+          }],
         };
       }
     }
@@ -1014,6 +1149,30 @@ export function isComparableScale(payload) {
   return true;
 }
 
+export function formatSpectrumBadge(p) {
+  if (!p) return "";
+  const quadNames = {
+    "gauss-legendre": "Gauss–Legendre",
+    "clenshaw-curtis": "Clenshaw–Curtis",
+    "fejer-1": "Fejér-1",
+    "cell-cos-theta": "Δ(−cosθ)",
+  };
+  const qLabel = quadNames[p.quadrature] || p.quadrature;
+  const approxNotes = [];
+  if (p.phiUniform === false) approxNotes.push("nonuniform φ");
+  if (p.approximate) approxNotes.push("approx");
+  const qFull = approxNotes.length ? `${qLabel} (${approxNotes.join(", ")})` : qLabel;
+  let lTag = p.lmaxCapped ? `ℓ≤${p.lmax} (capped)` : `ℓ≤${p.lmax}`;
+  if (p.incompleteDegrees && Number.isInteger(p.completeLmax)) {
+    lTag += ` (complete ℓ≤${p.completeLmax})`;
+  }
+  const mTag = p.ordersTruncated && Number.isInteger(p.gridMmax)
+    ? ` · m≤${p.mmax}/${p.gridMmax} (fit cutoff)`
+    : "";
+  const parseval = Number.isFinite(p.parsevalRatioL) ? p.parsevalRatioL.toFixed(4) : "—";
+  return `${qFull} · ${lTag}${mTag} · Parseval ${parseval}`;
+}
+
 export function formatSpectrumSummary(payload) {
   const p = payload?.primary;
   if (!p) return "";
@@ -1058,8 +1217,22 @@ export function formatSpectrumSummary(payload) {
       parts.push(`P(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
     }
   }
+  if (p.ordersTruncated) {
+    const gridCap = Number.isInteger(p.gridMmax) ? `/${p.gridMmax}` : "";
+    const degNote = p.incompleteDegrees && Number.isInteger(p.completeLmax)
+      ? `; degrees ℓ>${p.completeLmax} incomplete`
+      : "";
+    parts.push(`⚠ nonuniform φ fit cutoff m≤${p.mmax}${gridCap} (orders m>${p.mmax} unavailable${degNote})`);
+  }
   if (payload.secondary) {
     const s = payload.secondary;
+    if (s.ordersTruncated) {
+      const gridCap = Number.isInteger(s.gridMmax) ? `/${s.gridMmax}` : "";
+      const degNote = s.incompleteDegrees && Number.isInteger(s.completeLmax)
+        ? `; ℓ>${s.completeLmax} incomplete`
+        : "";
+      parts.push(`⚠ ${payload.label2 || "compare"} nonuniform φ fit cutoff m≤${s.mmax}${gridCap}${degNote}`);
+    }
     const u1 = payload.unit1 ? String(payload.unit1).trim() : "";
     const u2 = payload.unit2 ? String(payload.unit2).trim() : "";
     const diffVecKinds = Boolean(p.vector && s.vector && p.energyKind !== s.energyKind);
@@ -1156,7 +1329,11 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
       const prefix = hoverInfo.rOverRo !== undefined
         ? `r/r_o = ${hoverInfo.rOverRo.toFixed(3)}, ${hoverInfo.symbol} = ${hoverInfo.index}`
         : `${hoverInfo.symbol} = ${hoverInfo.index}`;
-      const parts = hoverInfo.readings.map(r => `${r.name}: ${formatSci(r.value, 4)}`);
+      const parts = hoverInfo.readings.map(r => (
+        r.incomplete
+          ? `${r.name}: ${formatSci(r.value, 4)} (incomplete: m≤${r.incompleteMmax})`
+          : `${r.name}: ${formatSci(r.value, 4)}`
+      ));
       if (hoverInfo.readings.length === 2 && hoverInfo.readings[0].value > 0 && isComparableScale(latestPayload)) {
         const ratio = hoverInfo.readings[1].value / hoverInfo.readings[0].value;
         parts.push(`ratio: ${formatSci(ratio, 3)}×`);
@@ -1176,20 +1353,7 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
       metaEl.textContent = "";
       return;
     }
-    const quadNames = {
-      "gauss-legendre": "Gauss–Legendre",
-      "clenshaw-curtis": "Clenshaw–Curtis",
-      "fejer-1": "Fejér-1",
-      "cell-cos-theta": "Δ(−cosθ)",
-    };
-    const qLabel = quadNames[p.quadrature] || p.quadrature;
-    const approxNotes = [];
-    if (p.phiUniform === false) approxNotes.push("nonuniform φ");
-    if (p.approximate) approxNotes.push("approx");
-    const qFull = approxNotes.length ? `${qLabel} (${approxNotes.join(", ")})` : qLabel;
-    const lTag = p.lmaxCapped ? `ℓ≤${p.lmax} (capped)` : `ℓ≤${p.lmax}`;
-    const parseval = Number.isFinite(p.parsevalRatioL) ? p.parsevalRatioL.toFixed(4) : "—";
-    badgeEl.textContent = `${qFull} · ${lTag} · Parseval ${parseval}`;
+    badgeEl.textContent = formatSpectrumBadge(p);
     metaEl.textContent = formatSpectrumSummary(payload);
   }
 
