@@ -283,6 +283,9 @@ const spectrumOverlay = createSpectrumOverlay({
     spectrumState.show = false;
     spectrumShowController?.updateDisplay();
   },
+  onLayoutChange: layout => {
+    Object.assign(spectrumState, layout);
+  },
 });
 function clearSpectrumCache() {
   spectrumCache.clear();
@@ -305,6 +308,9 @@ const radialOverlay = createRadialOverlay({
     radialShowController?.updateDisplay();
     if (typeof endRadialTipDrag === "function") endRadialTipDrag(false);
     if (typeof disposeRadialGuideRays === "function") disposeRadialGuideRays();
+  },
+  onLayoutChange: layout => {
+    Object.assign(radialState, layout);
   },
 });
 function clearRadialCache() {
@@ -8876,11 +8882,23 @@ function collectViewState(syncCamera = true) {
       snapshot.params[key] = value;
     }
   }
+  if (typeof captureCameraPose === "function" && typeof camera !== "undefined" && typeof controls !== "undefined" && camera && controls) {
+    const pose = captureCameraPose();
+    if (typeof validCameraPose !== "function" || validCameraPose(pose)) {
+      snapshot.cameraPose = pose;
+    }
+  }
   if (typeof spectrumState !== "undefined" && spectrumState) {
-    snapshot.spectrum = { ...spectrumState };
+    const layout = typeof spectrumOverlay !== "undefined" && typeof spectrumOverlay?.getLayout === "function"
+      ? spectrumOverlay.getLayout()
+      : null;
+    snapshot.spectrum = layout ? { ...spectrumState, ...layout } : { ...spectrumState };
   }
   if (typeof radialState !== "undefined" && radialState) {
-    snapshot.radial = { ...radialState };
+    const layout = typeof radialOverlay !== "undefined" && typeof radialOverlay?.getLayout === "function"
+      ? radialOverlay.getLayout()
+      : null;
+    snapshot.radial = layout ? { ...radialState, ...layout } : { ...radialState };
   }
   return snapshot;
 }
@@ -8949,7 +8967,29 @@ function applySnapshotParam(key, value) {
   return true;
 }
 
-function applySnapshotSpectrum(specSnap, failedPhiSlots = new Set(), skippedFields = [], migrateLegacy = false) {
+function applySnapshotPanelLayout(target, snap, resetMissing = false) {
+  if (!target || !snap || typeof snap !== "object") return;
+  if (resetMissing && typeof snap.panelCustomPos !== "boolean") {
+    target.panelCustomPos = false;
+    target.panelX = 0;
+    target.panelY = 0;
+    target.panelWidth = 0;
+    target.panelPlotHeight = 0;
+    target.panelCollapsed = false;
+  }
+  if (typeof snap.panelCustomPos === "boolean") target.panelCustomPos = snap.panelCustomPos;
+  if (typeof snap.panelCollapsed === "boolean") target.panelCollapsed = snap.panelCollapsed;
+  for (const key of ["panelX", "panelY"]) {
+    const v = snap[key];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) target[key] = v;
+  }
+  for (const key of ["panelWidth", "panelPlotHeight"]) {
+    const v = snap[key];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 4096) target[key] = Math.round(v);
+  }
+}
+
+function applySnapshotSpectrum(specSnap, failedPhiSlots = new Set(), skippedFields = [], migrateLegacy = false, resetMissingLayout = false) {
   if (typeof spectrumState === "undefined" || !spectrumState
     || !specSnap || typeof specSnap !== "object" || Array.isArray(specSnap)) return;
   const available = typeof getSpectrumFieldOptions === "function" ? Object.values(getSpectrumFieldOptions()) : [];
@@ -8977,6 +9017,9 @@ function applySnapshotSpectrum(specSnap, failedPhiSlots = new Set(), skippedFiel
   if (typeof specSnap.maxDegree === "number" && Number.isInteger(specSnap.maxDegree)
     && specSnap.maxDegree >= 0 && specSnap.maxDegree <= 4096) {
     spectrumState.maxDegree = specSnap.maxDegree;
+  }
+  if (typeof applySnapshotPanelLayout === "function") {
+    applySnapshotPanelLayout(spectrumState, specSnap, resetMissingLayout);
   }
   for (const key of ["field", "compareField"]) {
     if (!Object.prototype.hasOwnProperty.call(specSnap, key) || typeof specSnap[key] !== "string") continue;
@@ -9006,7 +9049,7 @@ const LINKED_RADIAL_KEYS = [
   "p3Enabled", "p3Mode", "p3Theta", "p3Phi",
 ];
 
-function applySnapshotRadial(radSnap, failedPhiSlots = new Set(), skippedFields = [], migrateLegacy = false, includeFields = true) {
+function applySnapshotRadial(radSnap, failedPhiSlots = new Set(), skippedFields = [], migrateLegacy = false, includeFields = true, resetMissingLayout = false) {
   if (typeof radialState === "undefined" || !radialState
     || !radSnap || typeof radSnap !== "object" || Array.isArray(radSnap)) return;
   const willShow = typeof radSnap.show === "boolean" ? radSnap.show : Boolean(radialState.show);
@@ -9050,6 +9093,9 @@ function applySnapshotRadial(radSnap, failedPhiSlots = new Set(), skippedFields 
     if (typeof ph === "number" && Number.isFinite(ph) && ph >= 0 && ph <= 360) {
       radialState[phiKey] = ph === 360 ? 0 : ph;
     }
+  }
+  if (typeof applySnapshotPanelLayout === "function") {
+    applySnapshotPanelLayout(radialState, radSnap, resetMissingLayout);
   }
   if (!includeFields) return;
   const available = typeof getRadialFieldOptions === "function" ? Object.values(getRadialFieldOptions()) : [];
@@ -9197,11 +9243,16 @@ function applyViewStateParams(snapshot) {
       }
     }
   }
+  const isFullSnapshot = Boolean(snapshot.params && snapshot.version);
   if (snap.spectrum !== undefined) {
-    applySnapshotSpectrum(snap.spectrum, failedPhiSlots, skippedFields, migrateLegacy);
+    applySnapshotSpectrum(snap.spectrum, failedPhiSlots, skippedFields, migrateLegacy, isFullSnapshot);
+  } else if (isFullSnapshot && typeof spectrumState !== "undefined" && typeof createSpectrumState === "function") {
+    Object.assign(spectrumState, createSpectrumState());
   }
   if (snap.radial !== undefined) {
-    applySnapshotRadial(snap.radial, failedPhiSlots, skippedFields, migrateLegacy, true);
+    applySnapshotRadial(snap.radial, failedPhiSlots, skippedFields, migrateLegacy, true, isFullSnapshot);
+  } else if (isFullSnapshot && typeof radialState !== "undefined" && typeof createRadialState === "function") {
+    Object.assign(radialState, createRadialState());
   }
   refreshPhiAverageSelections();
   syncLinkedMeridianSide("meridian");
@@ -9209,14 +9260,25 @@ function applyViewStateParams(snapshot) {
   return skippedFields;
 }
 
-function refreshViewPresentation() {
+function refreshViewPresentation(cameraPose = null) {
   updateDisplayScale();
   updateLighting();
   updateBackgroundColor();
-  applyCameraViewFromParams();
+  if (cameraPose && typeof restoreCameraPose === "function"
+    && (typeof validCameraPose !== "function" || validCameraPose(cameraPose))) {
+    restoreCameraPose(cameraPose);
+  } else {
+    applyCameraViewFromParams();
+  }
   applyTitleLayout();
   applyLegendLayout();
   applyExportPanelLayout();
+  if (typeof spectrumOverlay !== "undefined" && typeof spectrumState !== "undefined") {
+    spectrumOverlay?.setLayout?.(spectrumState);
+  }
+  if (typeof radialOverlay !== "undefined" && typeof radialState !== "undefined") {
+    radialOverlay?.setLayout?.(radialState);
+  }
   buildGui();
 }
 
@@ -9225,7 +9287,7 @@ async function applyViewState(snapshot) {
   pauseSequence(false);
   cancelPendingViewerTasks();
   const context = captureRenderContext();
-  refreshViewPresentation();
+  refreshViewPresentation(snapshot?.cameraPose);
   await rebuildAllMeshes();
   if (!renderContextIsCurrent(context)) return;
   await loadFieldLines();
@@ -9593,6 +9655,9 @@ function validateDatasetCoordinates(candidateCoords, meta, label) {
 }
 
 function captureDatasetState() {
+  const pose = typeof captureCameraPose === "function" && typeof camera !== "undefined" && typeof controls !== "undefined" && camera && controls
+    ? captureCameraPose()
+    : null;
   return {
     datasetRootPath,
     dataBasePath,
@@ -9602,6 +9667,9 @@ function captureDatasetState() {
     secondaryDataset,
     activeDatasetFolderSource,
     viewParams: { ...params },
+    cameraPose: pose && (typeof validCameraPose !== "function" || validCameraPose(pose)) ? pose : null,
+    spectrumState: typeof spectrumState !== "undefined" && spectrumState ? { ...spectrumState } : null,
+    radialState: typeof radialState !== "undefined" && radialState ? { ...radialState } : null,
     sequenceFrame: params.sequenceFrame,
     fields: Object.fromEntries(DATASET_FIELD_PARAM_KEYS.map((key) => [key, params[key]])),
   };
@@ -9609,6 +9677,8 @@ function captureDatasetState() {
 
 function restoreDatasetState(state) {
   if (state.viewParams) Object.assign(params, state.viewParams);
+  if (state.spectrumState && typeof spectrumState !== "undefined" && spectrumState) Object.assign(spectrumState, state.spectrumState);
+  if (state.radialState && typeof radialState !== "undefined" && radialState) Object.assign(radialState, state.radialState);
   // Loading deliberately paused the old sequence; its timer was cancelled.
   params.sequencePlaying = false;
   datasetRootPath = state.datasetRootPath;
@@ -9713,13 +9783,19 @@ async function loadDatasetFromParams() {
       usedDatasetView = true;
     }
     try {
-      refreshViewPresentation();
+      refreshViewPresentation(usedDatasetView ? datasetView.snapshot?.cameraPose : null);
       await rebuildAllMeshes();
       await loadFieldLines();
     } catch (viewError) {
       if (!usedDatasetView || controller.signal.aborted) throw viewError;
       // Optional appearance settings must not prevent a valid dataset opening.
       Object.assign(params, fallbackParams);
+      if (typeof spectrumState !== "undefined" && typeof createSpectrumState === "function") {
+        Object.assign(spectrumState, createSpectrumState());
+      }
+      if (typeof radialState !== "undefined" && typeof createRadialState === "function") {
+        Object.assign(radialState, createRadialState());
+      }
       disposeHeavyPlaybackCaches();
       refreshViewPresentation();
       datasetView.warnings.push(`${DATASET_VIEW_FILENAME} could not be rendered; default view used: ${viewError?.message || viewError}`);
@@ -9750,7 +9826,7 @@ async function loadDatasetFromParams() {
       disposeHeavyPlaybackCaches();
       if (metadata) {
         try {
-          refreshViewPresentation();
+          refreshViewPresentation(previous.cameraPose);
           await rebuildAllMeshes();
           await loadFieldLines();
           updateVisibility();
@@ -9896,6 +9972,13 @@ function buildGui() {
     closeGuiFolder(viewsFolder);
   }
 
+  const stateFolder = gui.addFolder("View state");
+  stateFolder.add(params, "copyViewStateCode").name("Copy code");
+  stateFolder.add(params, "showViewStateCode").name("Show code");
+  stateFolder.add(params, "loadViewStateCode").name("Load code");
+  stateFolder.add(params, "saveViewStateCode").name("Save view.DTV2");
+  stateFolder.add(params, "downloadViewStateCode").name("Download view.DTV2");
+
   const datasetFolder = gui.addFolder("Dataset");
   datasetFolder.add(params, "chooseDatasetSource").name("Choose data source…");
   datasetFolder.add(params, "datasetPath").name("Primary path / URL");
@@ -9982,13 +10065,6 @@ function buildGui() {
   sequenceFolder.add(params, "clearSequenceCache").name("Clear cache");
   sequenceFolder.add(params, "playSequence").name("Play");
   sequenceFolder.add(params, "pauseSequence").name("Pause");
-
-  const stateFolder = gui.addFolder("View state");
-  stateFolder.add(params, "copyViewStateCode").name("Copy code");
-  stateFolder.add(params, "showViewStateCode").name("Show code");
-  stateFolder.add(params, "loadViewStateCode").name("Load code");
-  stateFolder.add(params, "saveViewStateCode").name("Save view.DTV2");
-  stateFolder.add(params, "downloadViewStateCode").name("Download view.DTV2");
 
   const volumeFields = getVolumeFieldNames();
   const volumeFieldOptions = getVolumeFieldOptions();

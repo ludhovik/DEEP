@@ -18,6 +18,12 @@ export function createSpectrumState() {
     scale: "log-log",        // "log-log" | "semilog-y" | "linear"
     excludeZero: false,
     maxDegree: 0,            // 0 = auto
+    panelCustomPos: false,
+    panelX: 0,
+    panelY: 0,
+    panelWidth: 0,
+    panelPlotHeight: 0,
+    panelCollapsed: false,
   };
 }
 
@@ -1302,13 +1308,16 @@ export function formatSpectrumSummary(payload) {
 
 // Floating, draggable, resizable Spectrum panel with HiDPI canvas, hover readout,
 // and one-click CSV / PNG export. Self-contained so the feature can be reverted cleanly.
-export function createSpectrumOverlay({ onClose, document: doc = document } = {}) {
+export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc = document } = {}) {
+  const DEFAULT_WIDTH = 540;
+  const DEFAULT_PLOT_HEIGHT = 320;
+  const win = doc.defaultView || (typeof window !== "undefined" ? window : { innerWidth: 1200, innerHeight: 800 });
   const panel = doc.createElement("div");
   panel.className = "spectrum-panel";
   panel.hidden = true;
   panel.style.left = "24px";
   panel.style.bottom = "24px";
-  panel.style.width = "540px";
+  panel.style.width = `${DEFAULT_WIDTH}px`;
 
   const header = doc.createElement("div");
   header.className = "spectrum-panel-header";
@@ -1355,13 +1364,93 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
 
   let latestPayload = null;
   let hoverPx = null;
-  let plotHeight = 320;
+  let plotHeight = DEFAULT_PLOT_HEIGHT;
   let collapsed = false;
+  let needsPositionApply = false;
+  const layoutState = {
+    panelCustomPos: false,
+    panelX: 0,
+    panelY: 0,
+    panelWidth: 0,
+    panelPlotHeight: 0,
+    panelCollapsed: false,
+  };
+
+  function emitLayout() {
+    onLayoutChange?.({ ...layoutState });
+  }
+
+  function recordDomPosition(leftPx, topPx, widthPx, heightPx) {
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    const w = widthPx > 0 ? widthPx : (panel.offsetWidth || layoutState.panelWidth || DEFAULT_WIDTH);
+    const h = heightPx > 0 ? heightPx : (panel.offsetHeight || (collapsed ? 36 : plotHeight + 92));
+    const maxLeft = Math.max(1, vw - w - 8);
+    const maxTop = Math.max(1, vh - Math.max(40, h) - 8);
+    layoutState.panelCustomPos = true;
+    layoutState.panelX = Math.round(clamp((leftPx - 4) / maxLeft, 0, 1) * 10000) / 10000;
+    layoutState.panelY = Math.round(clamp((topPx - 4) / maxTop, 0, 1) * 10000) / 10000;
+  }
+
+  function applyPositionToDom() {
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    if (layoutState.panelCustomPos) {
+      if (panel.hidden) {
+        needsPositionApply = true;
+        return;
+      }
+      const w = panel.offsetWidth || (layoutState.panelWidth > 0 ? layoutState.panelWidth : DEFAULT_WIDTH);
+      const h = panel.offsetHeight || (collapsed ? 36 : plotHeight + 92);
+      const left = Math.round(4 + clamp(layoutState.panelX, 0, 1) * Math.max(0, vw - w - 8));
+      const top = Math.round(4 + clamp(layoutState.panelY, 0, 1) * Math.max(0, vh - Math.max(40, h) - 8));
+      panel.style.left = `${left}px`;
+      panel.style.top = `${top}px`;
+      panel.style.right = "";
+      panel.style.bottom = "";
+      needsPositionApply = false;
+    } else {
+      panel.style.left = "24px";
+      panel.style.bottom = "24px";
+      panel.style.top = "";
+      panel.style.right = "";
+      needsPositionApply = false;
+    }
+  }
+
+  function applyLayout(next = {}) {
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    if (typeof next.panelCustomPos === "boolean") layoutState.panelCustomPos = next.panelCustomPos;
+    if (typeof next.panelX === "number" && Number.isFinite(next.panelX)) layoutState.panelX = clamp(next.panelX, 0, 1);
+    if (typeof next.panelY === "number" && Number.isFinite(next.panelY)) layoutState.panelY = clamp(next.panelY, 0, 1);
+    if (typeof next.panelWidth === "number" && Number.isFinite(next.panelWidth) && next.panelWidth >= 0) {
+      layoutState.panelWidth = Math.round(next.panelWidth);
+    }
+    if (typeof next.panelPlotHeight === "number" && Number.isFinite(next.panelPlotHeight) && next.panelPlotHeight >= 0) {
+      layoutState.panelPlotHeight = Math.round(next.panelPlotHeight);
+    }
+    if (typeof next.panelCollapsed === "boolean") layoutState.panelCollapsed = next.panelCollapsed;
+
+    collapsed = layoutState.panelCollapsed;
+    body.hidden = collapsed;
+    resizeHandle.hidden = collapsed;
+    collapseBtn.textContent = collapsed ? "+" : "−";
+
+    const maxW = Math.max(360, Math.min(960, vw - 16));
+    const maxH = Math.max(220, Math.min(680, vh - 110));
+    const targetW = layoutState.panelWidth > 0 ? Math.round(clamp(layoutState.panelWidth, 360, maxW)) : DEFAULT_WIDTH;
+    plotHeight = layoutState.panelPlotHeight > 0 ? Math.round(clamp(layoutState.panelPlotHeight, 220, maxH)) : DEFAULT_PLOT_HEIGHT;
+    panel.style.width = `${targetW}px`;
+    canvas.style.height = `${plotHeight}px`;
+    applyPositionToDom();
+    if (!panel.hidden && !collapsed) render();
+  }
 
   function render() {
     if (panel.hidden || collapsed || !latestPayload) return;
     const width = Math.max(320, Math.round(panel.clientWidth - 16));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr = Math.min(2, win.devicePixelRatio || 1);
     const hoverInfo = paintSpectrumCanvas(canvas, {
       ...latestPayload,
       width,
@@ -1430,15 +1519,18 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
   });
   header.addEventListener("pointermove", event => {
     if (!drag || event.pointerId !== drag.id) return;
-    const left = clamp(drag.left + (event.clientX - drag.x0), 4, Math.max(4, window.innerWidth - panel.offsetWidth - 4));
-    const top = clamp(drag.top + (event.clientY - drag.y0), 4, Math.max(4, window.innerHeight - 40));
+    const left = clamp(drag.left + (event.clientX - drag.x0), 4, Math.max(4, (win.innerWidth || 1200) - panel.offsetWidth - 4));
+    const top = clamp(drag.top + (event.clientY - drag.y0), 4, Math.max(4, (win.innerHeight || 800) - 40));
     panel.style.left = `${left}px`;
     panel.style.top = `${top}px`;
+    recordDomPosition(left, top, panel.offsetWidth, panel.offsetHeight);
+    emitLayout();
   });
   const endDrag = event => {
     if (drag && event.pointerId === drag.id) {
       header.releasePointerCapture?.(drag.id);
       drag = null;
+      emitLayout();
     }
   };
   header.addEventListener("pointerup", endDrag);
@@ -1454,24 +1546,37 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
     panel.style.left = `${rect.left}px`;
     panel.style.top = `${rect.top}px`;
     panel.style.bottom = "";
-    resize = { id: event.pointerId, x0: event.clientX, y0: event.clientY, w0: rect.width, h0: plotHeight };
+    panel.style.right = "";
+    resize = { id: event.pointerId, x0: event.clientX, y0: event.clientY, w0: rect.width, h0: plotHeight, left: rect.left, top: rect.top };
     resizeHandle.setPointerCapture?.(event.pointerId);
   });
   resizeHandle.addEventListener("pointermove", event => {
     if (!resize || event.pointerId !== resize.id) return;
-    const nextW = clamp(resize.w0 + (event.clientX - resize.x0), 360, Math.min(960, window.innerWidth - 16));
-    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), 220, Math.min(680, window.innerHeight - 110)));
-    panel.style.width = `${Math.round(nextW)}px`;
+    const nextW = Math.round(clamp(resize.w0 + (event.clientX - resize.x0), 360, Math.min(960, (win.innerWidth || 1200) - 16)));
+    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), 220, Math.min(680, (win.innerHeight || 800) - 110)));
+    panel.style.width = `${nextW}px`;
+    canvas.style.height = `${plotHeight}px`;
+    layoutState.panelWidth = nextW;
+    layoutState.panelPlotHeight = plotHeight;
     render();
+    recordDomPosition(resize.left, resize.top, nextW, panel.offsetHeight);
+    emitLayout();
   });
   const endResize = event => {
     if (resize && event.pointerId === resize.id) {
+      recordDomPosition(resize.left, resize.top, panel.offsetWidth, panel.offsetHeight);
       resizeHandle.releasePointerCapture?.(resize.id);
       resize = null;
+      emitLayout();
     }
   };
   resizeHandle.addEventListener("pointerup", endResize);
   resizeHandle.addEventListener("pointercancel", endResize);
+
+  const handleWindowResize = () => {
+    if (!panel.hidden && layoutState.panelCustomPos) applyPositionToDom();
+  };
+  win.addEventListener?.("resize", handleWindowResize);
 
   // Actions
   csvBtn.addEventListener("click", () => {
@@ -1507,10 +1612,12 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
 
   collapseBtn.addEventListener("click", () => {
     collapsed = !collapsed;
+    layoutState.panelCollapsed = collapsed;
     body.hidden = collapsed;
     resizeHandle.hidden = collapsed;
     collapseBtn.textContent = collapsed ? "+" : "−";
     if (!collapsed) render();
+    emitLayout();
   });
 
   closeBtn.addEventListener("click", () => {
@@ -1521,11 +1628,19 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
   return {
     setVisible(visible) {
       panel.hidden = !visible;
+      if (visible && needsPositionApply) applyPositionToDom();
       if (visible && !collapsed) render();
+    },
+    getLayout() {
+      return { ...layoutState };
+    },
+    setLayout(next) {
+      applyLayout(next);
     },
     update(payload) {
       latestPayload = payload;
       updateMetadata(payload);
+      if (!panel.hidden && needsPositionApply) applyPositionToDom();
       if (!panel.hidden && !collapsed) render();
     },
     clear() {
@@ -1536,6 +1651,7 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
       metaEl.textContent = "";
     },
     dispose() {
+      win.removeEventListener?.("resize", handleWindowResize);
       panel.remove();
     },
   };

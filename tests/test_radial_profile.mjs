@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
+import { Window } from "happy-dom";
+
 import {
   computeRadialProfile,
   computeVectorRadialProfile,
@@ -11,12 +13,14 @@ import {
 } from "../src/radial-profile.js";
 import {
   checkRadialComparability,
+  createRadialOverlay,
   createRadialState,
   formatRadialBadge,
   formatRadialSummary,
   paintRadialCanvas,
   radialValueAxisLabel,
 } from "../src/radial-overlay.js";
+import { createSpectrumOverlay } from "../src/spectrum-overlay.js";
 import { computeVectorVolumeSpectrum, gaussLegendreNodesWeights } from "../src/spherical-spectrum.js";
 
 function makeRecordingCanvas() {
@@ -626,5 +630,102 @@ test("bc98511 audit finding 4 & manual axes: summary labels distinguish ray/lati
       yMax: 1.0,
     });
     assert.match(cBadLog.texts.map(t => t.text).join(" "), /0 < min < max/i);
+  }
+});
+
+test("spectrum and radial overlays capture and restore position, size, and collapse state", async () => {
+  const win = new Window({ width: 1200, height: 800 });
+  try {
+    const doc = win.document;
+    for (const kind of ["spectrum", "radial"]) {
+      const updates = [];
+      const overlay = kind === "spectrum"
+        ? createSpectrumOverlay({ document: doc, onLayoutChange: next => updates.push(next) })
+        : createRadialOverlay({ document: doc, onLayoutChange: next => updates.push(next) });
+      const panel = doc.querySelector(kind === "spectrum" ? ".spectrum-panel" : ".radial-panel");
+      const header = panel.querySelector(kind === "spectrum" ? ".spectrum-panel-header" : ".radial-panel-header");
+      const resizeHandle = panel.querySelector(kind === "spectrum" ? ".spectrum-panel-resize" : ".radial-panel-resize");
+      const collapseBtn = [...panel.querySelectorAll("button")].find(btn => btn.title === "Collapse / expand");
+      const canvas = panel.querySelector("canvas");
+      assert.ok(panel && header && resizeHandle && collapseBtn && canvas);
+
+      // Default layout state
+      assert.deepEqual(overlay.getLayout(), {
+        panelCustomPos: false,
+        panelX: 0,
+        panelY: 0,
+        panelWidth: 0,
+        panelPlotHeight: 0,
+        panelCollapsed: false,
+      });
+
+      // Applying a custom layout while hidden defers left/top until setVisible(true)
+      overlay.setLayout({
+        panelCustomPos: true,
+        panelX: 0.4,
+        panelY: 0.25,
+        panelWidth: 620,
+        panelPlotHeight: 380,
+        panelCollapsed: false,
+      });
+      assert.equal(panel.style.width, "620px");
+      assert.equal(canvas.style.height, "380px");
+      overlay.setVisible(true);
+      assert.equal(panel.style.right, "");
+      assert.equal(panel.style.bottom, "");
+      assert.ok(parseInt(panel.style.left, 10) > 100, `${kind} left should reflect panelX=0.4`);
+      assert.ok(parseInt(panel.style.top, 10) > 50, `${kind} top should reflect panelY=0.25`);
+
+      // Collapse button updates layout state and notifies onLayoutChange
+      collapseBtn.click();
+      assert.equal(overlay.getLayout().panelCollapsed, true);
+      assert.equal(updates.at(-1)?.panelCollapsed, true);
+      collapseBtn.click();
+      assert.equal(overlay.getLayout().panelCollapsed, false);
+
+      // Header drag records normalized custom coordinates
+      Object.defineProperty(panel, "offsetWidth", { configurable: true, value: 620 });
+      Object.defineProperty(panel, "offsetHeight", { configurable: true, value: 472 });
+      panel.getBoundingClientRect = () => ({ left: 200, top: 100, width: 620, height: 472 });
+      header.dispatchEvent(new win.PointerEvent("pointerdown", { button: 0, pointerId: 1, clientX: 250, clientY: 120, bubbles: true }));
+      header.dispatchEvent(new win.PointerEvent("pointermove", { button: 0, pointerId: 1, clientX: 400, clientY: 220, bubbles: true }));
+      header.dispatchEvent(new win.PointerEvent("pointerup", { button: 0, pointerId: 1, clientX: 400, clientY: 220, bubbles: true }));
+      const afterDrag = overlay.getLayout();
+      assert.equal(afterDrag.panelCustomPos, true);
+      assert.ok(afterDrag.panelX > 0.5 && afterDrag.panelX <= 1, `${kind} panelX=${afterDrag.panelX}`);
+      assert.ok(afterDrag.panelY > 0.5 && afterDrag.panelY <= 1, `${kind} panelY=${afterDrag.panelY}`);
+
+      // Resize handle records new width and plotHeight
+      panel.getBoundingClientRect = () => ({ left: 350, top: 200, width: 620, height: 472 });
+      resizeHandle.dispatchEvent(new win.PointerEvent("pointerdown", { button: 0, pointerId: 2, clientX: 970, clientY: 672, bubbles: true }));
+      resizeHandle.dispatchEvent(new win.PointerEvent("pointermove", { button: 0, pointerId: 2, clientX: 1030, clientY: 712, bubbles: true }));
+      resizeHandle.dispatchEvent(new win.PointerEvent("pointerup", { button: 0, pointerId: 2, clientX: 1030, clientY: 712, bubbles: true }));
+      const afterResize = overlay.getLayout();
+      assert.equal(afterResize.panelWidth, 680);
+      assert.equal(afterResize.panelPlotHeight, 420);
+
+      // Resetting to default corner restores corner anchoring and default width
+      overlay.setLayout({
+        panelCustomPos: false,
+        panelX: 0,
+        panelY: 0,
+        panelWidth: 0,
+        panelPlotHeight: 0,
+        panelCollapsed: false,
+      });
+      assert.equal(panel.style.width, "540px");
+      assert.equal(panel.style.bottom, "24px");
+      assert.equal(panel.style.top, "");
+      if (kind === "spectrum") {
+        assert.equal(panel.style.left, "24px");
+        assert.equal(panel.style.right, "");
+      } else {
+        assert.equal(panel.style.right, "24px");
+        assert.equal(panel.style.left, "");
+      }
+      overlay.dispose();
+    }
+  } finally {
+    await win.close();
   }
 });

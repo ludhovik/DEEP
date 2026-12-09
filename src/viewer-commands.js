@@ -250,6 +250,7 @@ export function createCommandHistory({ capture, apply, identity, ready, initial 
       const before = capture();
       const target = command.action === 'undo' ? history.at(-1) : command.action === 'reset' ? initial() : { ...before, params: { ...before.params, ...command.patch } };
       if (!target) throw new Error(command.action === 'reset' ? 'No initial view is available; open a dataset first.' : 'Nothing to undo for this dataset.');
+      if (command.action === 'apply' && Object.keys(command.patch || {}).some(key => key.startsWith('camera'))) delete target.cameraPose;
       busy = true;
       try {
         await apply(target);

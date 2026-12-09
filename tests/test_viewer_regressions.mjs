@@ -5301,7 +5301,7 @@ test("comparison view codes transfer Mollweide, spectrum, and radial profiles cl
     for (const name of [
       "parseVectorEnergyField", "getSpectrumFieldOptions", "getRadialFieldOptions",
       "getCmbFieldOptions", "getMollweideFieldOptions", "validFieldForState",
-      "applySnapshotParam", "applySnapshotSpectrum", "applySnapshotRadial",
+      "applySnapshotParam", "applySnapshotPanelLayout", "applySnapshotSpectrum", "applySnapshotRadial",
       "captureLinkedRadialState", "applyLinkedRadialState",
       "applyDefaultDatasetView", "collectViewState", "encodeViewState", "decodeViewState",
       "applyViewStateParams", "assertVisibleFrameFields", "rebuildAllMeshes",
@@ -5423,4 +5423,214 @@ test("comparison view codes transfer Mollweide, spectrum, and radial profiles cl
   assert.equal(paneB.ctx.radialState.yMax, 3);
   assert.equal(paneB.ctx.radialState.p1Field, "T", "linked radial sync must preserve destination field");
   assert.equal(paneB.state().guiSynced, 1);
+});
+
+test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Radial panel layouts, and View state sits right after Views & comparison", async () => {
+  const meta = {
+    nr: 4, ntheta: 5, nphi: 8, r_inner: 0.35, r_outer: 1.0, scalar_naming_version: 2,
+    fields: { Br: "Br.f32", Bt: "Bt.f32", Bp: "Bp.f32", T: "T.f32" },
+    surface_fields: { Br_CMB_lmax13: { file: "Br_cmb.f32", surface: "CMB" } },
+  };
+  const { createSpectrumState } = await import("../src/spectrum-overlay.js");
+  const { createRadialState } = await import("../src/radial-overlay.js");
+
+  function makeViewerEnv() {
+    const specState = createSpectrumState();
+    const radState = createRadialState();
+    let specLiveLayout = { panelCustomPos: false, panelX: 0, panelY: 0, panelWidth: 0, panelPlotHeight: 0, panelCollapsed: false };
+    let radLiveLayout = { panelCustomPos: false, panelX: 0, panelY: 0, panelWidth: 0, panelPlotHeight: 0, panelCollapsed: false };
+    const appliedSpecLayouts = [];
+    const appliedRadLayouts = [];
+    const restoredPoses = [];
+    let paramCameraCalls = 0;
+    let currentPose = { position: [0, -3.5, 1.2], target: [0, 0, 0], up: [0, 0, 1], fov: 45 };
+
+    const c = viewer();
+    Object.assign(c, {
+      metadata: meta,
+      secondaryDataset: null,
+      camera: {},
+      controls: {},
+      validCameraPose,
+      captureCameraPose: () => structuredClone(currentPose),
+      restoreCameraPose: pose => {
+        if (!validCameraPose(pose)) throw new Error("Invalid camera pose.");
+        currentPose = structuredClone(pose);
+        restoredPoses.push(structuredClone(pose));
+      },
+      applyCameraViewFromParams: () => { paramCameraCalls += 1; },
+      spectrumState: specState,
+      radialState: radState,
+      createSpectrumState,
+      createRadialState,
+      spectrumOverlay: {
+        getLayout: () => ({ ...specLiveLayout }),
+        setLayout: next => {
+          specLiveLayout = {
+            panelCustomPos: Boolean(next.panelCustomPos),
+            panelX: next.panelX ?? 0,
+            panelY: next.panelY ?? 0,
+            panelWidth: next.panelWidth ?? 0,
+            panelPlotHeight: next.panelPlotHeight ?? 0,
+            panelCollapsed: Boolean(next.panelCollapsed),
+          };
+          appliedSpecLayouts.push({ ...specLiveLayout });
+        },
+        setVisible: () => {},
+      },
+      radialOverlay: {
+        getLayout: () => ({ ...radLiveLayout }),
+        setLayout: next => {
+          radLiveLayout = {
+            panelCustomPos: Boolean(next.panelCustomPos),
+            panelX: next.panelX ?? 0,
+            panelY: next.panelY ?? 0,
+            panelWidth: next.panelWidth ?? 0,
+            panelPlotHeight: next.panelPlotHeight ?? 0,
+            panelCollapsed: Boolean(next.panelCollapsed),
+          };
+          appliedRadLayouts.push({ ...radLiveLayout });
+        },
+        setVisible: () => {},
+      },
+      applyDefaultFields: () => {},
+      syncCameraParamsFromCamera: () => {},
+      syncLinkedMeridianSide: () => {},
+      refreshPhiAverageSelections: () => {},
+      getEarthFieldNames: () => [],
+      getAvailableFieldLineModes: () => [],
+      SURFACE_TEXTURES: { earth: {} },
+      PANEL_POSITIONS: new Set(["top-left", "bottom-left"]),
+      TIME_BOX_POSITIONS: ["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right", "custom"],
+      pauseSequence: () => {},
+      cancelPendingViewerTasks: () => {},
+      captureRenderContext: () => ({ id: 1 }),
+      renderContextIsCurrent: () => true,
+      updateDisplayScale: () => {},
+      updateLighting: () => {},
+      updateBackgroundColor: () => {},
+      applyTitleLayout: () => {},
+      applyLegendLayout: () => {},
+      applyExportPanelLayout: () => {},
+      buildGui: () => {},
+      rebuildAllMeshes: async () => {},
+      loadFieldLines: async () => {},
+      updateEarthSurface: async () => {},
+      updateFieldLineVisuals: () => {},
+      updateOpacities: () => {},
+      updateVisibility: () => {},
+      setStatus: () => {},
+      syncRadialGuiControllers: () => {},
+      rebuildRadialProfiles: async () => {},
+      endRadialTipDrag: () => {},
+      disposeRadialGuideRays: () => {},
+    });
+    for (const name of [
+      "parseVectorEnergyField", "getSpectrumFieldOptions", "getRadialFieldOptions",
+      "getCmbFieldOptions", "getMollweideFieldOptions", "validFieldForState",
+      "applySnapshotParam", "applySnapshotPanelLayout", "applySnapshotSpectrum", "applySnapshotRadial",
+      "captureLinkedRadialState", "applyLinkedRadialState",
+      "applyDefaultDatasetView", "collectViewState", "encodeViewState", "decodeViewState",
+      "applyViewStateParams", "refreshViewPresentation", "applyViewState",
+    ]) {
+      vm.runInContext(definition(name), c);
+    }
+    vm.runInContext(`const LINKED_RADIAL_KEYS = ["show","showRays","sphericalEstimator","rMinRo","rMaxRo","orientation","scale","normalize","autoX","xMin","xMax","autoY","yMin","yMax","p1Enabled","p1Mode","p1Theta","p1Phi","p2Enabled","p2Mode","p2Theta","p2Phi","p3Enabled","p3Mode","p3Theta","p3Phi"];`, c);
+    return {
+      ctx: c,
+      setPose: p => { currentPose = structuredClone(p); },
+      setSpecLiveLayout: l => { specLiveLayout = { ...l }; },
+      setRadLiveLayout: l => { radLiveLayout = { ...l }; },
+      info: () => ({ currentPose, restoredPoses, paramCameraCalls, appliedSpecLayouts, appliedRadLayouts }),
+    };
+  }
+
+  const src = makeViewerEnv();
+  const dst = makeViewerEnv();
+  const rolledPose = { position: [1.4, -2.6, 2.1], target: [0.1, -0.2, 0.05], up: [0.6, 0.8, 0], fov: 38 };
+  src.setPose(rolledPose);
+  Object.assign(src.ctx.params, {
+    showMollweide: true, mollweideField: "Br_CMB_lmax13", mollweideLongitude: -60,
+    mollweidePosition: "custom", mollweideX: 0.12, mollweideY: 0.84, mollweideWidth: 0.42,
+  });
+  Object.assign(src.ctx.spectrumState, { show: true, field: "VEC:ME", plotMode: "both" });
+  src.setSpecLiveLayout({ panelCustomPos: true, panelX: 0.18, panelY: 0.62, panelWidth: 640, panelPlotHeight: 410, panelCollapsed: true });
+  Object.assign(src.ctx.radialState, { show: true, p1Enabled: true, p1Field: "T", p1Theta: 65, p1Phi: 120 });
+  src.setRadLiveLayout({ panelCustomPos: true, panelX: 0.77, panelY: 0.15, panelWidth: 590, panelPlotHeight: 360, panelCollapsed: false });
+
+  const viewCode = src.ctx.encodeViewState(src.ctx.collectViewState());
+  const decoded = validateView(dst.ctx.decodeViewState(viewCode));
+  assert.deepEqual(structuredClone(decoded.cameraPose), rolledPose);
+  await dst.ctx.applyViewState(decoded);
+
+  // Exact rolled viewpoint restored via restoreCameraPose (not overwritten by applyCameraViewFromParams)
+  assert.deepEqual(structuredClone(dst.info().currentPose), rolledPose);
+  assert.equal(dst.info().restoredPoses.length, 1);
+  assert.equal(dst.info().paramCameraCalls, 0);
+
+  // Mollweide custom position and width restored
+  assert.equal(dst.ctx.params.showMollweide, true);
+  assert.equal(dst.ctx.params.mollweidePosition, "custom");
+  assert.equal(dst.ctx.params.mollweideX, 0.12);
+  assert.equal(dst.ctx.params.mollweideY, 0.84);
+  assert.equal(dst.ctx.params.mollweideWidth, 0.42);
+
+  // Spectrum and Radial live DOM layouts captured in view code and applied via setLayout
+  assert.equal(dst.ctx.spectrumState.panelCustomPos, true);
+  assert.equal(dst.ctx.spectrumState.panelX, 0.18);
+  assert.equal(dst.ctx.spectrumState.panelY, 0.62);
+  assert.equal(dst.ctx.spectrumState.panelWidth, 640);
+  assert.equal(dst.ctx.spectrumState.panelPlotHeight, 410);
+  assert.equal(dst.ctx.spectrumState.panelCollapsed, true);
+  assert.deepEqual(dst.info().appliedSpecLayouts.at(-1), {
+    panelCustomPos: true, panelX: 0.18, panelY: 0.62, panelWidth: 640, panelPlotHeight: 410, panelCollapsed: true,
+  });
+  assert.equal(dst.ctx.radialState.panelCustomPos, true);
+  assert.equal(dst.ctx.radialState.panelX, 0.77);
+  assert.equal(dst.ctx.radialState.panelY, 0.15);
+  assert.equal(dst.ctx.radialState.panelWidth, 590);
+  assert.equal(dst.ctx.radialState.panelPlotHeight, 360);
+  assert.equal(dst.ctx.radialState.panelCollapsed, false);
+  assert.deepEqual(dst.info().appliedRadLayouts.at(-1), {
+    panelCustomPos: true, panelX: 0.77, panelY: 0.15, panelWidth: 590, panelPlotHeight: 360, panelCollapsed: false,
+  });
+
+  // Live linked radial sync must not overwrite destination panel position/size
+  src.ctx.radialState.p1Theta = 95;
+  dst.ctx.applyLinkedRadialState(src.ctx.captureLinkedRadialState());
+  assert.equal(dst.ctx.radialState.p1Theta, 95);
+  assert.equal(dst.ctx.radialState.panelX, 0.77);
+  assert.equal(dst.ctx.radialState.panelWidth, 590);
+
+  // Invalid cameraPose safely falls back to applyCameraViewFromParams without throwing
+  await dst.ctx.applyViewState({ ...decoded, cameraPose: { ...rolledPose, fov: 0 } });
+  assert.equal(dst.info().paramCameraCalls, 1);
+
+  // Partial parameter patch leaves analyzer states and layouts intact
+  dst.ctx.applyViewStateParams({ backgroundColor: "#112233" });
+  assert.equal(dst.ctx.spectrumState.show, true);
+  assert.equal(dst.ctx.radialState.panelX, 0.77);
+
+  // Pre-layout full view code resets panelCustomPos back to default corner instead of leaking old drag position
+  dst.ctx.applyViewStateParams({
+    version: 2,
+    params: { showCMB: true },
+    spectrum: { show: true, field: "T" },
+    radial: { show: true, p1Enabled: true, p1Field: "T" },
+  });
+  assert.equal(dst.ctx.spectrumState.panelCustomPos, false);
+  assert.equal(dst.ctx.radialState.panelCustomPos, false);
+
+  // Older full view code without spectrum/radial blocks cleanly resets them to default hidden state
+  dst.ctx.applyViewStateParams({ version: 2, params: { showCMB: true } });
+  assert.equal(dst.ctx.spectrumState.show, false);
+  assert.equal(dst.ctx.radialState.show, false);
+
+  // Controls GUI folder ordering: "View state" is placed immediately after "Views & comparison" and before "Dataset"
+  const buildGuiSrc = definition("buildGui");
+  const idxViews = buildGuiSrc.indexOf('gui.addFolder("Views & comparison")');
+  const idxState = buildGuiSrc.indexOf('gui.addFolder("View state")');
+  const idxDataset = buildGuiSrc.indexOf('gui.addFolder("Dataset")');
+  assert.ok(idxViews > 0 && idxState > idxViews && idxDataset > idxState,
+    `Expected View state right after Views & comparison and before Dataset (got views=${idxViews}, state=${idxState}, dataset=${idxDataset})`);
 });
