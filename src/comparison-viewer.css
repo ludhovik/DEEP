@@ -20,8 +20,9 @@
 :root.comparison-view .legend-header-hint { display:none; }
 :root.comparison-view #layout-choice { font-size:10px; padding:3px 5px; }
 :root.comparison-view #viewer-command-box { width:min(340px, calc(100vw - 24px)); font-size:11px; }
-:root.comparison-view #viewer-command-box summary { padding:6px 8px; }
-:root.comparison-view #viewer-command-box summary span { float:none; display:block; font-size:10px; }
+:root.comparison-view:not(.mobile-layout) #viewer-command-box:not([open]) { width:auto; }
+:root.comparison-view #viewer-command-box summary { padding:5px 8px; }
+:root.comparison-view #viewer-command-box .command-summary-meta { font-size:10px; }
 :root.comparison-view #viewer-command-box .command-actions { flex-wrap:wrap; }
 :root.comparison-view .dataset-launcher-card { padding:16px; }
 :root.comparison-view .dataset-launcher h1 { font-size:22px; }

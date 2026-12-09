@@ -59,6 +59,9 @@ import {
   isShareableDatasetRoot,
 } from "../src/export-pipeline.js";
 import { sampleFieldAtPoint } from "../src/data-probe.js";
+import { Window as HappyDomWindow } from "happy-dom";
+import RealGUI from "lil-gui";
+import { enhanceNumericControls } from "../src/numeric-controls.js";
 
 const source = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 function definition(name) {
@@ -5830,4 +5833,91 @@ test("b05120e audit findings 1, 3 & 5: manual axis toggle keeps full precision, 
   assert.deepEqual(fovCtx.camera.up.toArray(), [1, 0, 0], "FOV slider must preserve rolled camera.up");
   assert.deepEqual(fovCtx.camera.position.toArray(), [0, -3, 0]);
   assert.equal(fovCtx.camera.projUpdated, 1);
+});
+
+test("5295d20 audit finding 2: manual radial axis controls use adaptive span/magnitude steps for ArrowUp on 1e-14 and [1, 1.0002]", async t => {
+  const domWin = new HappyDomWindow();
+  const prevWin = globalThis.window, prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame, prevCaf = globalThis.cancelAnimationFrame;
+  Object.assign(globalThis, {
+    window: domWin,
+    document: domWin.document,
+    requestAnimationFrame: domWin.requestAnimationFrame.bind(domWin),
+    cancelAnimationFrame: domWin.cancelAnimationFrame.bind(domWin),
+  });
+  const gui = new RealGUI({ title: "Controls" });
+  t.after(async () => {
+    gui.destroy();
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+    await domWin.happyDOM.close();
+  });
+
+  const { createRadialState } = await import("../src/radial-overlay.js");
+  let autoBounds = { xMin: 0.35, xMax: 1.0, yMin: 0, yMax: 1e-14 };
+  const guiCtx = viewer();
+  Object.assign(guiCtx, {
+    metadata: { fields: { T: "T.f32" } },
+    radialState: createRadialState(),
+    radialOverlay: {
+      getLastAutoBounds: () => autoBounds,
+      setVisible: () => {},
+    },
+    PROFILE_COLORS: ["#2563eb", "#dc2626", "#059669"],
+    PROFILE_SLOT_NAMES: ["Blue", "Red", "Green"],
+    chooseField: (preferred, available) => preferred.find(n => available.includes(n)) || available[0],
+    debouncedViewerTask: (_name, fn) => fn,
+    closeGuiFolder: () => {},
+    enhanceChoice: () => {},
+    rebuildRadialProfiles: () => {},
+    disposeRadialGuideRays: () => {},
+    endRadialTipDrag: () => {},
+    phiAwareFieldControllers: [],
+    radialShowController: null,
+    radialSlotAngleControllers: null,
+    syncRadialGuiControllers: null,
+    syncRadialAxisSteps: null,
+    getActivePhiAverageOptions: () => ({}),
+    getPhiAverageOptionEntries: () => [],
+  });
+  for (const name of ["parseVectorEnergyField", "getRadialFieldOptions", "buildRadialControls"]) {
+    vm.runInContext(definition(name), guiCtx);
+  }
+  guiCtx.buildRadialControls(gui);
+  enhanceNumericControls(gui);
+
+  const byName = label => gui.controllersRecursive().find(c => c._name === label);
+  const autoYCtrl = byName("Auto Y axis");
+  const yMinCtrl = byName("Y min");
+  const yMaxCtrl = byName("Y max");
+  assert.ok(autoYCtrl && yMinCtrl && yMaxCtrl);
+
+  // 1) Disable Auto Y on [0, 1e-14], press ArrowUp on Y max -> adaptive step (~5e-16), NOT 0.1
+  autoYCtrl.setValue(false);
+  assert.equal(guiCtx.radialState.yMin, 0);
+  assert.equal(guiCtx.radialState.yMax, 1e-14);
+  yMaxCtrl.$input.focus();
+  yMaxCtrl.$input.dispatchEvent(new domWin.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+  assert.ok(guiCtx.radialState.yMax > 1e-14 && guiCtx.radialState.yMax < 2e-14,
+    `ArrowUp on 1e-14 must stay on 1e-14 scale (got ${guiCtx.radialState.yMax})`);
+  assert.ok(Math.abs(guiCtx.radialState.yMax - 1.05e-14) < 1e-26, `expected 1.05e-14, got ${guiCtx.radialState.yMax}`);
+
+  // 2) Typing 2e-14 directly still works without snapping to an old step
+  yMaxCtrl.$input.value = "2e-14";
+  yMaxCtrl.$input.dispatchEvent(new domWin.Event("input", { bubbles: true }));
+  assert.equal(guiCtx.radialState.yMax, 2e-14);
+  yMaxCtrl.$input.dispatchEvent(new domWin.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+  assert.ok(Math.abs(guiCtx.radialState.yMax - 2.1e-14) < 1e-26, `expected 2.1e-14 after ArrowUp on 2e-14, got ${guiCtx.radialState.yMax}`);
+
+  // 3) Narrow offset [1, 1.0002] steps by 1e-5 so ArrowUp gives 1.00021 (not 1.1)
+  autoBounds = { xMin: 0.35, xMax: 1.0, yMin: 1, yMax: 1.0002 };
+  autoYCtrl.setValue(true);
+  autoYCtrl.setValue(false);
+  assert.equal(guiCtx.radialState.yMin, 1);
+  assert.equal(guiCtx.radialState.yMax, 1.0002);
+  yMaxCtrl.$input.focus();
+  yMaxCtrl.$input.dispatchEvent(new domWin.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+  assert.ok(Math.abs(guiCtx.radialState.yMax - 1.00021) < 1e-12, `expected 1.00021, got ${guiCtx.radialState.yMax}`);
 });

@@ -20,8 +20,9 @@ import {
   paintRadialCanvas,
   radialValueAxisLabel,
 } from "../src/radial-overlay.js";
-import { createSpectrumOverlay } from "../src/spectrum-overlay.js";
-import { computeVectorVolumeSpectrum, gaussLegendreNodesWeights } from "../src/spherical-spectrum.js";
+import { createSpectrumOverlay, paintSpectrumCanvas } from "../src/spectrum-overlay.js";
+import { computeVectorVolumeSpectrum, computeVolumeSpectrum, gaussLegendreNodesWeights } from "../src/spherical-spectrum.js";
+import { floaterGesture, overlayLayout } from "../src/overlay-floater.js";
 
 function makeRecordingCanvas() {
   const ops = [];
@@ -693,7 +694,7 @@ test("spectrum and radial overlays capture and restore position, size, and colla
       const afterDrag = overlay.getLayout();
       assert.equal(afterDrag.panelCustomPos, true);
       assert.ok(afterDrag.panelX > 0.5 && afterDrag.panelX <= 1, `${kind} panelX=${afterDrag.panelX}`);
-      assert.ok(afterDrag.panelY > 0.5 && afterDrag.panelY <= 1, `${kind} panelY=${afterDrag.panelY}`);
+      assert.ok(Math.abs(afterDrag.panelY - (200 - 4) / (800 - 44)) < 1e-4, `${kind} panelY=${afterDrag.panelY}`);
 
       // Resize handle records new width and plotHeight
       panel.getBoundingClientRect = () => ({ left: 350, top: 200, width: 620, height: 472 });
@@ -814,7 +815,7 @@ test("b05120e audit finding 1: manual bounds preserve weak-amplitude (1e-14) and
   }
 });
 
-test("b05120e audit finding 4: collapsing a custom-positioned analyzer preserves its header position across save and restore", async () => {
+test("b05120e + 5295d20 audit finding 4: collapsed (y=298) and parked expanded (y=650) analyzer panels preserve exact top on save and restore", async () => {
   const win = new Window({ width: 1200, height: 800 });
   try {
     const doc = win.document;
@@ -830,19 +831,20 @@ test("b05120e audit finding 4: collapsing a custom-positioned analyzer preserves
           : createRadialOverlay({ document: doc });
         const panels = doc.querySelectorAll(kind === "spectrum" ? ".spectrum-panel" : ".radial-panel");
         const panel = panels[panels.length - 1];
+        const header = panel.querySelector(kind === "spectrum" ? ".spectrum-panel-header" : ".radial-panel-header");
         const body = panel.querySelector(kind === "spectrum" ? ".spectrum-panel-body" : ".radial-panel-body");
         const collapseBtn = [...panel.querySelectorAll("button")].find(btn => btn.title === "Collapse / expand");
         attachDynamicHeight(panel, body);
-        return { overlay, panel, collapseBtn };
+        return { overlay, panel, header, collapseBtn };
       };
 
-      // Open panel placed at custom y = 298 px on 1200x800 (4 + 0.75 * (800 - 400 - 8) = 298)
+      // 1) Open 400 px panel placed at custom y = 298 px on 1200x800
       const first = make();
       first.overlay.setVisible(true);
-      first.overlay.setLayout({
-        panelCustomPos: true, panelX: 0.5, panelY: 0.75,
-        panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false,
-      });
+      first.panel.getBoundingClientRect = () => ({ left: 330, top: 100, width: 540, height: 400 });
+      first.header.dispatchEvent(new win.PointerEvent("pointerdown", { button: 0, pointerId: 1, clientX: 350, clientY: 110, bubbles: true }));
+      first.header.dispatchEvent(new win.PointerEvent("pointermove", { button: 0, pointerId: 1, clientX: 350, clientY: 308, bubbles: true }));
+      first.header.dispatchEvent(new win.PointerEvent("pointerup", { button: 0, pointerId: 1, clientX: 350, clientY: 308, bubbles: true }));
       assert.equal(parseInt(first.panel.style.top, 10), 298);
 
       // Collapse while header stays visually at 298 px, then save & restore on same viewport
@@ -865,11 +867,134 @@ test("b05120e audit finding 4: collapsing a custom-positioned analyzer preserves
       third.overlay.setVisible(true);
       assert.equal(parseInt(third.panel.style.top, 10), 298, `${kind} re-expanded restore must keep header at y=298 px`);
 
+      // 2) 5295d20 finding 4: expanded 400 px panel parked at top = 650 px restores to 650 px (not 396 px)
+      third.panel.getBoundingClientRect = () => ({ left: 330, top: 298, width: 540, height: 400 });
+      third.header.dispatchEvent(new win.PointerEvent("pointerdown", { button: 0, pointerId: 2, clientX: 350, clientY: 308, bubbles: true }));
+      third.header.dispatchEvent(new win.PointerEvent("pointermove", { button: 0, pointerId: 2, clientX: 350, clientY: 660, bubbles: true }));
+      third.header.dispatchEvent(new win.PointerEvent("pointerup", { button: 0, pointerId: 2, clientX: 350, clientY: 660, bubbles: true }));
+      assert.equal(parseInt(third.panel.style.top, 10), 650);
+      const savedParked = third.overlay.getLayout();
+
+      const fourth = make();
+      fourth.overlay.setLayout(savedParked);
+      fourth.overlay.setVisible(true);
+      assert.equal(parseInt(fourth.panel.style.top, 10), 650, `${kind} expanded panel parked at y=650 px must restore to 650 px`);
+
       first.overlay.dispose();
       second.overlay.dispose();
       third.overlay.dispose();
+      fourth.overlay.dispose();
     }
   } finally {
     await win.close();
   }
+});
+
+test("5295d20 audit finding 3: log-magnitude non-decade ticks on narrow manual bounds [1, 1.0002] stay distinct", () => {
+  const { metadata, coords } = buildGrid("uniform-closed", 3, 5, 8, 0.35, 1.0);
+  const { nr, ntheta, nphi } = metadata;
+  const field = new Float32Array(nr * ntheta * nphi);
+  const vals = [1.0, 1.0001, 1.0002];
+  for (let ir = 0; ir < nr; ir++) field.fill(vals[ir], ir * ntheta * nphi, (ir + 1) * ntheta * nphi);
+  const prof = computeRadialProfile({ field, metadata, coords, mode: "point", thetaDeg: 90, phiDeg: 0 });
+  const entry = { slotIndex: 0, color: "#2563eb", label: "narrowLog", displayUnit: "", result: prof };
+
+  for (const orientation of ["r-x", "r-y"]) {
+    const c = makeRecordingCanvas();
+    paintRadialCanvas(c, {
+      entries: [entry], orientation, scale: "log-abs", width: 540, height: 320,
+      autoX: orientation === "r-x",
+      xMin: orientation === "r-y" ? 1 : 0.35,
+      xMax: orientation === "r-y" ? 1.0002 : 1,
+      autoY: orientation === "r-y",
+      yMin: orientation === "r-x" ? 1 : 0.35,
+      yMax: orientation === "r-x" ? 1.0002 : 1,
+    });
+    const valueLabels = c.texts
+      .filter(t => (orientation === "r-x" ? t.x < 64 && t.y >= 20 && t.y <= 285 : t.y > 280 && t.y < 305))
+      .map(t => t.text);
+    assert.ok(valueLabels.length >= 3, `${orientation} expected >=3 log value ticks, got ${JSON.stringify(valueLabels)}`);
+    assert.equal(new Set(valueLabels).size, valueLabels.length,
+      `${orientation} non-decade log ticks must all be distinct, got ${JSON.stringify(valueLabels)}`);
+    assert.ok(!valueLabels.some(l => l === "10⁰"), `sub-decade log ticks should use consistent decimal precision, got ${JSON.stringify(valueLabels)}`);
+  }
+
+  // Control: multi-decade [1e-3, 1e1] keeps power-of-10 tick formatting
+  const cWide = makeRecordingCanvas();
+  paintRadialCanvas(cWide, {
+    entries: [entry], orientation: "r-x", scale: "log-abs", width: 540, height: 320,
+    autoX: true, autoY: false, yMin: 1e-3, yMax: 1e1,
+  });
+  const wideYLabels = cWide.texts.filter(t => t.x < 64 && t.y >= 20 && t.y <= 285).map(t => t.text);
+  assert.ok(wideYLabels.includes("10⁰") && wideYLabels.includes("10−³"),
+    `multi-decade log axis should keep power ticks, got ${JSON.stringify(wideYLabels)}`);
+});
+
+test("Spectrum, Radial, and Mollweide overlays can shrink down to 10% of viewport width and render cleanly", async () => {
+  const { metadata, coords } = buildGrid("uniform-closed", 4, 8, 16, 0.35, 1.0);
+  const { nr, ntheta, nphi } = metadata;
+  const field = new Float32Array(nr * ntheta * nphi);
+  for (let ir = 0; ir < nr; ir++) {
+    for (let it = 0; it < ntheta; it++) {
+      const v = (0.4 + 0.2 * ir) * Math.cos(coords.theta[it]);
+      for (let ip = 0; ip < nphi; ip++) field[(ir * ntheta + it) * nphi + ip] = v;
+    }
+  }
+  const prof = computeRadialProfile({ field, metadata, coords, mode: "point", thetaDeg: 45, phiDeg: 0 });
+  const radEntry = { slotIndex: 0, color: "#2563eb", label: "Br", displayUnit: "", result: prof };
+  const volSpec = computeVolumeSpectrum({ field, metadata, coords });
+
+  // Compact canvas paint tests at 10% of 1200px (~112px canvas width)
+  const cRad = makeRecordingCanvas();
+  paintRadialCanvas(cRad, { entries: [radEntry], orientation: "r-x", scale: "linear", width: 112, height: 96 });
+  assert.ok(cRad.ops.length > 10, "compact radial canvas should render curves and frame");
+
+  const cSpec1d = makeRecordingCanvas();
+  paintSpectrumCanvas(cSpec1d, {
+    primary: volSpec, label1: "Br", scopeLabel1: "vol", plotMode: "degree",
+    normalization: "power", scale: "log-log", width: 112, height: 96,
+  });
+  assert.ok(cSpec1d.ops.length > 10, "compact 1-D spectrum canvas should render cleanly");
+
+  const cSpecDepth = makeRecordingCanvas();
+  paintSpectrumCanvas(cSpecDepth, {
+    primary: volSpec, label1: "Br", scopeLabel1: "vol", plotMode: "depth-degree",
+    normalization: "power", scale: "log-y", width: 112, height: 96,
+  });
+  assert.ok(cSpecDepth.ops.length > 10, "compact depth heatmap spectrum canvas should render cleanly");
+
+  // Interactive DOM resize down to 10% of 1200x800 viewport = 120px width, 80px height
+  const win = new Window({ width: 1200, height: 800 });
+  try {
+    const doc = win.document;
+    for (const kind of ["spectrum", "radial"]) {
+      const overlay = kind === "spectrum"
+        ? createSpectrumOverlay({ document: doc })
+        : createRadialOverlay({ document: doc });
+      const panel = doc.querySelector(kind === "spectrum" ? ".spectrum-panel" : ".radial-panel");
+      const resizeHandle = panel.querySelector(kind === "spectrum" ? ".spectrum-panel-resize" : ".radial-panel-resize");
+      overlay.setVisible(true);
+      panel.getBoundingClientRect = () => ({ left: 100, top: 100, width: 540, height: 400 });
+      resizeHandle.dispatchEvent(new win.PointerEvent("pointerdown", { button: 0, pointerId: 5, clientX: 640, clientY: 500, bubbles: true }));
+      resizeHandle.dispatchEvent(new win.PointerEvent("pointermove", { button: 0, pointerId: 5, clientX: 100, clientY: 100, bubbles: true }));
+      resizeHandle.dispatchEvent(new win.PointerEvent("pointerup", { button: 0, pointerId: 5, clientX: 100, clientY: 100, bubbles: true }));
+      assert.equal(panel.style.width, "120px", `${kind} should shrink down to 10% of 1200px viewport`);
+      assert.equal(overlay.getLayout().panelWidth, 120);
+      assert.equal(overlay.getLayout().panelPlotHeight, 80);
+      assert.equal(panel.classList.contains("is-compact"), true);
+      assert.equal(panel.classList.contains("is-tiny"), true);
+      overlay.dispose();
+    }
+  } finally {
+    await win.close();
+  }
+
+  // Mollweide floater resize down to 10% of viewport width (minimum: 0.1)
+  const shrunk = floaterGesture({
+    left: 100, top: 80, width: 432, height: 216,
+    viewportWidth: 1200, viewportHeight: 800, size: 0.36, minimum: 0.1, maximum: 0.9,
+  }, -900, -900, true);
+  assert.equal(shrunk.size, 0.1);
+  const mollLayout = overlayLayout(1200, 800, 1200 * shrunk.size, 1200 * shrunk.size * 0.5, "custom", shrunk.x, shrunk.y);
+  assert.equal(mollLayout.width, 120);
 });

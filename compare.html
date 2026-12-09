@@ -10,18 +10,18 @@
   <header>
     <a href="./" target="_blank" rel="noopener">DEEPscope</a><strong>Compare</strong>
     <label><input type="checkbox" id="link-cameras" checked> Link cameras</label>
-    <label title="Match frame indices, not physical time. Both panes must contain sequences."><input type="checkbox" id="link-frames"> Link frame index</label>
+    <label title="Match frame indices, not physical time. Both panels must contain sequences."><input type="checkbox" id="link-frames"> Link frame index</label>
     <label title="Copy palette, range mode and manual limits between corresponding layers. Automatic ranges still depend on each dataset."><input type="checkbox" id="link-colours"> Link colour settings</label>
-    <label title="Synchronize radial profile locations (θ, φ), modes, radial range, and axis limits between panes while keeping each pane’s fields independent."><input type="checkbox" id="link-radial"> Link radial profiles</label>
+    <label title="Synchronize radial profile locations (θ, φ), modes, radial range, and axis limits between panels while keeping each panel’s fields independent."><input type="checkbox" id="link-radial"> Link radial profiles</label>
     <label>Layout <select id="comparison-layout"><option value="columns">Side by side</option><option value="rows">Stacked</option></select></label>
     <button id="copy-a" title="Transfer fields, camera, cuts, colour settings, Mollweide map, spectrum, and radial profiles; keep B’s datasets and frame">View code A → B</button><button id="copy-b" title="Transfer fields, camera, cuts, colour settings, Mollweide map, spectrum, and radial profiles; keep A’s datasets and frame">View code B → A</button>
     <button id="align-a">Align cameras to A</button>
     <button id="copy-comparison-link" title="Copy a shareable comparison link for remote datasets">Copy link</button>
   </header>
-  <p class="comparison-hint">Open a dataset in each pane. View-code buttons transfer selected fields, φ calculations, appearance (including colourbar limits), Mollweide map, spectrum analyzer, and radial profiles; datasets, frames and radius mappings stay independent. Cameras use each dataset’s outer radius. Frame linking matches indices, not physical times. Use matching manual limits to compare colours quantitatively.</p>
+  <p class="comparison-hint">Open a dataset in each panel. View-code buttons transfer selected fields, φ calculations, appearance (including colourbar limits), Mollweide map, spectrum analyzer, and radial profiles; datasets, frames and radius mappings stay independent. Cameras use each dataset’s outer radius. Frame linking matches indices, not physical times. Use matching manual limits to compare colours quantitatively.</p>
   <main id="comparison-panes">
-    <section><h1><span>A</span><input aria-label="Pane A label" value="View A" maxlength="80"></h1><iframe title="DEEPscope comparison view A" src="./?comparison=1&amp;pane=A" allow="fullscreen"></iframe></section>
-    <section><h1><span>B</span><input aria-label="Pane B label" value="View B" maxlength="80"></h1><iframe title="DEEPscope comparison view B" src="./?comparison=1&amp;pane=B" allow="fullscreen"></iframe></section>
+    <section><h1><span>A</span><input aria-label="Panel A label" value="View A" maxlength="80"></h1><iframe title="DEEPscope comparison view A" src="./?comparison=1&amp;pane=A" allow="fullscreen"></iframe></section>
+    <section><h1><span>B</span><input aria-label="Panel B label" value="View B" maxlength="80"></h1><iframe title="DEEPscope comparison view B" src="./?comparison=1&amp;pane=B" allow="fullscreen"></iframe></section>
   </main>
   <output id="comparison-status" role="status" aria-live="polite">Preparing viewers…</output>
 </body>

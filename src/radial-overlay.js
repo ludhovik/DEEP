@@ -450,15 +450,25 @@ export function paintRadialCanvas(canvas, payload) {
 
   // Layout with dedicated top legend strip so curves are never obscured
   const legendRows = prepared.length;
-  const legendLineH = 14;
-  const pad = {
-    top: 10 + legendRows * legendLineH + 6,
-    right: 18,
-    bottom: 40,
-    left: 64,
-  };
-  const plotW = Math.max(80, width - pad.left - pad.right);
-  const plotH = Math.max(80, height - pad.top - pad.bottom);
+  const compactX = width < 300;
+  const compactY = height < 200;
+  const compact = compactX || compactY;
+  const legendLineH = compact ? 11 : 14;
+  const pad = compact
+    ? {
+      top: (compactY ? 4 : 8) + legendRows * legendLineH + 4,
+      right: compactX ? 6 : 14,
+      bottom: compactY ? 20 : (compactX ? 28 : 40),
+      left: compactX ? Math.max(28, Math.min(46, Math.round(width * 0.28))) : 64,
+    }
+    : {
+      top: 10 + legendRows * legendLineH + 6,
+      right: 18,
+      bottom: 40,
+      left: 64,
+    };
+  const plotW = Math.max(compact ? 24 : 80, width - pad.left - pad.right);
+  const plotH = Math.max(compact ? 24 : 80, height - pad.top - pad.bottom);
 
   const rSpan = rHi - rLo;
   const vSpan = vHi - vLo;
@@ -482,16 +492,19 @@ export function paintRadialCanvas(canvas, payload) {
 
   // Legend rows above plot box
   const showRangeInLegend = distinctRanges.size > 1;
-  ctx.font = "11px system-ui, -apple-system, sans-serif";
+  ctx.font = compact ? "9.5px system-ui, -apple-system, sans-serif" : "11px system-ui, -apple-system, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
+  const legendStartY = compactY ? 4 : 8;
+  const legendBarLen = compactX ? 9 : 14;
+  const legendTextOffset = compactX ? 13 : 19;
   prepared.forEach((c, i) => {
-    const ly = 8 + i * legendLineH + legendLineH / 2;
+    const ly = legendStartY + i * legendLineH + legendLineH / 2;
     ctx.strokeStyle = c.color;
-    ctx.lineWidth = 2.4;
+    ctx.lineWidth = compact ? 1.8 : 2.4;
     ctx.beginPath();
     ctx.moveTo(pad.left, ly);
-    ctx.lineTo(pad.left + 14, ly);
+    ctx.lineTo(pad.left + legendBarLen, ly);
     ctx.stroke();
     let text = `P${c.slotNumber}: ${c.baseDesc}`;
     if (showRangeInLegend) {
@@ -503,27 +516,47 @@ export function paintRadialCanvas(canvas, payload) {
       text += ` [${c.entry.displayUnit}]`;
     }
     ctx.fillStyle = "#0f172a";
-    ctx.fillText(text, pad.left + 19, ly, Math.max(40, width - pad.left - pad.right - 22));
+    ctx.fillText(text, pad.left + legendTextOffset, ly, Math.max(24, width - pad.left - pad.right - legendTextOffset - 2));
   });
 
   // Grid & ticks
-  const rTicks = singleGlobalShell ? [rMin] : niceLinearTicks(rLo, rHi, orientation === "r-x" ? 6 : 5);
+  const rTickCount = compact ? 3 : (orientation === "r-x" ? 6 : 5);
+  const vTickCount = compact ? 3 : 5;
+  const rTicks = singleGlobalShell ? [rMin] : niceLinearTicks(rLo, rHi, rTickCount);
   let vTicks;
   if (scale === "log-abs") {
     vTicks = niceLogTicks(vLo, vHi);
     if (vTicks.length < 2) {
-      vTicks = niceLinearTicks(vLo, vHi, 4);
+      vTicks = niceLinearTicks(vLo, vHi, compact ? 3 : 4);
     }
   } else {
-    vTicks = niceLinearTicks(vLo, vHi, orientation === "r-x" ? 5 : 5);
+    vTicks = niceLinearTicks(vLo, vHi, vTickCount);
   }
   const vScaleMag = Math.max(Math.abs(vLo), Math.abs(vHi));
   const linearVDigits = (scale !== "log-abs" && vSpan > 0 && vScaleMag > 0)
     ? Math.max(3, Math.min(10, Math.ceil(Math.log10(vScaleMag / vSpan)) + 2))
     : 3;
+  const allIntegerLogTicks = scale === "log-abs"
+    && vTicks.length > 0
+    && vTicks.every(t => Math.abs(t - Math.round(t)) < 1e-6);
+  let logVDigits = 3;
+  if (scale === "log-abs" && !allIntegerLogTicks && vTicks.length >= 2) {
+    let minRelStep = Infinity;
+    for (let i = 1; i < vTicks.length; i++) {
+      const dt = Math.abs(vTicks[i] - vTicks[i - 1]);
+      if (!(dt > 0)) continue;
+      // Exact relative difference (10^b - 10^a) / 10^b = 1 - 10^(-dt) without overflow/underflow.
+      const rel = -Math.expm1(-dt * Math.LN10);
+      if (rel > 0 && rel < minRelStep) minRelStep = rel;
+    }
+    if (Number.isFinite(minRelStep) && minRelStep > 0) {
+      logVDigits = Math.max(3, Math.min(12, Math.ceil(-Math.log10(minRelStep)) + 1));
+    }
+  }
   const formatVTick = t => {
     if (scale === "log-abs") {
-      return Math.abs(t - Math.round(t)) < 1e-6 ? formatPowerTick(Math.round(t)) : formatSci(10 ** t, 2);
+      if (allIntegerLogTicks) return formatPowerTick(Math.round(t));
+      return formatSci(10 ** t, logVDigits);
     }
     return formatSci(t, linearVDigits);
   };
@@ -590,7 +623,7 @@ export function paintRadialCanvas(canvas, payload) {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.fillStyle = "#b45309";
-    ctx.font = "10px system-ui, sans-serif";
+    ctx.font = compact ? "8.5px system-ui, sans-serif" : "10px system-ui, sans-serif";
     if (orientation === "r-x") {
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
@@ -614,7 +647,7 @@ export function paintRadialCanvas(canvas, payload) {
     const n = rn.length;
     ctx.strokeStyle = c.color;
     ctx.fillStyle = c.color;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = compact ? 1.5 : 2;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
 
@@ -638,7 +671,7 @@ export function paintRadialCanvas(canvas, payload) {
       if (inPath) ctx.stroke();
     }
 
-    const drawAllDots = n <= 32;
+    const drawAllDots = n <= 32 && !compact;
     for (let i = 0; i < n; i++) {
       const v = pts[i];
       if (v === null || !Number.isFinite(v)) continue;
@@ -647,7 +680,7 @@ export function paintRadialCanvas(canvas, payload) {
       if (drawAllDots || (prevNull && nextNull)) {
         const [px, py] = pointXY(rn[i], v);
         ctx.beginPath();
-        ctx.arc(px, py, n === 1 ? 4 : 2.3, 0, Math.PI * 2);
+        ctx.arc(px, py, n === 1 ? (compact ? 3 : 4) : 2.3, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -664,29 +697,45 @@ export function paintRadialCanvas(canvas, payload) {
     ? 3
     : (rSpan >= 0.08 ? 2 : Math.min(7, Math.max(3, rSpan > 0 ? Math.ceil(-Math.log10(rSpan)) + 2 : 3)));
   ctx.fillStyle = "#334155";
-  ctx.font = "10.5px system-ui, sans-serif";
+  ctx.font = compact ? "8.5px system-ui, sans-serif" : "10.5px system-ui, sans-serif";
+  const showXTitle = width >= 170 && height >= 120;
+  const showYTitle = width >= 180 && height >= 120;
+  const yTickMaxW = Math.max(18, pad.left - (showYTitle ? 20 : 6));
   if (orientation === "r-x") {
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
+    let lastLabelRight = -Infinity;
     for (const rt of rTicks) {
       const px = mapR(rt);
       if (px < pad.left - 2 || px > pad.left + plotW + 2) continue;
-      ctx.fillText(rt.toFixed(rDecimals), px, pad.top + plotH + 6);
+      const label = rt.toFixed(rDecimals);
+      if (compact) {
+        const halfW = ctx.measureText(label).width / 2;
+        if (px - halfW < lastLabelRight + 4) continue;
+        lastLabelRight = px + halfW;
+      }
+      ctx.fillText(label, px, pad.top + plotH + (compact ? 3 : 6));
     }
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
+    let lastLabelY = Infinity;
     for (const vt of vTicks) {
       const py = mapV(vt);
       if (py < pad.top - 2 || py > pad.top + plotH + 2) continue;
-      ctx.fillText(formatVTick(vt), pad.left - 6, py);
+      if (compact && Math.abs(py - lastLabelY) < 11) continue;
+      lastLabelY = py;
+      ctx.fillText(formatVTick(vt), pad.left - (compact ? 4 : 6), py, yTickMaxW);
     }
   } else {
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
+    let lastLabelY = Infinity;
     for (const rt of rTicks) {
       const py = mapR(rt);
       if (py < pad.top - 2 || py > pad.top + plotH + 2) continue;
-      ctx.fillText(rt.toFixed(rDecimals), pad.left - 6, py);
+      if (compact && Math.abs(py - lastLabelY) < 11) continue;
+      lastLabelY = py;
+      ctx.fillText(rt.toFixed(rDecimals), pad.left - (compact ? 4 : 6), py, yTickMaxW);
     }
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
@@ -696,8 +745,8 @@ export function paintRadialCanvas(canvas, payload) {
       if (px < pad.left - 2 || px > pad.left + plotW + 2) continue;
       const label = formatVTick(vt);
       const halfW = ctx.measureText(label).width / 2;
-      if (px - halfW < lastLabelRight + 6) continue;
-      ctx.fillText(label, px, pad.top + plotH + 6);
+      if (px - halfW < lastLabelRight + (compact ? 4 : 6)) continue;
+      ctx.fillText(label, px, pad.top + plotH + (compact ? 3 : 6));
       lastLabelRight = px + halfW;
     }
   }
@@ -707,19 +756,25 @@ export function paintRadialCanvas(canvas, payload) {
   const xTitle = orientation === "r-x" ? "Radius r / r_o" : valAxisTitle;
   const yTitle = orientation === "r-x" ? valAxisTitle : "Radius r / r_o";
 
-  ctx.fillStyle = "#1e293b";
-  ctx.font = "500 11.5px system-ui, sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "bottom";
-  ctx.fillText(xTitle, pad.left + plotW / 2, height - 6, plotW + 30);
+  if (showXTitle) {
+    ctx.fillStyle = "#1e293b";
+    ctx.font = compact ? "500 10px system-ui, sans-serif" : "500 11.5px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(xTitle, pad.left + plotW / 2, height - (compact ? 3 : 6), plotW + 30);
+  }
 
-  ctx.save();
-  ctx.translate(13, pad.top + plotH / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.textAlign = "center";
-  ctx.textBaseline = "top";
-  ctx.fillText(yTitle, 0, 0, plotH + 20);
-  ctx.restore();
+  if (showYTitle) {
+    ctx.save();
+    ctx.translate(compact ? 10 : 13, pad.top + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = "#1e293b";
+    ctx.font = compact ? "500 10px system-ui, sans-serif" : "500 11.5px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText(yTitle, 0, 0, plotH + 20);
+    ctx.restore();
+  }
 
   // Hover crosshair and readings (strictly within each curve's actual radial domain)
   let hoverInfo = null;
@@ -891,34 +946,56 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
     panelCollapsed: false,
   };
 
+  function sizeBounds() {
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    const minW = Math.max(60, Math.round(vw * 0.10));
+    const maxW = Math.max(minW, Math.min(960, vw - 16));
+    const minH = Math.max(80, Math.round(vh * 0.10));
+    const maxH = Math.max(minH, Math.min(680, vh - 110));
+    return { vw, vh, minW, maxW, minH, maxH };
+  }
+
+  function syncCompactClass(widthPx) {
+    panel.classList.toggle("is-compact", widthPx > 0 && widthPx < 280);
+    panel.classList.toggle("is-tiny", widthPx > 0 && widthPx < 190);
+  }
+
+  function positionBounds(widthPx) {
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    const w = widthPx > 0 ? widthPx : (panel.offsetWidth || layoutState.panelWidth || DEFAULT_WIDTH);
+    return {
+      minLeft: 4,
+      maxLeft: Math.max(4, vw - w - 4),
+      minTop: 4,
+      maxTop: Math.max(4, vh - 40),
+    };
+  }
+
   function emitLayout() {
     onLayoutChange?.({ ...layoutState });
   }
 
-  function recordDomPosition(leftPx, topPx, widthPx, heightPx) {
-    const vw = win.innerWidth || 1200;
-    const vh = win.innerHeight || 800;
-    const w = widthPx > 0 ? widthPx : (panel.offsetWidth || layoutState.panelWidth || DEFAULT_WIDTH);
-    const h = heightPx > 0 ? heightPx : (panel.offsetHeight || (collapsed ? 36 : plotHeight + 92));
-    const maxLeft = Math.max(1, vw - w - 8);
-    const maxTop = Math.max(1, vh - Math.max(40, h) - 8);
+  function recordDomPosition(leftPx, topPx, widthPx) {
+    const bounds = positionBounds(widthPx);
+    const spanX = Math.max(1, bounds.maxLeft - bounds.minLeft);
+    const spanY = Math.max(1, bounds.maxTop - bounds.minTop);
     layoutState.panelCustomPos = true;
-    layoutState.panelX = Math.round(clamp((leftPx - 4) / maxLeft, 0, 1) * 1e6) / 1e6;
-    layoutState.panelY = Math.round(clamp((topPx - 4) / maxTop, 0, 1) * 1e6) / 1e6;
+    layoutState.panelX = Math.round(clamp((leftPx - bounds.minLeft) / spanX, 0, 1) * 1e6) / 1e6;
+    layoutState.panelY = Math.round(clamp((topPx - bounds.minTop) / spanY, 0, 1) * 1e6) / 1e6;
   }
 
   function applyPositionToDom() {
-    const vw = win.innerWidth || 1200;
-    const vh = win.innerHeight || 800;
     if (layoutState.panelCustomPos) {
       if (panel.hidden) {
         needsPositionApply = true;
         return;
       }
       const w = panel.offsetWidth || (layoutState.panelWidth > 0 ? layoutState.panelWidth : DEFAULT_WIDTH);
-      const h = panel.offsetHeight || (collapsed ? 36 : plotHeight + 92);
-      const left = Math.round(4 + clamp(layoutState.panelX, 0, 1) * Math.max(0, vw - w - 8));
-      const top = Math.round(4 + clamp(layoutState.panelY, 0, 1) * Math.max(0, vh - Math.max(40, h) - 8));
+      const bounds = positionBounds(w);
+      const left = Math.round(bounds.minLeft + clamp(layoutState.panelX, 0, 1) * Math.max(0, bounds.maxLeft - bounds.minLeft));
+      const top = Math.round(bounds.minTop + clamp(layoutState.panelY, 0, 1) * Math.max(0, bounds.maxTop - bounds.minTop));
       panel.style.left = `${left}px`;
       panel.style.top = `${top}px`;
       panel.style.right = "";
@@ -934,8 +1011,6 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
   }
 
   function applyLayout(next = {}) {
-    const vw = win.innerWidth || 1200;
-    const vh = win.innerHeight || 800;
     if (typeof next.panelCustomPos === "boolean") layoutState.panelCustomPos = next.panelCustomPos;
     if (typeof next.panelX === "number" && Number.isFinite(next.panelX)) layoutState.panelX = clamp(next.panelX, 0, 1);
     if (typeof next.panelY === "number" && Number.isFinite(next.panelY)) layoutState.panelY = clamp(next.panelY, 0, 1);
@@ -952,11 +1027,11 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
     resizeHandle.hidden = collapsed;
     collapseBtn.textContent = collapsed ? "+" : "−";
 
-    const maxW = Math.max(360, Math.min(960, vw - 16));
-    const maxH = Math.max(220, Math.min(680, vh - 110));
-    const targetW = layoutState.panelWidth > 0 ? Math.round(clamp(layoutState.panelWidth, 360, maxW)) : DEFAULT_WIDTH;
-    plotHeight = layoutState.panelPlotHeight > 0 ? Math.round(clamp(layoutState.panelPlotHeight, 220, maxH)) : DEFAULT_PLOT_HEIGHT;
+    const { minW, maxW, minH, maxH } = sizeBounds();
+    const targetW = layoutState.panelWidth > 0 ? Math.round(clamp(layoutState.panelWidth, minW, maxW)) : DEFAULT_WIDTH;
+    plotHeight = layoutState.panelPlotHeight > 0 ? Math.round(clamp(layoutState.panelPlotHeight, minH, maxH)) : DEFAULT_PLOT_HEIGHT;
     panel.style.width = `${targetW}px`;
+    syncCompactClass(targetW);
     canvas.style.height = `${plotHeight}px`;
     applyPositionToDom();
     if (!panel.hidden && !collapsed) render();
@@ -964,7 +1039,9 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
 
   function render() {
     if (panel.hidden || collapsed || !latestPayload) return;
-    const width = Math.max(320, Math.round(panel.clientWidth - 16));
+    const bodyPad = panel.classList.contains("is-compact") ? 8 : 16;
+    const panelW = panel.clientWidth || parseFloat(panel.style.width) || layoutState.panelWidth || DEFAULT_WIDTH;
+    const width = Math.max(48, Math.round(panelW - bodyPad));
     const dpr = Math.min(2, win.devicePixelRatio || 1);
     const hoverInfo = paintRadialCanvas(canvas, {
       ...latestPayload,
@@ -1030,11 +1107,12 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
   });
   header.addEventListener("pointermove", event => {
     if (!drag || event.pointerId !== drag.id) return;
-    const left = clamp(drag.left + (event.clientX - drag.x0), 4, Math.max(4, (win.innerWidth || 1200) - panel.offsetWidth - 4));
-    const top = clamp(drag.top + (event.clientY - drag.y0), 4, Math.max(4, (win.innerHeight || 800) - 40));
+    const bounds = positionBounds(panel.offsetWidth);
+    const left = clamp(drag.left + (event.clientX - drag.x0), bounds.minLeft, bounds.maxLeft);
+    const top = clamp(drag.top + (event.clientY - drag.y0), bounds.minTop, bounds.maxTop);
     panel.style.left = `${left}px`;
     panel.style.top = `${top}px`;
-    recordDomPosition(left, top, panel.offsetWidth, panel.offsetHeight);
+    recordDomPosition(left, top, panel.offsetWidth);
     emitLayout();
   });
   const endDrag = event => {
@@ -1063,19 +1141,21 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
   });
   resizeHandle.addEventListener("pointermove", event => {
     if (!resize || event.pointerId !== resize.id) return;
-    const nextW = Math.round(clamp(resize.w0 + (event.clientX - resize.x0), 360, Math.min(960, (win.innerWidth || 1200) - 16)));
-    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), 220, Math.min(680, (win.innerHeight || 800) - 110)));
+    const { minW, maxW, minH, maxH } = sizeBounds();
+    const nextW = Math.round(clamp(resize.w0 + (event.clientX - resize.x0), minW, maxW));
+    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), minH, maxH));
     panel.style.width = `${nextW}px`;
+    syncCompactClass(nextW);
     canvas.style.height = `${plotHeight}px`;
     layoutState.panelWidth = nextW;
     layoutState.panelPlotHeight = plotHeight;
     render();
-    recordDomPosition(resize.left, resize.top, nextW, panel.offsetHeight);
+    recordDomPosition(resize.left, resize.top, nextW);
     emitLayout();
   });
   const endResize = event => {
     if (resize && event.pointerId === resize.id) {
-      recordDomPosition(resize.left, resize.top, panel.offsetWidth, panel.offsetHeight);
+      recordDomPosition(resize.left, resize.top, layoutState.panelWidth || panel.offsetWidth);
       resizeHandle.releasePointerCapture?.(resize.id);
       resize = null;
       emitLayout();
@@ -1127,7 +1207,7 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
     collapseBtn.textContent = collapsed ? "+" : "−";
     if (!collapsed) render();
     if (layoutState.panelCustomPos) {
-      recordDomPosition(curLeft, curTop, panel.offsetWidth, panel.offsetHeight);
+      recordDomPosition(curLeft, curTop, panel.offsetWidth);
     }
     emitLayout();
   });

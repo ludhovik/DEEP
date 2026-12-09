@@ -54,7 +54,7 @@ export function mountComparison(document, window) {
   const load = (index, bundle) => {
     if (!ready[index]) { queue[index] = bundle; return; }
     try { send(index, 'load-dataset', { bundle }); notice(`Loading view ${index ? 'B' : 'A'}…`); }
-    catch (error) { notice(`Could not copy local folder access: ${error.message}. Open the folder directly in the destination pane.`, true); }
+    catch (error) { notice(`Could not copy local folder access: ${error.message}. Open the folder directly in the destination panel.`, true); }
   };
   if (initial.a || initial.b) {
     notice(`Loading comparison datasets${initial.a ? ` A=${initial.a}` : ''}${initial.b ? ` B=${initial.b}` : ''}…`);
@@ -70,7 +70,7 @@ export function mountComparison(document, window) {
     if (data.type === 'viewer-ready') {
       ready[index] = true;
       if (queue[index]) { const bundle = queue[index]; queue[index] = null; load(index, bundle); }
-      else if (!datasetRefs[0] && !datasetRefs[1]) notice('Choose datasets in the panes. Each pane has its own Views & comparison controls.');
+      else if (!datasetRefs[0] && !datasetRefs[1]) notice('Choose datasets in the panels. Each panel has its own Views & comparison controls.');
     } else if (data.type === 'dataset-ref' && typeof data.root === 'string') {
       datasetRefs[index] = data.root;
     } else if (data.type === 'camera' && validCameraPose(data.pose) && link.checked && ready[1 - index]) {
@@ -102,7 +102,10 @@ export function mountComparison(document, window) {
   });
   const align = () => { if (ready[0] && ready[1]) { link.checked = true; send(0, 'request-camera'); } };
   document.getElementById('align-a').addEventListener('click', align);
-  link.addEventListener('change', () => { if (link.checked) align(); });
+  link.addEventListener('change', () => {
+    if (link.checked) align();
+    else for (let i = 0; i < 2; i++) if (ready[i]) send(i, 'unlink', { kind: 'camera' });
+  });
   for (const [checkbox, kind] of [[frameLink, 'frame'], [colourLink, 'colours'], [radialLink, 'radial']]) {
     if (!checkbox) continue;
     checkbox.addEventListener('change', () => {
@@ -131,7 +134,7 @@ export function mountComparison(document, window) {
       linkRadial: Boolean(radialLink?.checked),
     });
     const skippedLocal = (datasetRefs[0] && !shareableA) || (datasetRefs[1] && !shareableB)
-      ? ' (local folder pane omitted)' : '';
+      ? ' (local folder panel omitted)' : '';
     try {
       if (window.navigator?.clipboard?.writeText) {
         await window.navigator.clipboard.writeText(url);

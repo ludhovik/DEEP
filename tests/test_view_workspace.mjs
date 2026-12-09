@@ -525,3 +525,89 @@ test('b05120e audit finding 5: workspace FOV-only command preserves rolled camer
   await ws.runCommand({ action: 'apply', patch: { cameraAzimuthDeg: 35 } });
   assert.equal(current.cameraPose, undefined, 'non-FOV camera command clears stale cameraPose');
 });
+
+test('5295d20 audit finding 1: busy source bridge queues initial request-radial, replies when ready, and cancels on unlink', async t => {
+  // End-to-end host + two panes: A loading at 75°, B ready at 30°
+  const dom = new Window();
+  t.after(() => dom.happyDOM.close());
+  const html = fs.readFileSync(new URL('../compare.html', import.meta.url), 'utf8').replace(/src="\.\/\?comparison[^"]*"/g, '');
+  dom.document.body.innerHTML = html;
+  const frames = [...dom.document.querySelectorAll('iframe')];
+  const hostListeners = {};
+  const hostWin = {
+    location: { origin: 'https://viewer.test', href: 'https://viewer.test/compare.html', search: '' },
+    addEventListener: (name, fn) => { hostListeners[name] = fn; },
+  };
+  const paneHandlers = [{}, {}];
+  const panePolls = [null, null];
+  const paneReady = [false, true];
+  const paneRadials = [
+    { show: true, p1Theta: 75, p1Phi: 10 },
+    { show: true, p1Theta: 30, p1Phi: 20 },
+  ];
+  const paneWindows = [null, null];
+  const createPaneWin = idx => ({
+    parent: {
+      postMessage: data => hostListeners.message?.({
+        source: paneWindows[idx],
+        origin: 'https://viewer.test',
+        data,
+      }),
+    },
+    location: { origin: 'https://viewer.test' },
+    addEventListener: (name, fn) => { paneHandlers[idx][name] = fn; },
+    setInterval: fn => { panePolls[idx] = fn; },
+    clearInterval() {},
+    postMessage: data => paneHandlers[idx].message?.({
+      source: paneWindows[idx].parent,
+      origin: 'https://viewer.test',
+      data,
+    }),
+  });
+  paneWindows[0] = createPaneWin(0);
+  paneWindows[1] = createPaneWin(1);
+  frames.forEach((frame, i) => {
+    Object.defineProperty(frame, 'contentWindow', { value: paneWindows[i] });
+  });
+  mountComparison(dom.document, hostWin);
+
+  const prevWindow = globalThis.window;
+  t.after(() => { globalThis.window = prevWindow; });
+  for (const idx of [0, 1]) {
+    globalThis.window = paneWindows[idx];
+    createComparisonBridge({
+      captureCamera: () => pose, applyCamera: () => {},
+      captureDataset: () => ({}), applyDataset: async () => {},
+      captureView: () => 'DTV2:ok', applyView: async () => {},
+      captureRadial: () => ({ ...paneRadials[idx] }),
+      applyRadial: value => { paneRadials[idx] = { ...paneRadials[idx], ...value }; },
+      ready: () => paneReady[idx],
+      onError: msg => assert.fail(msg),
+    });
+  }
+
+  // Enable Link radial profiles while pane A is still busy loading (ready = false)
+  const linkRadialEl = dom.document.querySelector('#link-radial');
+  linkRadialEl.checked = true;
+  linkRadialEl.dispatchEvent(new dom.Event('change'));
+  assert.equal(paneRadials[1].p1Theta, 30, 'B stays at 30° while A is still loading');
+
+  // Once A becomes ready and polls, A replies with its queued snapshot and B updates to 75°
+  paneReady[0] = true;
+  await panePolls[0]();
+  assert.equal(paneRadials[1].p1Theta, 75, 'B must sync to A (75°) as soon as A finishes loading without re-toggling');
+
+  // Now verify unlink while A is busy cancels the queued request-radial
+  paneReady[0] = false;
+  paneRadials[0] = { show: true, p1Theta: 140, p1Phi: 90 };
+  paneRadials[1] = { show: true, p1Theta: 30, p1Phi: 20 };
+  linkRadialEl.checked = false;
+  linkRadialEl.dispatchEvent(new dom.Event('change'));
+  linkRadialEl.checked = true;
+  linkRadialEl.dispatchEvent(new dom.Event('change'));
+  linkRadialEl.checked = false;
+  linkRadialEl.dispatchEvent(new dom.Event('change'));
+  paneReady[0] = true;
+  await panePolls[0]();
+  assert.equal(paneRadials[1].p1Theta, 30, 'unlinking before A becomes ready must cancel the queued request-radial');
+});

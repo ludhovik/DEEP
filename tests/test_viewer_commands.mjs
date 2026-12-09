@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Window } from 'happy-dom';
+import GUI from 'lil-gui';
 import { commandSuggestions, commandCompletionStart } from '../src/command-suggestions.js';
+import { createCommandBox, attachMovableBar } from '../src/command-box.js';
 import { parseViewerCommand, createCommandHistory, COMMAND_EXAMPLES } from '../src/viewer-commands.js';
 const volume = ['ur', 'Br', 'T', 'C', 'Tanomaly'].map(name => ({name, value:name, dataset:1}));
 volume.push({ name:'T', value:'D2:T', dataset:2 });
@@ -261,4 +264,98 @@ test('command history preserves rolled cameraPose on FOV-only commands and drops
   assert.equal(state.params.cameraAzimuthDeg, 90);
   await h.run({ action: 'undo' });
   assert.deepEqual(state.cameraPose, pose, 'undo restores previous exact cameraPose after orientation change');
+});
+
+test('View commands and Point of view panels are movable by dragging their bars and reducible without toggling on drag', async t => {
+  const win = new Window({ width: 1200, height: 800 });
+  const prevWin = globalThis.window, prevDoc = globalThis.document;
+  Object.assign(globalThis, { window: win, document: win.document });
+  t.after(async () => {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    await win.happyDOM.close();
+  });
+
+  // 1) View commands box: starts reduced, button toggles open/reduced, drag moves without toggling
+  const cmd = createCommandBox({ execute: async () => ({ message: 'ok' }), document: win.document });
+  const box = cmd.element;
+  const summary = box.querySelector('summary');
+  const toggleBtn = box.querySelector('.command-toggle-btn');
+  assert.equal(box.open, false);
+  assert.equal(toggleBtn.textContent, '+');
+
+  toggleBtn.click();
+  assert.equal(box.open, true);
+  assert.equal(toggleBtn.textContent, '−');
+  toggleBtn.click();
+  assert.equal(box.open, false);
+  assert.equal(toggleBtn.textContent, '+');
+
+  Object.defineProperty(box, 'offsetWidth', { configurable: true, value: 180 });
+  Object.defineProperty(box, 'offsetHeight', { configurable: true, value: 34 });
+  box.getBoundingClientRect = () => ({ left: 510, top: 750, width: 180, height: 34 });
+  summary.dispatchEvent(new win.PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: 550, clientY: 760, bubbles: true }));
+  win.dispatchEvent(new win.PointerEvent('pointermove', { button: 0, pointerId: 1, clientX: 670, clientY: 610, bubbles: true }));
+  win.dispatchEvent(new win.PointerEvent('pointerup', { button: 0, pointerId: 1, clientX: 670, clientY: 610, bubbles: true }));
+  const clickAfterDrag = new win.MouseEvent('click', { bubbles: true, cancelable: true });
+  summary.dispatchEvent(clickAfterDrag);
+  assert.equal(clickAfterDrag.defaultPrevented, true, 'drag release must suppress summary toggle click');
+  assert.equal(box.open, false, 'dragging View commands must not accidentally expand it');
+  assert.equal(box.classList.contains('is-moved'), true);
+  assert.equal(box.style.left, '630px');
+  assert.equal(box.style.top, '600px');
+
+  // Mobile layout ignores pointer dragging
+  win.document.documentElement.classList.add('mobile-layout');
+  summary.dispatchEvent(new win.PointerEvent('pointerdown', { button: 0, pointerId: 2, clientX: 650, clientY: 610, bubbles: true }));
+  win.dispatchEvent(new win.PointerEvent('pointermove', { button: 0, pointerId: 2, clientX: 200, clientY: 200, bubbles: true }));
+  win.dispatchEvent(new win.PointerEvent('pointerup', { button: 0, pointerId: 2, clientX: 200, clientY: 200, bubbles: true }));
+  assert.equal(box.style.left, '630px', 'mobile layout must ignore desktop drag');
+  win.document.documentElement.classList.remove('mobile-layout');
+  cmd.dispose();
+
+  // 2) Point of view panel (lil-gui): movable by title bar, reducible by click, persists across rebuild
+  const povState = { customPos: false, x: 0, y: 0 };
+  const makePov = () => {
+    const gui = new GUI({ title: 'Point of view' });
+    gui.domElement.classList.add('point-of-view-gui');
+    gui.add({ fov: 45 }, 'fov', 10, 90, 1);
+    gui.close();
+    Object.defineProperty(gui.domElement, 'offsetWidth', { configurable: true, value: 150 });
+    Object.defineProperty(gui.domElement, 'offsetHeight', { configurable: true, value: 28 });
+    const movable = attachMovableBar({
+      element: gui.domElement,
+      handle: gui.$title,
+      state: povState,
+      isOpen: () => !gui._closed,
+      document: win.document,
+    });
+    return { gui, movable };
+  };
+
+  const pov1 = makePov();
+  assert.equal(pov1.gui._closed, true);
+  pov1.gui.domElement.getBoundingClientRect = () => ({ left: 18, top: 750, width: 150, height: 28 });
+  pov1.gui.$title.dispatchEvent(new win.PointerEvent('pointerdown', { button: 0, pointerId: 3, clientX: 40, clientY: 760, bubbles: true }));
+  win.dispatchEvent(new win.PointerEvent('pointermove', { button: 0, pointerId: 3, clientX: 240, clientY: 360, bubbles: true }));
+  win.dispatchEvent(new win.PointerEvent('pointerup', { button: 0, pointerId: 3, clientX: 240, clientY: 360, bubbles: true }));
+  pov1.gui.$title.click();
+  assert.equal(pov1.gui._closed, true, 'dragging Point of view must not accidentally expand it');
+  assert.equal(pov1.gui.domElement.style.left, '218px');
+  assert.equal(pov1.gui.domElement.style.top, '350px');
+
+  // Normal click expands/reduces it
+  pov1.gui.$title.click();
+  assert.equal(pov1.gui._closed, false);
+  pov1.gui.$title.click();
+  assert.equal(pov1.gui._closed, true);
+
+  // Rebuilding Point of view restores the user's dragged position
+  pov1.movable.dispose();
+  pov1.gui.destroy();
+  const pov2 = makePov();
+  assert.equal(pov2.gui.domElement.style.left, '218px');
+  assert.equal(pov2.gui.domElement.style.top, '350px');
+  pov2.movable.dispose();
+  pov2.gui.destroy();
 });

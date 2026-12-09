@@ -72,8 +72,10 @@ export function enhanceNumericControls(gui) {
       if (destroyed || controller._disabled) return;
       const value = document.activeElement === input ? Number.parseFloat(input.value) : Number(controller.getValue());
       if (!Number.isFinite(value)) return;
+      const dynamicStep = typeof controller._getStep === "function" ? controller._getStep(value) : controller._step;
+      const step = Number.isFinite(dynamicStep) && dynamicStep > 0 ? dynamicStep : controller._step;
       const next = bound ?? steppedValue(value, direction, {
-        step: controller._step, min: controller._min, max: controller._max, fast,
+        step, min: controller._min, max: controller._max, fast,
       });
       controller.setValue(next);
       // lil-gui intentionally leaves a focused text input alone; arrow/wheel
@@ -120,8 +122,14 @@ export function enhanceNumericControls(gui) {
     for (const method of ["updateDisplay", "disable"]) {
       const original = controller[method];
       controller[method] = function (...args) {
+        if (method === "disable" && (args.length === 0 || args[0]) && document.activeElement === input) {
+          input.blur?.();
+        }
         const result = original.apply(this, args);
-        if (this._disabled) clearTimer();
+        if (this._disabled) {
+          clearTimer();
+          this._inputFocused = false;
+        }
         sync();
         return result;
       };

@@ -3,7 +3,7 @@ import "./view-workspace.css";
 import { createViewWorkspace, mergeNamedView, portableView, validateView, validCameraPose, captureGuiFolders, restoreGuiFolders } from "./view-workspace.js";
 import { createComparisonBridge } from "./comparison-bridge.js";
 import { parseViewerCommand, createCommandHistory } from "./viewer-commands.js";
-import { createCommandBox } from "./command-box.js";
+import { createCommandBox, attachMovableBar } from "./command-box.js";
 import { datasetPlacement, placementSummary } from "./dataset-placement.js";
 import "./mobile-layout.css";
 import "./comparison-viewer.css";
@@ -298,6 +298,7 @@ let radialShowController = null;
 let radialRaysGroup = null;
 let radialSlotAngleControllers = null;
 let syncRadialGuiControllers = null;
+let syncRadialAxisSteps = null;
 let radialDragState = null;
 let radialDragRafId = 0;
 const radialRaycaster = new THREE.Raycaster();
@@ -862,6 +863,8 @@ const jsonCache = new Map();
 let dataCacheBytes = 0;
 let guiRoot = null;
 let povGuiRoot = null;
+const povPanelState = { customPos: false, x: 0, y: 0 };
+let povMovableCleanup = null;
 let datasetRootPath = DEFAULT_DATASET_ROOT;
 let dataBasePath = DEFAULT_DATASET_ROOT;
 let secondaryDataset = null;
@@ -7801,6 +7804,7 @@ async function rebuildRadialProfiles(options = {}) {
       yMin: req.yMin,
       yMax: req.yMax,
     });
+    if (typeof syncRadialAxisSteps === "function") syncRadialAxisSteps();
     updateRadialGuideRays(entries, req.showRays);
   } catch (err) {
     if (err?.name === "AbortError" || myVersion !== radialRequestVersion) return;
@@ -7887,6 +7891,41 @@ function buildRadialControls(gui) {
     "Sampled longitudes": "sampled",
   }).name("Spherical estimator").onChange(() => { if (radialState.show) refresh(); });
 
+  function niceRadialAxisStep(value, lo, hi, fallbackSpan = 0) {
+    const span = Number.isFinite(lo) && Number.isFinite(hi) && hi > lo ? (hi - lo) : 0;
+    const valMag = Number.isFinite(value) && value !== 0 ? Math.abs(value) : 0;
+    const pairMag = Math.max(
+      Number.isFinite(lo) ? Math.abs(lo) : 0,
+      Number.isFinite(hi) ? Math.abs(hi) : 0,
+    );
+    let ref = 0;
+    if (span > 0 && valMag > 0) ref = Math.min(span, valMag);
+    else if (span > 0) ref = span;
+    else if (valMag > 0) ref = valMag;
+    else if (pairMag > 0) ref = pairMag;
+    else if (Number.isFinite(fallbackSpan) && fallbackSpan > 0) ref = fallbackSpan;
+    else return 0.05;
+    const raw = Number((ref / 20).toPrecision(6));
+    if (!(raw > 0) || !Number.isFinite(raw)) return 0.05;
+    const exp = Math.floor(Math.log10(raw));
+    const base = 10 ** exp;
+    const frac = raw / base;
+    const mult = frac >= 5 ? 5 : frac >= 2 ? 2 : 1;
+    const step = Number((mult * base).toPrecision(12));
+    return step > 0 && Number.isFinite(step) ? step : 0.05;
+  }
+  const autoSpanFor = axis => {
+    const b = radialOverlay.getLastAutoBounds?.();
+    if (!b) return 0;
+    const lo = axis === "x" ? b.xMin : b.yMin;
+    const hi = axis === "x" ? b.xMax : b.yMax;
+    return Number.isFinite(lo) && Number.isFinite(hi) && hi > lo ? (hi - lo) : 0;
+  };
+  const setAxisStep = (ctrl, step) => {
+    if (typeof ctrl.step === "function") ctrl.step(step, false);
+    else ctrl._step = step;
+  };
+
   const axesFolder = folder.addFolder("Axes range");
   const autoXCtrl = axesFolder.add(radialState, "autoX").name("Auto X axis").onChange(() => {
     if (!radialState.autoX) {
@@ -7899,10 +7938,16 @@ function buildRadialControls(gui) {
     syncAxisControls();
     if (radialState.show) refresh();
   });
-  const xMinCtrl = axesFolder.add(radialState, "xMin").name("X min").onFinishChange(() => {
+  const xMinCtrl = axesFolder.add(radialState, "xMin").name("X min").onChange(() => {
+    syncAxisSteps();
+  }).onFinishChange(() => {
+    syncAxisSteps();
     if (radialState.show && !radialState.autoX) refresh();
   });
-  const xMaxCtrl = axesFolder.add(radialState, "xMax").name("X max").onFinishChange(() => {
+  const xMaxCtrl = axesFolder.add(radialState, "xMax").name("X max").onChange(() => {
+    syncAxisSteps();
+  }).onFinishChange(() => {
+    syncAxisSteps();
     if (radialState.show && !radialState.autoX) refresh();
   });
   const autoYCtrl = axesFolder.add(radialState, "autoY").name("Auto Y axis").onChange(() => {
@@ -7916,12 +7961,38 @@ function buildRadialControls(gui) {
     syncAxisControls();
     if (radialState.show) refresh();
   });
-  const yMinCtrl = axesFolder.add(radialState, "yMin").name("Y min").onFinishChange(() => {
+  const yMinCtrl = axesFolder.add(radialState, "yMin").name("Y min").onChange(() => {
+    syncAxisSteps();
+  }).onFinishChange(() => {
+    syncAxisSteps();
     if (radialState.show && !radialState.autoY) refresh();
   });
-  const yMaxCtrl = axesFolder.add(radialState, "yMax").name("Y max").onFinishChange(() => {
+  const yMaxCtrl = axesFolder.add(radialState, "yMax").name("Y max").onChange(() => {
+    syncAxisSteps();
+  }).onFinishChange(() => {
+    syncAxisSteps();
     if (radialState.show && !radialState.autoY) refresh();
   });
+  xMinCtrl._getStep = v => {
+    const step = niceRadialAxisStep(v, v, radialState.xMax, autoSpanFor("x"));
+    setAxisStep(xMinCtrl, step);
+    return step;
+  };
+  xMaxCtrl._getStep = v => {
+    const step = niceRadialAxisStep(v, radialState.xMin, v, autoSpanFor("x"));
+    setAxisStep(xMaxCtrl, step);
+    return step;
+  };
+  yMinCtrl._getStep = v => {
+    const step = niceRadialAxisStep(v, v, radialState.yMax, autoSpanFor("y"));
+    setAxisStep(yMinCtrl, step);
+    return step;
+  };
+  yMaxCtrl._getStep = v => {
+    const step = niceRadialAxisStep(v, radialState.yMin, v, autoSpanFor("y"));
+    setAxisStep(yMaxCtrl, step);
+    return step;
+  };
   const resetAxesAction = {
     resetAxes() {
       radialState.autoX = true;
@@ -7933,7 +8004,18 @@ function buildRadialControls(gui) {
   axesFolder.add(resetAxesAction, "resetAxes").name("Reset axes to auto");
   closeGuiFolder(axesFolder);
 
+  function syncAxisSteps() {
+    const xFallback = autoSpanFor("x");
+    const yFallback = autoSpanFor("y");
+    setAxisStep(xMinCtrl, niceRadialAxisStep(radialState.xMin, radialState.xMin, radialState.xMax, xFallback));
+    setAxisStep(xMaxCtrl, niceRadialAxisStep(radialState.xMax, radialState.xMin, radialState.xMax, xFallback));
+    setAxisStep(yMinCtrl, niceRadialAxisStep(radialState.yMin, radialState.yMin, radialState.yMax, yFallback));
+    setAxisStep(yMaxCtrl, niceRadialAxisStep(radialState.yMax, radialState.yMin, radialState.yMax, yFallback));
+  }
+  if (typeof syncRadialAxisSteps !== "undefined") syncRadialAxisSteps = syncAxisSteps;
+
   function syncAxisControls() {
+    syncAxisSteps();
     autoXCtrl.updateDisplay();
     autoYCtrl.updateDisplay();
     xMinCtrl.updateDisplay();
@@ -9893,6 +9975,10 @@ function closeGuiFolder(folder) {
 }
 
 function buildPointOfViewGui() {
+  if (povMovableCleanup) {
+    povMovableCleanup.dispose();
+    povMovableCleanup = null;
+  }
   if (povGuiRoot) povGuiRoot.destroy();
   cameraParamControllers.length = 0;
 
@@ -9917,6 +10003,24 @@ function buildPointOfViewGui() {
   // Start collapsed so the viewer opens with controls out of the way.
   enhanceNumericControls(povGui);
   povGui.close();
+  if (povGui.$title) {
+    povGui.$title.title = "Click to expand / reduce; drag bar to move";
+    povMovableCleanup = attachMovableBar({
+      element: povGui.domElement,
+      handle: povGui.$title,
+      state: povPanelState,
+      isOpen: () => !povGui._closed,
+      document,
+    });
+    if (typeof povGui.onOpenClose === "function") {
+      povGui.onOpenClose(() => {
+        povMovableCleanup?.clamp(!povGui._closed);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => povMovableCleanup?.clamp(!povGui._closed));
+        }
+      });
+    }
+  }
 }
 
 function addTubeMemoryControls(lineFolder, refreshFieldLines) {
@@ -9985,6 +10089,10 @@ function buildGui() {
   phiAwareFieldControllers.length = 0;
   datasetRadiusControllers.length = 0;
   if (guiRoot) guiRoot.destroy();
+  if (povMovableCleanup) {
+    povMovableCleanup.dispose();
+    povMovableCleanup = null;
+  }
   if (povGuiRoot) {
     povGuiRoot.destroy();
     povGuiRoot = null;

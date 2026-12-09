@@ -515,9 +515,19 @@ function paint1DCurves(ctx, width, height, payload) {
   }
   if (!Number.isFinite(xMin) || xMax <= xMin) { xMin = logX ? 1 : 0; xMax = Math.max(2, xMin + 1); }
 
-  const pad = { left: 66, right: 18, top: 34, bottom: 44 };
-  const plotW = Math.max(80, width - pad.left - pad.right);
-  const plotH = Math.max(80, height - pad.top - pad.bottom);
+  const compactX = width < 300;
+  const compactY = height < 200;
+  const compact = compactX || compactY;
+  const pad = compact
+    ? {
+      left: compactX ? Math.max(28, Math.min(46, Math.round(width * 0.28))) : 66,
+      right: compactX ? 6 : 14,
+      top: compactY ? 18 : 26,
+      bottom: compactY ? 20 : (compactX ? 28 : 44),
+    }
+    : { left: 66, right: 18, top: 34, bottom: 44 };
+  const plotW = Math.max(compact ? 24 : 80, width - pad.left - pad.right);
+  const plotH = Math.max(compact ? 24 : 80, height - pad.top - pad.bottom);
 
   const xLo = logX ? Math.log10(Math.max(1, xMin)) : xMin;
   const xHi = logX ? Math.log10(Math.max(xMin + 1, xMax)) : xMax;
@@ -549,7 +559,7 @@ function paint1DCurves(ctx, width, height, payload) {
 
   // Title
   ctx.fillStyle = "#0f172a";
-  ctx.font = "600 12.5px system-ui, sans-serif";
+  ctx.font = compact ? "600 10px system-ui, sans-serif" : "600 12.5px system-ui, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   const headerText = secondary
@@ -557,17 +567,21 @@ function paint1DCurves(ctx, width, height, payload) {
       ? `${label1} (${scopeLabel1}) vs ${label2} (${scopeLabel2})`
       : `${label1} vs ${label2} · ${scopeLabel1}`)
     : `${label1} · ${scopeLabel1}`;
-  ctx.fillText(headerText, pad.left, 10, plotW);
+  ctx.fillText(headerText, pad.left, compactY ? 4 : 10, plotW);
 
   // Gridlines & ticks
   ctx.strokeStyle = "#e2e8f0";
   ctx.lineWidth = 1;
-  ctx.font = "11px system-ui, sans-serif";
+  ctx.font = compact ? "8.5px system-ui, sans-serif" : "11px system-ui, sans-serif";
   ctx.fillStyle = "#334155";
+  const showXTitle = width >= 170 && height >= 120;
+  const showYTitle = width >= 180 && height >= 120;
+  const yTickMaxW = Math.max(18, pad.left - (showYTitle ? 20 : 6));
 
   // X ticks
   ctx.textAlign = "center";
   ctx.textBaseline = "top";
+  let lastXLabelRight = -Infinity;
   if (logX) {
     const minE = Math.floor(xLo);
     const maxE = Math.ceil(xHi);
@@ -578,39 +592,56 @@ function paint1DCurves(ctx, width, height, payload) {
         const px = mapX(val);
         ctx.strokeStyle = mult === 1 ? "#cbd5e1" : "#f1f5f9";
         ctx.beginPath(); ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotH); ctx.stroke();
-        if (mult === 1 || (maxE - minE <= 1 && (mult === 2 || mult === 5))) {
-          ctx.fillText(String(val), px, pad.top + plotH + 6);
+        if (mult === 1 || (!compact && maxE - minE <= 1 && (mult === 2 || mult === 5))) {
+          const label = String(val);
+          if (compact) {
+            const halfW = ctx.measureText(label).width / 2;
+            if (px - halfW < lastXLabelRight + 4) continue;
+            lastXLabelRight = px + halfW;
+          }
+          ctx.fillText(label, px, pad.top + plotH + (compact ? 3 : 6));
         }
       }
     }
   } else {
-    for (const tick of niceLinearTicks(xLo, xHi, 6)) {
+    for (const tick of niceLinearTicks(xLo, xHi, compact ? 3 : 6)) {
       if (tick < xLo - 1e-9 || tick > xHi + 1e-9) continue;
       const px = mapX(tick);
       ctx.strokeStyle = "#e2e8f0";
       ctx.beginPath(); ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotH); ctx.stroke();
-      ctx.fillText(String(Math.round(tick)), px, pad.top + plotH + 6);
+      const label = String(Math.round(tick));
+      if (compact) {
+        const halfW = ctx.measureText(label).width / 2;
+        if (px - halfW < lastXLabelRight + 4) continue;
+        lastXLabelRight = px + halfW;
+      }
+      ctx.fillText(label, px, pad.top + plotH + (compact ? 3 : 6));
     }
   }
 
   // Y ticks
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
+  let lastYLabel = Infinity;
   if (logY) {
     for (const e of niceLogTicks(yLo, yHi)) {
       if (e < yLo - 1e-9 || e > yHi + 1e-9) continue;
       const py = pad.top + (1 - (e - yLo) / Math.max(1e-12, yHi - yLo)) * plotH;
       ctx.strokeStyle = "#e2e8f0";
       ctx.beginPath(); ctx.moveTo(pad.left, py); ctx.lineTo(pad.left + plotW, py); ctx.stroke();
-      ctx.fillText(formatPowerTick(e), pad.left - 7, py);
+      if (compact && Math.abs(py - lastYLabel) < 11) continue;
+      lastYLabel = py;
+      ctx.fillText(formatPowerTick(e), pad.left - (compact ? 4 : 7), py, yTickMaxW);
     }
   } else {
-    for (const tick of niceLinearTicks(yLo, yHi, 5)) {
+    for (const tick of niceLinearTicks(yLo, yHi, compact ? 3 : 5)) {
       if (tick < yLo - 1e-9 || tick > yHi + 1e-9) continue;
       const py = mapY(tick);
       ctx.strokeStyle = "#e2e8f0";
       ctx.beginPath(); ctx.moveTo(pad.left, py); ctx.lineTo(pad.left + plotW, py); ctx.stroke();
-      ctx.fillText(formatSci(tick, 2), pad.left - 7, py);
+      if (compact && Math.abs(py - lastYLabel) < 11) continue;
+      lastYLabel = py;
+      ctx.fillText(formatSci(tick, 2), pad.left - (compact ? 4 : 7), py, yTickMaxW);
     }
   }
 
@@ -620,33 +651,39 @@ function paint1DCurves(ctx, width, height, payload) {
   ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
   // Axis labels
-  ctx.fillStyle = "#1e293b";
-  ctx.font = "500 11.5px system-ui, sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "bottom";
-  const xLabel = plotMode === "order" || plotMode === "pol-tor-m"
-    ? "Azimuthal order m"
-    : plotMode === "both"
-      ? "Harmonic index (ℓ or m)"
-      : "Spherical harmonic degree ℓ";
-  ctx.fillText(xLabel, pad.left + plotW / 2, height - 6);
+  if (showXTitle) {
+    ctx.fillStyle = "#1e293b";
+    ctx.font = compact ? "500 10px system-ui, sans-serif" : "500 11.5px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    const xLabel = plotMode === "order" || plotMode === "pol-tor-m"
+      ? "Azimuthal order m"
+      : plotMode === "both"
+        ? "Harmonic index (ℓ or m)"
+        : "Spherical harmonic degree ℓ";
+    ctx.fillText(xLabel, pad.left + plotW / 2, height - (compact ? 3 : 6), plotW + 24);
+  }
 
-  ctx.save();
-  ctx.translate(15, pad.top + plotH / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.textAlign = "center";
-  ctx.textBaseline = "top";
-  const yLabel = spectrumYAxisLabel(
-    normalization,
-    plotMode,
-    unit1,
-    primary.vector ? primary.energyKind : null,
-    secondary ? (unit2 || "") : null,
-    secondary?.vector ? secondary.energyKind : null,
-    Boolean(primary.ordersTruncated || secondary?.ordersTruncated),
-  );
-  ctx.fillText(yLabel, 0, 0);
-  ctx.restore();
+  if (showYTitle) {
+    ctx.save();
+    ctx.translate(compact ? 10 : 15, pad.top + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = "#1e293b";
+    ctx.font = compact ? "500 10px system-ui, sans-serif" : "500 11.5px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    const yLabel = spectrumYAxisLabel(
+      normalization,
+      plotMode,
+      unit1,
+      primary.vector ? primary.energyKind : null,
+      secondary ? (unit2 || "") : null,
+      secondary?.vector ? secondary.energyKind : null,
+      Boolean(primary.ordersTruncated || secondary?.ordersTruncated),
+    );
+    ctx.fillText(yLabel, 0, 0, plotH + 20);
+    ctx.restore();
+  }
 
   // Clip & draw curves
   ctx.save();
@@ -687,7 +724,7 @@ function paint1DCurves(ctx, width, height, payload) {
   const floorY = logY ? 10 ** (yLo - 1) : -Infinity;
   for (const curve of curves) {
     ctx.strokeStyle = curve.color;
-    ctx.lineWidth = 1.9;
+    ctx.lineWidth = compact ? 1.5 : 1.9;
     ctx.setLineDash(curve.dash);
     ctx.beginPath();
     let started = false;
@@ -704,7 +741,7 @@ function paint1DCurves(ctx, width, height, payload) {
     ctx.stroke();
 
     // Small dots when curve has <= 48 points (e.g. lmax=13 CMB maps)
-    if (curve.points.length <= 48) {
+    if (curve.points.length <= 48 && !compact) {
       ctx.setLineDash([]);
       ctx.fillStyle = curve.color;
       for (const pt of curve.points) {
@@ -718,10 +755,10 @@ function paint1DCurves(ctx, width, height, payload) {
   ctx.setLineDash([]);
   ctx.restore();
 
-  // Legend (top-right inside plot)
-  if (curves.length > 1) {
-    ctx.font = "11px system-ui, sans-serif";
-    const lineH = 16;
+  // Legend (top-right inside plot when space permits)
+  if (curves.length > 1 && plotW >= 120 && plotH >= 75) {
+    ctx.font = compact ? "9.5px system-ui, sans-serif" : "11px system-ui, sans-serif";
+    const lineH = compact ? 13 : 16;
     const maxW = Math.max(...curves.map(c => ctx.measureText(c.name).width));
     const boxW = Math.min(plotW - 12, maxW + 34);
     const boxH = curves.length * lineH + 10;
@@ -742,7 +779,7 @@ function paint1DCurves(ctx, width, height, payload) {
       ctx.beginPath(); ctx.moveTo(lx + 7, cy); ctx.lineTo(lx + 23, cy); ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = "#0f172a";
-      ctx.fillText(curve.name, lx + 28, cy, boxW - 34);
+      ctx.fillText(curve.name, lx + 28, cy, Math.max(10, boxW - 34));
     });
   }
 
@@ -849,10 +886,20 @@ function paintDepthHeatmap(ctx, width, height, payload) {
   const cHi = logC ? (maxVal > 0 ? Math.log10(maxVal) : 0) : (maxVal || 1);
   const cLo = logC ? cHi - 6 : 0;
 
-  const pad = { left: 56, right: 64, top: 28, bottom: 42 };
-  const gap = panels.length > 1 ? 26 : 0;
-  const plotW = Math.max(80, width - pad.left - pad.right);
-  const totalH = Math.max(80, height - pad.top - pad.bottom - gap);
+  const compactX = width < 300;
+  const compactY = height < 200;
+  const compact = compactX || compactY;
+  const pad = compact
+    ? {
+      left: compactX ? Math.max(26, Math.min(42, Math.round(width * 0.25))) : 56,
+      right: compactX ? Math.max(30, Math.min(48, Math.round(width * 0.30))) : 64,
+      top: compactY ? 18 : 24,
+      bottom: compactY ? 20 : (compactX ? 28 : 42),
+    }
+    : { left: 56, right: 64, top: 28, bottom: 42 };
+  const gap = panels.length > 1 ? (compactY ? 16 : 26) : 0;
+  const plotW = Math.max(compact ? 24 : 80, width - pad.left - pad.right);
+  const totalH = Math.max(compact ? 24 : 80, height - pad.top - pad.bottom - gap);
   const panelH = totalH / panels.length;
 
   // Share one horizontal degree/order scale across panels so matching pixels represent
@@ -866,6 +913,8 @@ function paintDepthHeatmap(ctx, width, height, payload) {
   const mapX = k => pad.left + ((logX ? Math.log10(Math.max(1, k)) : k) - xLo) / Math.max(1e-12, xHi - xLo) * plotW;
 
   let hoverInfo = null;
+  const showXTitle = width >= 170 && height >= 120;
+  const showYTitle = width >= 180 && height >= 120;
 
   panels.forEach((panel, pIdx) => {
     const top = pad.top + pIdx * (panelH + gap);
@@ -885,7 +934,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
 
     // Panel title
     ctx.fillStyle = "#0f172a";
-    ctx.font = "600 12px system-ui, sans-serif";
+    ctx.font = compact ? "600 9.5px system-ui, sans-serif" : "600 12px system-ui, sans-serif";
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
     const mapSym = data.vector ? "E" : "P";
@@ -902,7 +951,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     const scopeSuffix = scopeLabel ? ` · ${scopeLabel}` : "";
     ctx.fillText(
       `${title}${unitNote} · ${isOrder ? `${mapSym}(r, m)` : `${mapSym}(r, ℓ)`}${truncNote}${scopeSuffix}`,
-      pad.left, top - 4, plotW
+      pad.left, top - (compactY ? 2 : 4), plotW
     );
 
     // Light background so unavailable high-k bins and blank margins around a single shell stay clear.
@@ -928,12 +977,12 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       ctx.strokeRect(pad.left, bandTop, bandW, bandH);
       if (top + panelH - bandBottom >= 18) {
         ctx.fillStyle = "#475569";
-        ctx.font = "11px system-ui, sans-serif";
+        ctx.font = compact ? "9px system-ui, sans-serif" : "11px system-ui, sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
         ctx.fillText(
           `Single radial shell at r/r_o = ${rMin.toFixed(3)} — use 1-D View for full curve detail`,
-          pad.left + plotW / 2, Math.min(top + panelH - 14, bandBottom + 8), plotW - 12
+          pad.left + plotW / 2, Math.min(top + panelH - 14, bandBottom + 8), Math.max(20, plotW - 12)
         );
       }
     } else {
@@ -998,21 +1047,23 @@ function paintDepthHeatmap(ctx, width, height, payload) {
 
     // Y ticks (r / r_o)
     ctx.fillStyle = "#334155";
-    ctx.font = "10.5px system-ui, sans-serif";
+    ctx.font = compact ? "8.5px system-ui, sans-serif" : "10.5px system-ui, sans-serif";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
+    const yTickMaxW = Math.max(16, pad.left - (showYTitle ? 18 : 6));
     if (singleShell) {
       const midY = bandTop + bandH / 2;
       ctx.beginPath();
       ctx.moveTo(pad.left - 4, midY);
       ctx.lineTo(pad.left, midY);
       ctx.stroke();
-      ctx.fillText(rMin.toFixed(3), pad.left - 6, midY);
+      ctx.fillText(rMin.toFixed(3), pad.left - (compact ? 4 : 6), midY, yTickMaxW);
     } else {
-      for (const frac of [0, 0.5, 1]) {
+      const fracs = compact && panelH < 60 ? [0, 1] : [0, 0.5, 1];
+      for (const frac of fracs) {
         const rv = rMin + frac * (rMax - rMin);
         const py = top + (1 - frac) * panelH;
-        ctx.fillText(rv.toFixed(2), pad.left - 6, py);
+        ctx.fillText(rv.toFixed(2), pad.left - (compact ? 4 : 6), py, yTickMaxW);
       }
     }
 
@@ -1020,6 +1071,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     if (pIdx === panels.length - 1) {
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
+      let lastXLabelRight = -Infinity;
       if (logX) {
         const minE = Math.floor(xLo);
         const maxE = Math.ceil(xHi);
@@ -1027,21 +1079,37 @@ function paintDepthHeatmap(ctx, width, height, payload) {
           for (const mult of [1, 2, 5]) {
             const val = mult * (10 ** e);
             if (val < startK || val > sharedKMax) continue;
-            if (mult !== 1 && maxE - minE > 1) continue;
-            ctx.fillText(String(val), mapX(val), top + panelH + 6);
+            if (mult !== 1 && (compact || maxE - minE > 1)) continue;
+            const px = mapX(val);
+            const label = String(val);
+            if (compact) {
+              const halfW = ctx.measureText(label).width / 2;
+              if (px - halfW < lastXLabelRight + 4) continue;
+              lastXLabelRight = px + halfW;
+            }
+            ctx.fillText(label, px, top + panelH + (compact ? 3 : 6));
           }
         }
       } else {
-        for (const tick of niceLinearTicks(startK, sharedKMax, 6)) {
+        for (const tick of niceLinearTicks(startK, sharedKMax, compact ? 3 : 6)) {
           const k = Math.round(tick);
           if (k < startK || k > sharedKMax) continue;
-          ctx.fillText(String(k), mapX(k), top + panelH + 6);
+          const px = mapX(k);
+          const label = String(k);
+          if (compact) {
+            const halfW = ctx.measureText(label).width / 2;
+            if (px - halfW < lastXLabelRight + 4) continue;
+            lastXLabelRight = px + halfW;
+          }
+          ctx.fillText(label, px, top + panelH + (compact ? 3 : 6));
         }
       }
-      ctx.fillStyle = "#1e293b";
-      ctx.font = "500 11.5px system-ui, sans-serif";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(isOrder ? "Azimuthal order m" : "Spherical harmonic degree ℓ", pad.left + plotW / 2, height - 6);
+      if (showXTitle) {
+        ctx.fillStyle = "#1e293b";
+        ctx.font = compact ? "500 10px system-ui, sans-serif" : "500 11.5px system-ui, sans-serif";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(isOrder ? "Azimuthal order m" : "Spherical harmonic degree ℓ", pad.left + plotW / 2, height - (compact ? 3 : 6), plotW + 24);
+      }
     }
 
     // Hover readout inside plotted data only (blank margins around a single shell or past cutoff return no reading)
@@ -1079,21 +1147,26 @@ function paintDepthHeatmap(ctx, width, height, payload) {
   });
 
   // Y-axis label
-  ctx.save();
-  ctx.translate(14, pad.top + totalH / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.fillStyle = "#1e293b";
-  ctx.font = "500 11.5px system-ui, sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "top";
-  ctx.fillText("Radius r / r_o", 0, 0);
-  ctx.restore();
+  if (showYTitle) {
+    ctx.save();
+    ctx.translate(compact ? 10 : 14, pad.top + totalH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = "#1e293b";
+    ctx.font = compact ? "500 10px system-ui, sans-serif" : "500 11.5px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText("Radius r / r_o", 0, 0, totalH + 16);
+    ctx.restore();
+  }
 
   // Right vertical colourbar with ticks placed at their exact actual values
-  const cbX = pad.left + plotW + 12;
-  const cbW = 12;
+  const cbGap = compactX ? 4 : 12;
+  const cbX = pad.left + plotW + cbGap;
+  const cbW = compactX ? 7 : 12;
   const cbTop = pad.top;
   const cbH = totalH + gap;
+  const cbLabelX = cbX + cbW + (compactX ? 3 : 5);
+  const cbLabelMaxW = Math.max(14, width - cbLabelX - 2);
   for (let y = 0; y < Math.ceil(cbH); y++) {
     const t = 1 - y / Math.max(1, cbH - 1);
     const rgb = sampleHeatmapRgb(t);
@@ -1104,7 +1177,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
   ctx.lineWidth = 1;
   ctx.strokeRect(cbX, cbTop, cbW, cbH);
   ctx.fillStyle = "#334155";
-  ctx.font = "10px system-ui, sans-serif";
+  ctx.font = compact ? "8.5px system-ui, sans-serif" : "10px system-ui, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   if (logC) {
@@ -1123,7 +1196,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       ctx.moveTo(cbX + cbW, cbTop);
       ctx.lineTo(cbX + cbW + 3, cbTop);
       ctx.stroke();
-      ctx.fillText(formatSci(10 ** cHi, 2), cbX + cbW + 5, cbTop);
+      ctx.fillText(formatSci(10 ** cHi, 2), cbLabelX, cbTop, cbLabelMaxW);
       lastPy = cbTop;
     }
     for (let i = intTicks.length - 1; i >= 0; i--) {
@@ -1134,14 +1207,14 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       ctx.moveTo(cbX + cbW, py);
       ctx.lineTo(cbX + cbW + 3, py);
       ctx.stroke();
-      ctx.fillText(formatPowerTick(e), cbX + cbW + 5, py);
+      ctx.fillText(formatPowerTick(e), cbLabelX, py, cbLabelMaxW);
       lastPy = py;
     }
   } else {
     for (const frac of [0, 0.5, 1]) {
       const val = cLo + frac * (cHi - cLo);
       const py = cbTop + (1 - frac) * cbH;
-      ctx.fillText(formatSci(val, 2), cbX + cbW + 4, py);
+      ctx.fillText(formatSci(val, 2), cbLabelX, py, cbLabelMaxW);
     }
   }
 
@@ -1376,34 +1449,56 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
     panelCollapsed: false,
   };
 
+  function sizeBounds() {
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    const minW = Math.max(60, Math.round(vw * 0.10));
+    const maxW = Math.max(minW, Math.min(960, vw - 16));
+    const minH = Math.max(80, Math.round(vh * 0.10));
+    const maxH = Math.max(minH, Math.min(680, vh - 110));
+    return { vw, vh, minW, maxW, minH, maxH };
+  }
+
+  function syncCompactClass(widthPx) {
+    panel.classList.toggle("is-compact", widthPx > 0 && widthPx < 280);
+    panel.classList.toggle("is-tiny", widthPx > 0 && widthPx < 190);
+  }
+
+  function positionBounds(widthPx) {
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    const w = widthPx > 0 ? widthPx : (panel.offsetWidth || layoutState.panelWidth || DEFAULT_WIDTH);
+    return {
+      minLeft: 4,
+      maxLeft: Math.max(4, vw - w - 4),
+      minTop: 4,
+      maxTop: Math.max(4, vh - 40),
+    };
+  }
+
   function emitLayout() {
     onLayoutChange?.({ ...layoutState });
   }
 
-  function recordDomPosition(leftPx, topPx, widthPx, heightPx) {
-    const vw = win.innerWidth || 1200;
-    const vh = win.innerHeight || 800;
-    const w = widthPx > 0 ? widthPx : (panel.offsetWidth || layoutState.panelWidth || DEFAULT_WIDTH);
-    const h = heightPx > 0 ? heightPx : (panel.offsetHeight || (collapsed ? 36 : plotHeight + 92));
-    const maxLeft = Math.max(1, vw - w - 8);
-    const maxTop = Math.max(1, vh - Math.max(40, h) - 8);
+  function recordDomPosition(leftPx, topPx, widthPx) {
+    const bounds = positionBounds(widthPx);
+    const spanX = Math.max(1, bounds.maxLeft - bounds.minLeft);
+    const spanY = Math.max(1, bounds.maxTop - bounds.minTop);
     layoutState.panelCustomPos = true;
-    layoutState.panelX = Math.round(clamp((leftPx - 4) / maxLeft, 0, 1) * 1e6) / 1e6;
-    layoutState.panelY = Math.round(clamp((topPx - 4) / maxTop, 0, 1) * 1e6) / 1e6;
+    layoutState.panelX = Math.round(clamp((leftPx - bounds.minLeft) / spanX, 0, 1) * 1e6) / 1e6;
+    layoutState.panelY = Math.round(clamp((topPx - bounds.minTop) / spanY, 0, 1) * 1e6) / 1e6;
   }
 
   function applyPositionToDom() {
-    const vw = win.innerWidth || 1200;
-    const vh = win.innerHeight || 800;
     if (layoutState.panelCustomPos) {
       if (panel.hidden) {
         needsPositionApply = true;
         return;
       }
       const w = panel.offsetWidth || (layoutState.panelWidth > 0 ? layoutState.panelWidth : DEFAULT_WIDTH);
-      const h = panel.offsetHeight || (collapsed ? 36 : plotHeight + 92);
-      const left = Math.round(4 + clamp(layoutState.panelX, 0, 1) * Math.max(0, vw - w - 8));
-      const top = Math.round(4 + clamp(layoutState.panelY, 0, 1) * Math.max(0, vh - Math.max(40, h) - 8));
+      const bounds = positionBounds(w);
+      const left = Math.round(bounds.minLeft + clamp(layoutState.panelX, 0, 1) * Math.max(0, bounds.maxLeft - bounds.minLeft));
+      const top = Math.round(bounds.minTop + clamp(layoutState.panelY, 0, 1) * Math.max(0, bounds.maxTop - bounds.minTop));
       panel.style.left = `${left}px`;
       panel.style.top = `${top}px`;
       panel.style.right = "";
@@ -1419,8 +1514,6 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
   }
 
   function applyLayout(next = {}) {
-    const vw = win.innerWidth || 1200;
-    const vh = win.innerHeight || 800;
     if (typeof next.panelCustomPos === "boolean") layoutState.panelCustomPos = next.panelCustomPos;
     if (typeof next.panelX === "number" && Number.isFinite(next.panelX)) layoutState.panelX = clamp(next.panelX, 0, 1);
     if (typeof next.panelY === "number" && Number.isFinite(next.panelY)) layoutState.panelY = clamp(next.panelY, 0, 1);
@@ -1437,11 +1530,11 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
     resizeHandle.hidden = collapsed;
     collapseBtn.textContent = collapsed ? "+" : "−";
 
-    const maxW = Math.max(360, Math.min(960, vw - 16));
-    const maxH = Math.max(220, Math.min(680, vh - 110));
-    const targetW = layoutState.panelWidth > 0 ? Math.round(clamp(layoutState.panelWidth, 360, maxW)) : DEFAULT_WIDTH;
-    plotHeight = layoutState.panelPlotHeight > 0 ? Math.round(clamp(layoutState.panelPlotHeight, 220, maxH)) : DEFAULT_PLOT_HEIGHT;
+    const { minW, maxW, minH, maxH } = sizeBounds();
+    const targetW = layoutState.panelWidth > 0 ? Math.round(clamp(layoutState.panelWidth, minW, maxW)) : DEFAULT_WIDTH;
+    plotHeight = layoutState.panelPlotHeight > 0 ? Math.round(clamp(layoutState.panelPlotHeight, minH, maxH)) : DEFAULT_PLOT_HEIGHT;
     panel.style.width = `${targetW}px`;
+    syncCompactClass(targetW);
     canvas.style.height = `${plotHeight}px`;
     applyPositionToDom();
     if (!panel.hidden && !collapsed) render();
@@ -1449,7 +1542,9 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
 
   function render() {
     if (panel.hidden || collapsed || !latestPayload) return;
-    const width = Math.max(320, Math.round(panel.clientWidth - 16));
+    const bodyPad = panel.classList.contains("is-compact") ? 8 : 16;
+    const panelW = panel.clientWidth || parseFloat(panel.style.width) || layoutState.panelWidth || DEFAULT_WIDTH;
+    const width = Math.max(48, Math.round(panelW - bodyPad));
     const dpr = Math.min(2, win.devicePixelRatio || 1);
     const hoverInfo = paintSpectrumCanvas(canvas, {
       ...latestPayload,
@@ -1519,11 +1614,12 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
   });
   header.addEventListener("pointermove", event => {
     if (!drag || event.pointerId !== drag.id) return;
-    const left = clamp(drag.left + (event.clientX - drag.x0), 4, Math.max(4, (win.innerWidth || 1200) - panel.offsetWidth - 4));
-    const top = clamp(drag.top + (event.clientY - drag.y0), 4, Math.max(4, (win.innerHeight || 800) - 40));
+    const bounds = positionBounds(panel.offsetWidth);
+    const left = clamp(drag.left + (event.clientX - drag.x0), bounds.minLeft, bounds.maxLeft);
+    const top = clamp(drag.top + (event.clientY - drag.y0), bounds.minTop, bounds.maxTop);
     panel.style.left = `${left}px`;
     panel.style.top = `${top}px`;
-    recordDomPosition(left, top, panel.offsetWidth, panel.offsetHeight);
+    recordDomPosition(left, top, panel.offsetWidth);
     emitLayout();
   });
   const endDrag = event => {
@@ -1552,19 +1648,21 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
   });
   resizeHandle.addEventListener("pointermove", event => {
     if (!resize || event.pointerId !== resize.id) return;
-    const nextW = Math.round(clamp(resize.w0 + (event.clientX - resize.x0), 360, Math.min(960, (win.innerWidth || 1200) - 16)));
-    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), 220, Math.min(680, (win.innerHeight || 800) - 110)));
+    const { minW, maxW, minH, maxH } = sizeBounds();
+    const nextW = Math.round(clamp(resize.w0 + (event.clientX - resize.x0), minW, maxW));
+    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), minH, maxH));
     panel.style.width = `${nextW}px`;
+    syncCompactClass(nextW);
     canvas.style.height = `${plotHeight}px`;
     layoutState.panelWidth = nextW;
     layoutState.panelPlotHeight = plotHeight;
     render();
-    recordDomPosition(resize.left, resize.top, nextW, panel.offsetHeight);
+    recordDomPosition(resize.left, resize.top, nextW);
     emitLayout();
   });
   const endResize = event => {
     if (resize && event.pointerId === resize.id) {
-      recordDomPosition(resize.left, resize.top, panel.offsetWidth, panel.offsetHeight);
+      recordDomPosition(resize.left, resize.top, layoutState.panelWidth || panel.offsetWidth);
       resizeHandle.releasePointerCapture?.(resize.id);
       resize = null;
       emitLayout();
@@ -1623,7 +1721,7 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
     collapseBtn.textContent = collapsed ? "+" : "−";
     if (!collapsed) render();
     if (layoutState.panelCustomPos) {
-      recordDomPosition(curLeft, curTop, panel.offsetWidth, panel.offsetHeight);
+      recordDomPosition(curLeft, curTop, panel.offsetWidth);
     }
     emitLayout();
   });
