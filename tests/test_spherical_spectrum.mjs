@@ -1475,3 +1475,136 @@ test("c67adc7 audit regressions: large perturbed longitude preserves high orders
   });
   assert.ok(hoverInc && hoverInc.readings[0].incomplete === true && hoverInc.readings[0].incompleteMmax === clRes.shtMmax);
 });
+
+test("c0531ad audit regressions: smooth longitude drift is detected and solved accurately at N=4096, full nonuniform fit uses consistent angular reference energy (Fraction=1.0), and incomplete fits keep sampled estimate unclipped and labelled", async () => {
+  const {
+    buildSpectrumSeries, formatSpectrumSummary, spectrumYAxisLabel,
+  } = await import("../src/spectrum-overlay.js");
+
+  const TAU = 2 * Math.PI;
+
+  // 1. Smooth longitude drift phi_j = u_j + A sin(u_j) on N = 4096 at m = 1800 (A = 0.00015 and A = 0.00060).
+  //    Adjacent gap deviations are < 1e-6 rad, yet cumulative phase shift is up to 1.08 rad.
+  //    Global best-fit displacement must detect nonuniformity and NUFFT-CGLS must recover exact P_1800 with ~0 sidebands.
+  const theta16 = Array.from(gaussLegendreNodesWeights(16).nodes, Math.acos);
+  const nphi4096 = 4096;
+  const f32UnifPhi = Float32Array.from({ length: nphi4096 }, (_, j) => (TAU * j) / nphi4096);
+  const f32Const = new Float32Array(16 * nphi4096).fill(1);
+  const f32UnifRes = computeSurfaceSpectrum({ values: f32Const, theta: theta16, phi: f32UnifPhi, lmax: 1 });
+  assert.equal(f32UnifRes.phiUniform, true, "genuinely uniform float32 N=4096 grid stays on uniform FFT path");
+
+  for (const A of [0.00015, 0.00060]) {
+    const phiDrift = Float64Array.from({ length: nphi4096 }, (_, j) => {
+      const u = (TAU * j) / nphi4096;
+      return u + A * Math.sin(u);
+    });
+    const cos1800 = Float64Array.from(phiDrift, p => Math.cos(1800 * p));
+    const valsDrift = new Float64Array(16 * nphi4096);
+    for (let it = 0; it < 16; it++) valsDrift.set(cos1800, it * nphi4096);
+
+    const driftRes = computeSurfaceSpectrum({ values: valsDrift, theta: theta16, phi: phiDrift, lmax: 1 });
+    assert.equal(driftRes.phiUniform, false, `smooth drift A=${A} on N=4096 must be flagged nonuniform`);
+    assert.equal(driftRes.mmax, 2048);
+    assert.equal(driftRes.ordersTruncated, false);
+    assert.ok(Math.abs(driftRes.Pm[1800] - 0.5) < 1e-12,
+      `A=${A}: expected exact P_1800 = 0.5, got ${driftRes.Pm[1800]}`);
+    assert.ok(driftRes.Pm[1799] < 1e-24 && driftRes.Pm[1801] < 1e-24,
+      `A=${A}: sideband leakage must be negligible, got ${driftRes.Pm[1799]}, ${driftRes.Pm[1801]}`);
+  }
+
+  // Large smooth warp (A = 0.05 on N = 512) exceeds critical density near Nyquist: steps down cleanly
+  // to a well-conditioned Gröchenig cutoff while recovering resolved lower orders (m = 200) accurately.
+  const nphi512 = 512;
+  const phiLargeWarp = Float64Array.from({ length: nphi512 }, (_, j) => {
+    const u = (TAU * j) / nphi512;
+    return u + 0.05 * Math.sin(u);
+  });
+  const cos200Large = Float64Array.from(phiLargeWarp, p => Math.cos(200 * p + 0.2));
+  const valsLargeWarp = new Float64Array(16 * nphi512);
+  for (let it = 0; it < 16; it++) valsLargeWarp.set(cos200Large, it * nphi512);
+  const largeWarpRes = computeSurfaceSpectrum({ values: valsLargeWarp, theta: theta16, phi: phiLargeWarp, lmax: 1 });
+  assert.equal(largeWarpRes.phiUniform, false);
+  assert.equal(largeWarpRes.ordersTruncated, true);
+  assert.ok(largeWarpRes.mmax >= 200 && largeWarpRes.mmax < 256, `expected safe cutoff in [200, 255], got ${largeWarpRes.mmax}`);
+  assert.ok(Math.abs(largeWarpRes.Pm[200] - 0.5) < 1e-11, `expected exact P_200 = 0.5, got ${largeWarpRes.Pm[200]}`);
+
+  // 2. Exact 144 GL x 520 phi alternating ±0.0015 rad counterexample: f = sin^130(theta) cos(130 phi + pi/4).
+  //    Full harmonic fit recovers exact continuous energy and Fraction === 1.0 (NOT 1.61339),
+  //    independently of selected lmax, while preserving sampledMeanSq as a separate diagnostic.
+  const nt144 = 144;
+  const np520 = 520;
+  const theta144 = Array.from(gaussLegendreNodesWeights(nt144).nodes, Math.acos);
+  const phi520Alt = Float64Array.from({ length: np520 }, (_, j) => (TAU * j) / np520 + (j % 2 === 0 ? 0.0015 : -0.0015));
+  const cos130 = Float64Array.from(phi520Alt, p => Math.cos(130 * p + Math.PI / 4));
+  const valsAlt = new Float64Array(nt144 * np520);
+  for (let it = 0; it < nt144; it++) {
+    const s = Math.sin(theta144[it]) ** 130;
+    const off = it * np520;
+    for (let ip = 0; ip < np520; ip++) valsAlt[off + ip] = s * cos130[ip];
+  }
+
+  const scAlt = computeSurfaceSpectrum({ values: valsAlt, theta: theta144, phi: phi520Alt });
+  assert.equal(scAlt.mmax, 260);
+  assert.equal(scAlt.ordersTruncated, false);
+  assert.equal(scAlt.totalEnergyBasis, "harmonic-fit");
+  assert.ok(Math.abs(scAlt.Pl[130] - scAlt.spatialMeanSq) < 1e-13);
+  assert.ok(Math.abs(scAlt.spatialMeanSq - scAlt.fittedMeanSq) < 1e-15);
+  assert.ok(Math.abs(scAlt.spatialMeanSq / scAlt.sampledMeanSq - 1 / (1 - Math.sin(0.39))) < 1e-9,
+    "sampledMeanSq is preserved separately and reflects the aliased node sum");
+
+  const scAltDegFrac = buildSpectrumSeries(scAlt, { axis: "degree", normalization: "fraction", logX: true }).find(p => p.x === 130).y;
+  const scAltOrdFrac = buildSpectrumSeries(scAlt, { axis: "order", normalization: "fraction", logX: true }).find(p => p.x === 130).y;
+  assert.ok(Math.abs(scAltDegFrac - 1.0) < 1e-12, `scalar degree-130 fraction must be 1.0, got ${scAltDegFrac}`);
+  assert.ok(Math.abs(scAltOrdFrac - 1.0) < 1e-12, `scalar order-130 fraction must be 1.0, got ${scAltOrdFrac}`);
+
+  const zerosAlt = new Float64Array(nt144 * np520);
+  const meAlt = computeVectorSurfaceSpectrum({
+    vr: valsAlt, vt: zerosAlt, vp: zerosAlt, theta: theta144, phi: phi520Alt, energyKind: "ME",
+  });
+  const meAltLowL = computeVectorSurfaceSpectrum({
+    vr: valsAlt, vt: zerosAlt, vp: zerosAlt, theta: theta144, phi: phi520Alt, lmax: 50, energyKind: "ME",
+  });
+  assert.equal(meAlt.totalEnergyBasis, "harmonic-fit");
+  assert.ok(Math.abs(meAlt.Pl[130] - 0.0193759812) < 1e-9);
+  assert.ok(Math.abs(meAlt.spatialMeanSq - meAlt.Pl[130]) < 1e-13);
+  assert.ok(Math.abs(meAltLowL.spatialMeanSq - meAlt.spatialMeanSq) < 1e-15,
+    "reference angular energy must be independent of selected degree cutoff lmax");
+  const meAltDegFrac = buildSpectrumSeries(meAlt, { axis: "degree", normalization: "fraction", logX: true }).find(p => p.x === 130).y;
+  const meAltOrdFrac = buildSpectrumSeries(meAlt, { axis: "order", normalization: "fraction", logX: true }).find(p => p.x === 130).y;
+  assert.ok(Math.abs(meAltDegFrac - 1.0) < 1e-12, `ME degree-130 fraction must be 1.0, got ${meAltDegFrac}`);
+  assert.ok(Math.abs(meAltOrdFrac - 1.0) < 1e-12, `ME order-130 fraction must be 1.0, got ${meAltOrdFrac}`);
+
+  const meAltSummary = formatSpectrumSummary({ primary: meAlt, unit1: "" });
+  assert.match(meAltSummary, /½⟨\|B\|²⟩ = 0\.01938/);
+  assert.match(meAltSummary, /sampled grid: 0\.01201/);
+
+  // 3. Incomplete nonuniform fit (ordersTruncated = true) distinguishes sampled full-field estimate from
+  //    fitted-order power, never silently renormalizes to retained modes, and never clips fractions to 100%.
+  const theta20 = Array.from(gaussLegendreNodesWeights(20).nodes, Math.acos);
+  const phiClustered = Array.from({ length: 16 }, (_, k) => (Math.PI * k) / 16);
+  const clVals = Float64Array.from(theta20.flatMap(t => phiClustered.map(p => 2 + Math.cos(t) + Math.sin(t) * Math.cos(p))));
+  const clRes = computeSurfaceSpectrum({ values: clVals, theta: theta20, phi: phiClustered });
+  assert.equal(clRes.ordersTruncated, true);
+  assert.equal(clRes.totalEnergyBasis, "sampled-estimate");
+  assert.equal(clRes.spatialMeanSq, clRes.sampledMeanSq);
+
+  assert.equal(spectrumYAxisLabel("fraction", "degree", "", null, null, null, true), "Fraction of sampled ⟨f²⟩ est.");
+  assert.equal(spectrumYAxisLabel("fraction", "degree", "", "ME", null, null, true), "Fraction of sampled ½⟨|v|²⟩ est.");
+  const clSummary = formatSpectrumSummary({ primary: clRes, unit1: "", normalization: "fraction" });
+  assert.match(clSummary, /sampled ⟨f²⟩ ≈/);
+  assert.match(clSummary, /fitted m≤\d+:/);
+  assert.match(clSummary, /Fraction uses sampled full-field estimate/);
+
+  // Synthetic incomplete-fit spectrum where one fitted mode exceeds sampledMeanSq: default Fraction must NOT clip to 1.0,
+  // while fractionBasis="fitted" explicitly divides by fittedMeanSq.
+  const synthIncomplete = {
+    vector: false, lmax: 2, mmax: 1, ordersTruncated: true,
+    Pl: Float64Array.from([0, 1.5, 0.5]),
+    Pm: Float64Array.from([0, 2.0]),
+    spatialMeanSq: 1.0, sampledMeanSq: 1.0, fittedMeanSq: 2.0, spectralSumM: 2.0, spectralSumL: 2.0,
+  };
+  const fracSampled = buildSpectrumSeries(synthIncomplete, { axis: "degree", normalization: "fraction" });
+  const fracFitted = buildSpectrumSeries(synthIncomplete, { axis: "degree", normalization: "fraction", fractionBasis: "fitted" });
+  assert.equal(fracSampled.find(p => p.x === 1).y, 1.5, "incomplete-fit fraction against sampled estimate must not be clipped to 1.0");
+  assert.equal(fracFitted.find(p => p.x === 1).y, 0.75, "explicit fractionBasis='fitted' divides by fittedMeanSq");
+});

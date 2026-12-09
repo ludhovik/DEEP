@@ -67,7 +67,10 @@ function formatSquaredUnit(unitText) {
   return /[\/\s]/.test(u) ? `(${u})²` : `${u}²`;
 }
 
-export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energyKind = null, unitText2 = null, energyKind2 = null) {
+export function spectrumYAxisLabel(
+  normalization, plotMode, unitText = "", energyKind = null,
+  unitText2 = null, energyKind2 = null, incompleteFraction = false,
+) {
   const u1 = unitText ? String(unitText).trim() : "";
   const hasSecond = unitText2 !== null && unitText2 !== undefined;
   const u2 = hasSecond ? String(unitText2).trim() : u1;
@@ -85,6 +88,9 @@ export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energ
   const mixedVecKind = hasSecond && (isVec1 !== isVec2 || (isVec1 && isVec2 && energyKind !== energyKind2));
 
   if (normalization === "fraction") {
+    if (incompleteFraction) {
+      return isVec1 || isVec2 ? "Fraction of sampled ½⟨|v|²⟩ est." : "Fraction of sampled ⟨f²⟩ est.";
+    }
     return isVec1 || isVec2 ? "Fraction of total ½⟨|v|²⟩" : "Fraction of total power";
   }
   if (normalization === "lowes" && (plotMode === "degree" || plotMode === "symmetry")) {
@@ -107,11 +113,13 @@ export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energ
 // Pure series builder: applies normalization, Mauersberger-Lowes conversion
 // (strictly potential-field R(l) from radial B_r, never 2*E on KE or toroidal B),
 // vector RMS/raw half-mean-square conventions, and full-field spatialMeanSq for "fraction"
-// so fractions never depend on axis scale (log vs linear), excludeZero, or manual lmax.
+// (which uses the exact full-order harmonic-fit energy when !ordersTruncated, or the full-field
+// sampled estimate when incomplete — never silently renormalizing to truncated modes or clipping).
 export function buildSpectrumSeries(result, {
   axis = "degree",
   component = "total", // "total" | "sym" | "asym" | "pol" | "tor" | "pol-tor-total"
   normalization = "power",
+  fractionBasis = "total", // "total" (spatialMeanSq) | "fitted" (fittedMeanSq / spectralSumM)
   excludeZero = false,
   logX = false,
 } = {}) {
@@ -178,7 +186,15 @@ export function buildSpectrumSeries(result, {
 
   let denom = 1;
   if (normalization === "fraction") {
-    if (Number.isFinite(result.spatialMeanSq) && result.spatialMeanSq > 0) {
+    if (fractionBasis === "fitted") {
+      if (Number.isFinite(result.fittedMeanSq) && result.fittedMeanSq > 0) {
+        denom = result.fittedMeanSq;
+      } else if (Number.isFinite(result.spectralSumM) && result.spectralSumM > 0) {
+        denom = result.spectralSumM;
+      } else if (Number.isFinite(result.spectralSumL) && result.spectralSumL > 0) {
+        denom = result.spectralSumL;
+      }
+    } else if (Number.isFinite(result.spatialMeanSq) && result.spatialMeanSq > 0) {
       denom = result.spatialMeanSq;
     } else if (Number.isFinite(result.spectralSumM) && result.spectralSumM > 0) {
       denom = result.spectralSumM;
@@ -621,6 +637,7 @@ function paint1DCurves(ctx, width, height, payload) {
     primary.vector ? primary.energyKind : null,
     secondary ? (unit2 || "") : null,
     secondary?.vector ? secondary.energyKind : null,
+    Boolean(primary.ordersTruncated || secondary?.ordersTruncated),
   );
   ctx.fillText(yLabel, 0, 0);
   ctx.restore();
@@ -867,7 +884,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     ctx.textBaseline = "bottom";
     const mapSym = data.vector ? "E" : "P";
     const unitNote = normalization === "fraction"
-      ? ""
+      ? (data.ordersTruncated ? " (of sampled est.)" : "")
       : unit
         ? (normalization === "rms" ? ` [${unit}]` : ` [${formatSquaredUnit(unit)}]`)
         : "";
@@ -1186,6 +1203,18 @@ export function formatSpectrumSummary(payload) {
   const integralNote = p.scope === "volume" && p.shellCount > 1 && Number.isFinite(p.totalVolumeFactor) && p.totalVolumeFactor > 0
     ? ` (∫dV = ${formatSci(4 * Math.PI * p.totalVolumeFactor * p.spatialMeanSq, 4)})`
     : "";
+  const fittedVal = Number.isFinite(p.fittedMeanSq) ? p.fittedMeanSq : p.spectralSumM;
+  const sampledNote = !p.ordersTruncated && p.phiUniform === false && Number.isFinite(p.sampledMeanSq)
+    && Math.abs(p.sampledMeanSq - p.spatialMeanSq) > 0.01 * Math.max(1e-30, p.spatialMeanSq)
+    ? ` (sampled grid: ${formatSci(p.sampledMeanSq, 4)})`
+    : "";
+  const fittedZonal = Number.isFinite(p.fittedZonalFraction)
+    ? p.fittedZonalFraction
+    : (p.spectralSumM > 0 ? p.Pm[0] / p.spectralSumM : 0);
+  const zonalLabel = p.ordersTruncated
+    ? `m=0 (fitted m≤${p.mmax}): ${fmtPct(fittedZonal, hasOrderPower)}`
+    : `m=0: ${fmtPct(p.zonalFraction, hasOrderPower)}`;
+
   let parts;
   if (p.vector) {
     const rawPrefix = p.energyKind === "KE"
@@ -1193,23 +1222,29 @@ export function formatSpectrumSummary(payload) {
       : p.energyKind === "ME"
         ? `${volPrefix}½⟨|B|²⟩`
         : `${volPrefix}½⟨|v|²⟩`;
+    const totalText = p.ordersTruncated
+      ? `${rawPrefix} sampled ≈ ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote} (fitted m≤${p.mmax}: ${formatSci(fittedVal, 4)})`
+      : `${rawPrefix} = ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote}${sampledNote}`;
     const parityText = p.energyKind === "ME"
       ? `dipole-family parity (ℓ≤${p.lmax}): ${fmtPct(asymFrac, hasPower)}`
       : `ES parity (ℓ≤${p.lmax}): ${fmtPct(p.symFraction, hasPower)}`;
     parts = [
-      `${rawPrefix} = ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote}`,
+      totalText,
       `pol: ${fmtPct(p.poloidalFraction, hasPower)}`,
       `tor: ${fmtPct(p.toroidalFraction, hasPower)}`,
-      `m=0: ${fmtPct(p.zonalFraction, hasOrderPower)}`,
+      zonalLabel,
       parityText,
     ];
     if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 1e-12 * Math.max(1e-30, p.spatialMeanSq)) {
       parts.push(`E(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
     }
   } else {
+    const totalText = p.ordersTruncated
+      ? `${volPrefix}sampled ⟨f²⟩ ≈ ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote} (fitted m≤${p.mmax}: ${formatSci(fittedVal, 4)})`
+      : `${volPrefix}⟨f²⟩ = ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote}${sampledNote}`;
     parts = [
-      `${volPrefix}⟨f²⟩ = ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote}`,
-      `m=0: ${fmtPct(p.zonalFraction, hasOrderPower)}`,
+      totalText,
+      zonalLabel,
       `sym (ℓ≤${p.lmax}): ${fmtPct(p.symFraction, hasPower)}`,
       `asym (ℓ≤${p.lmax}): ${fmtPct(asymFrac, hasPower)}`,
     ];
@@ -1222,7 +1257,8 @@ export function formatSpectrumSummary(payload) {
     const degNote = p.incompleteDegrees && Number.isInteger(p.completeLmax)
       ? `; degrees ℓ>${p.completeLmax} incomplete`
       : "";
-    parts.push(`⚠ nonuniform φ fit cutoff m≤${p.mmax}${gridCap} (orders m>${p.mmax} unavailable${degNote})`);
+    const fracNote = payload.normalization === "fraction" ? "; Fraction uses sampled full-field estimate" : "";
+    parts.push(`⚠ nonuniform φ fit cutoff m≤${p.mmax}${gridCap} (orders m>${p.mmax} unavailable${degNote}${fracNote})`);
   }
   if (payload.secondary) {
     const s = payload.secondary;
