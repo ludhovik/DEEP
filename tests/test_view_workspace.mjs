@@ -444,3 +444,84 @@ test('comparison bridge and host synchronize radial profiles live with echo supp
     'https://viewer.test/DEEP/compare.html?a=figshare%3A34718586&b=figshare%3A34718742&radial=1',
   );
 });
+
+test('b05120e audit finding 2: comparison bridge queues busy radial updates, drops them on unlink, and detects small manual axis changes', async () => {
+  const listeners = {}, sent = [], errors = [];
+  const parent = { postMessage: msg => sent.push(msg) };
+  let poll;
+  globalThis.window = {
+    parent,
+    location: { origin: 'https://viewer.test' },
+    addEventListener: (name, fn) => { listeners[name] = fn; },
+    setInterval: fn => { poll = fn; },
+    clearInterval() {},
+  };
+  let isReady = false;
+  let radial = { show: true, p1Theta: 30, p1Phi: 0, autoY: false, yMin: 0, yMax: 1e-8 };
+  createComparisonBridge({
+    captureCamera: () => pose, applyCamera: () => {},
+    captureDataset: () => ({}), applyDataset: async () => {},
+    captureView: () => 'DTV2:ok', applyView: async () => {},
+    captureRadial: () => ({ ...radial }),
+    applyRadial: value => { radial = { ...radial, ...value }; },
+    ready: () => isReady,
+    onError: msg => errors.push(msg),
+  });
+  const sendFromHost = (type, payload = {}) => listeners.message({
+    source: parent, origin: 'https://viewer.test',
+    data: { channel: COMPARISON_CHANNEL, type, ...payload },
+  });
+
+  // Busy pane receives two radial updates during loading -> keeps newest (75°) and applies once ready
+  await sendFromHost('radial', { radial: { ...radial, p1Theta: 60 } });
+  await sendFromHost('radial', { radial: { ...radial, p1Theta: 75 } });
+  assert.equal(radial.p1Theta, 30, 'busy pane must defer radial apply until ready');
+  isReady = true;
+  const sentBeforeFlush = sent.length;
+  await poll();
+  assert.equal(radial.p1Theta, 75, 'queued radial update must apply once ready');
+  await poll();
+  assert.equal(sent.length, sentBeforeFlush, 'flushed pending radial update must not echo back');
+
+  // Unlink while busy discards any queued radial update
+  isReady = false;
+  await sendFromHost('radial', { radial: { ...radial, p1Theta: 120 } });
+  await sendFromHost('unlink', { kind: 'radial' });
+  isReady = true;
+  await poll();
+  await poll();
+  assert.equal(radial.p1Theta, 75, 'unlink must discard queued radial update');
+
+  // Small scientific axis bound change (1e-8 -> 2e-8) is detected at full precision and emitted
+  radial = { ...radial, yMax: 2e-8 };
+  await poll();
+  assert.equal(sent.at(-1).type, 'radial');
+  assert.equal(sent.at(-1).radial.yMax, 2e-8);
+  assert.equal(errors.length, 0);
+});
+
+test('b05120e audit finding 5: workspace FOV-only command preserves rolled cameraPose while non-FOV camera command clears it', async t => {
+  const dom = new Window();
+  t.after(() => dom.happyDOM.close());
+  globalThis.window = dom.window;
+  globalThis.document = dom.document;
+  globalThis.performance = { now: () => 0 };
+  const rolled = { position: [0, -3, 0], target: [0, 0, 0], up: [1, 0, 0], fov: 45 };
+  let current = { version: 2, params: { showCMB: true, cameraFovDeg: 45, cameraAzimuthDeg: 0 }, cameraPose: structuredClone(rolled) };
+  const ws = createViewWorkspace({
+    capture: () => structuredClone(current),
+    apply: async next => { current = structuredClone(next); },
+    identity: () => 'ds1',
+    ready: () => true,
+    initial: () => ({ version: 2, params: { showCMB: true, cameraFovDeg: 45, cameraAzimuthDeg: 0 }, cameraPose: structuredClone(rolled) }),
+    openComparison: () => {},
+    storage: memory(),
+    onError: msg => assert.fail(msg),
+  });
+  await ws.runCommand({ action: 'apply', patch: { cameraFovDeg: 55 } });
+  assert.deepEqual(current.cameraPose, { ...rolled, fov: 55 }, 'FOV-only command must preserve rolled up vector');
+  await ws.runCommand({ action: 'undo' });
+  assert.deepEqual(current.cameraPose, rolled, 'undo must restore previous exact cameraPose');
+  await ws.runCommand({ action: 'apply', patch: { cameraAzimuthDeg: 35 } });
+  assert.equal(current.cameraPose, undefined, 'non-FOV camera command clears stale cameraPose');
+});

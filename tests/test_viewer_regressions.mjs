@@ -5634,3 +5634,200 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
   assert.ok(idxViews > 0 && idxState > idxViews && idxDataset > idxState,
     `Expected View state right after Views & comparison and before Dataset (got views=${idxViews}, state=${idxState}, dataset=${idxDataset})`);
 });
+
+test("b05120e audit findings 1, 3 & 5: manual axis toggle keeps full precision, same-path primary/secondary caches isolate role/label/placement, and FOV slider preserves roll", async () => {
+  const THREE = await import("three");
+  const { createRadialState, PROFILE_COLORS } = await import("../src/radial-overlay.js");
+  const { computeRadialProfile, computeVectorRadialProfile } = await import("../src/radial-profile.js");
+  const { fieldRadialDomain } = await import("../src/volume-domain.js");
+
+  // 1) Same bundle path in primary (outer=3480 km) and secondary (outer=6380 km) must not cross-contaminate radialCache or spectrumCache
+  const sharedMeta = {
+    nr: 3, ntheta: 5, nphi: 8, r_inner: 0.5, r_outer: 1.0,
+    fields: { ur: "ur.f32", ut: "ut.f32", up: "up.f32", Br: "Br.f32" },
+  };
+  const sharedCoords = {
+    r: [0.5, 0.75, 1.0],
+    theta: [0, Math.PI / 4, Math.PI / 2, 3 * Math.PI / 4, Math.PI],
+    phi: Array.from({ length: 8 }, (_, j) => (2 * Math.PI * j) / 8),
+  };
+  const ones = new Float32Array(3 * 5 * 8).fill(1);
+  const datasetGroup = new THREE.Group();
+  const ctx = viewer();
+  Object.assign(ctx, {
+    THREE,
+    metadata: sharedMeta,
+    coords: sharedCoords,
+    dataBasePath: "/shared",
+    secondaryDataset: { metadata: sharedMeta, coords: sharedCoords, basePath: "/shared" },
+    datasetGroup,
+    radialState: createRadialState(),
+    radialCache: new Map(),
+    spectrumCache: new Map(),
+    radialRaysGroup: null,
+    PROFILE_COLORS,
+    computeRadialProfile,
+    computeVectorRadialProfile,
+    fieldRadialDomain,
+    requestRender: () => {},
+    withCapturedRenderContext: (_ctx, fn) => fn(),
+    resolveFieldUnit: () => "",
+    loadDisplayField: async () => ones,
+    runGeometryJob: async () => ({ lmax: 2, degreePower: [1, 0, 0], orderPower: [1, 0, 0], shellCount: 1, radii: [1.0] }),
+    sampleRadialSurface: () => ({ surface: ones.subarray(0, 40), radius: 1.0, clamped: false }),
+    isLowesApplicable: () => false,
+    roundedCacheNumber: v => Math.round(Number(v) * 1e6) / 1e6,
+    phiCalculation: () => null,
+    getActivePhiAverageOptions: () => ({}),
+    getPhiAverageOptionEntries: () => [],
+  });
+  ctx.params.secondaryDatasetLabel = "Mantle";
+  ctx.params.primaryNativeRadius = 1.0;
+  ctx.params.primaryPhysicalRadius = 3480;
+  ctx.params.secondaryNativeRadius = 1.0;
+  ctx.params.secondaryPhysicalRadius = 6380;
+  for (const name of [
+    "datasetLengthScale", "parseVectorEnergyField", "computeSingleRadialProfile",
+    "computeSingleFieldSpectrum", "disposeRadialGuideRays", "updateRadialGuideRays",
+  ]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  const renderCtx = { params: ctx.params, metadata: sharedMeta, secondaryDataset: ctx.secondaryDataset };
+
+  // Compute primary KE first, then secondary KE (same basePath!)
+  const pKe = await ctx.computeSingleRadialProfile(
+    { slotIndex: 0, slotNumber: 1, field: "VEC:KE", mode: "point", thetaDeg: 90, phiDeg: 0, estimator: "auto", color: "#2563eb" },
+    renderCtx, 0, 1,
+  );
+  const sKe = await ctx.computeSingleRadialProfile(
+    { slotIndex: 1, slotNumber: 2, field: "Mantle:VEC:KE", mode: "point", thetaDeg: 90, phiDeg: 0, estimator: "auto", color: "#dc2626" },
+    renderCtx, 0, 1,
+  );
+  assert.equal(pKe.source, "primary");
+  assert.equal(sKe.source, "secondary");
+  assert.match(sKe.label, /^Mantle:/);
+  assert.ok(!/^Mantle:/.test(pKe.label));
+
+  // Verify guide rays place primary at 3480 km and secondary at 6380 km
+  ctx.radialState.show = true;
+  ctx.updateRadialGuideRays([pKe, sKe], true);
+  datasetGroup.updateMatrixWorld(true);
+  const kmPerUnit = 3480 / 1.0;
+  const lines = [];
+  datasetGroup.children[0].traverse(o => { if (o.isLine) lines.push(o); });
+  assert.equal(lines.length, 2);
+  const outerKm = lines.map(line => {
+    const a = line.geometry.getAttribute("position");
+    return new THREE.Vector3(a.getX(1), a.getY(1), a.getZ(1)).applyMatrix4(line.matrixWorld).length() * kmPerUnit;
+  });
+  assert.ok(Math.abs(outerKm[0] - 3480) < 1e-3, `primary ray outer=${outerKm[0]} km`);
+  assert.ok(Math.abs(outerKm[1] - 6380) < 1e-3, `secondary ray outer=${outerKm[1]} km (must not reuse primary placement)`);
+
+  // Renaming secondaryDatasetLabel refreshes label even on cache hit, and scalar radial + spectrum caches stay isolated too
+  ctx.params.secondaryDatasetLabel = "OuterShell";
+  const sKeRenamed = await ctx.computeSingleRadialProfile(
+    { slotIndex: 1, slotNumber: 2, field: "OuterShell:VEC:KE", mode: "point", thetaDeg: 90, phiDeg: 0, estimator: "auto", color: "#dc2626" },
+    renderCtx, 0, 1,
+  );
+  assert.equal(sKeRenamed.source, "secondary");
+  assert.match(sKeRenamed.label, /^OuterShell:/);
+
+  const pBr = await ctx.computeSingleRadialProfile(
+    { slotIndex: 0, slotNumber: 1, field: "Br", mode: "point", thetaDeg: 90, phiDeg: 0, estimator: "auto", color: "#2563eb" },
+    renderCtx, 0, 1,
+  );
+  const sBr = await ctx.computeSingleRadialProfile(
+    { slotIndex: 1, slotNumber: 2, field: "OuterShell:Br", mode: "point", thetaDeg: 90, phiDeg: 0, estimator: "auto", color: "#dc2626" },
+    renderCtx, 0, 1,
+  );
+  assert.equal(pBr.source, "primary");
+  assert.equal(sBr.source, "secondary");
+  assert.match(sBr.label, /^OuterShell:/);
+
+  const specReq = { scope: "surface", radiusRo: 1.0, rLoFrac: 0, rHiFrac: 1, lmax: 0 };
+  const pSpec = await ctx.computeSingleFieldSpectrum("VEC:KE", renderCtx, specReq);
+  const sSpec = await ctx.computeSingleFieldSpectrum("OuterShell:VEC:KE", renderCtx, specReq);
+  assert.match(sSpec.label, /^OuterShell:/);
+  assert.ok(!/^OuterShell:/.test(pSpec.label));
+
+  // 2) Finding 1 GUI seed: disabling Auto Y / Auto X stores full-precision auto bounds without toPrecision(4) collapse
+  const guiControllers = new Map();
+  const makeFakeGui = () => ({
+    controllers: [],
+    add(obj, prop) {
+      let changeFn = null;
+      const ctrl = {
+        object: obj, property: prop, domElement: { title: "" },
+        name(label) { guiControllers.set(label, ctrl); return ctrl; },
+        onChange(fn) { changeFn = fn; return ctrl; },
+        onFinishChange() { return ctrl; },
+        options() { return ctrl; },
+        updateDisplay() { return ctrl; },
+        disable() { return ctrl; },
+        triggerChange() { changeFn?.(); },
+      };
+      this.controllers.push(ctrl);
+      return ctrl;
+    },
+    addFolder() { return makeFakeGui(); },
+  });
+  const guiCtx = viewer();
+  Object.assign(guiCtx, {
+    metadata: sharedMeta,
+    radialState: createRadialState(),
+    radialOverlay: {
+      getLastAutoBounds: () => ({ xMin: 0.999987998, xMax: 1.000212035, yMin: 0.999987998, yMax: 1.000212035 }),
+      setVisible: () => {},
+    },
+    PROFILE_COLORS,
+    PROFILE_SLOT_NAMES: ["Blue", "Red", "Green"],
+    chooseField: (preferred, available) => preferred.find(n => available.includes(n)) || available[0],
+    debouncedViewerTask: (_name, fn) => fn,
+    closeGuiFolder: () => {},
+    enhanceChoice: () => {},
+    rebuildRadialProfiles: () => {},
+    disposeRadialGuideRays: () => {},
+    endRadialTipDrag: () => {},
+    phiAwareFieldControllers: [],
+    radialShowController: null,
+    radialSlotAngleControllers: null,
+    syncRadialGuiControllers: null,
+    getActivePhiAverageOptions: () => ({}),
+    getPhiAverageOptionEntries: () => [],
+  });
+  for (const name of ["parseVectorEnergyField", "getRadialFieldOptions", "buildRadialControls"]) {
+    vm.runInContext(definition(name), guiCtx);
+  }
+  guiCtx.buildRadialControls(makeFakeGui());
+  guiCtx.radialState.autoY = false;
+  guiControllers.get("Auto Y axis").triggerChange();
+  assert.equal(guiCtx.radialState.yMin, 0.999987998);
+  assert.equal(guiCtx.radialState.yMax, 1.000212035);
+  assert.ok(guiCtx.radialState.yMax > guiCtx.radialState.yMin);
+  guiCtx.radialState.autoX = false;
+  guiControllers.get("Auto X axis").triggerChange();
+  assert.equal(guiCtx.radialState.xMin, 0.999987998);
+  assert.equal(guiCtx.radialState.xMax, 1.000212035);
+  assert.ok(guiCtx.radialState.xMax > guiCtx.radialState.xMin);
+
+  // 3) Finding 5 POV slider helper: applyCameraFovFromParams preserves rolled camera.up
+  const fovCtx = vm.createContext({
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    params: { cameraFovDeg: 55 },
+    camera: {
+      fov: 45,
+      position: new THREE.Vector3(0, -3, 0),
+      up: new THREE.Vector3(1, 0, 0),
+      projUpdated: 0,
+      updateProjectionMatrix() { this.projUpdated++; },
+    },
+    updateCameraClipping: () => {},
+    requestRender: () => {},
+  });
+  vm.runInContext(definition("applyCameraFovFromParams"), fovCtx);
+  fovCtx.applyCameraFovFromParams();
+  assert.equal(fovCtx.camera.fov, 55);
+  assert.deepEqual(fovCtx.camera.up.toArray(), [1, 0, 0], "FOV slider must preserve rolled camera.up");
+  assert.deepEqual(fovCtx.camera.position.toArray(), [0, -3, 0]);
+  assert.equal(fovCtx.camera.projUpdated, 1);
+});

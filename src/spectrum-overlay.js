@@ -1388,8 +1388,8 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
     const maxLeft = Math.max(1, vw - w - 8);
     const maxTop = Math.max(1, vh - Math.max(40, h) - 8);
     layoutState.panelCustomPos = true;
-    layoutState.panelX = Math.round(clamp((leftPx - 4) / maxLeft, 0, 1) * 10000) / 10000;
-    layoutState.panelY = Math.round(clamp((topPx - 4) / maxTop, 0, 1) * 10000) / 10000;
+    layoutState.panelX = Math.round(clamp((leftPx - 4) / maxLeft, 0, 1) * 1e6) / 1e6;
+    layoutState.panelY = Math.round(clamp((topPx - 4) / maxTop, 0, 1) * 1e6) / 1e6;
   }
 
   function applyPositionToDom() {
@@ -1611,12 +1611,20 @@ export function createSpectrumOverlay({ onClose, onLayoutChange, document: doc =
   });
 
   collapseBtn.addEventListener("click", () => {
+    const parsedLeft = parseFloat(panel.style.left);
+    const parsedTop = parseFloat(panel.style.top);
+    const rect = panel.getBoundingClientRect();
+    const curLeft = Number.isFinite(parsedLeft) ? parsedLeft : rect.left;
+    const curTop = Number.isFinite(parsedTop) ? parsedTop : rect.top;
     collapsed = !collapsed;
     layoutState.panelCollapsed = collapsed;
     body.hidden = collapsed;
     resizeHandle.hidden = collapsed;
     collapseBtn.textContent = collapsed ? "+" : "−";
     if (!collapsed) render();
+    if (layoutState.panelCustomPos) {
+      recordDomPosition(curLeft, curTop, panel.offsetWidth, panel.offsetHeight);
+    }
     emitLayout();
   });
 

@@ -246,7 +246,15 @@ export function createViewWorkspace({capture, apply, identity, ready, initial, o
       const before = capture();
       const target = command.action === 'reset' ? initial() : {...before,params:{...before.params,...command.patch}};
       if (!target) throw new Error('Load a dataset first.');
-      if (command.action === 'apply' && Object.keys(command.patch || {}).some(key => key.startsWith('camera'))) delete target.cameraPose;
+      if (command.action === 'apply') {
+        const cameraKeys = Object.keys(command.patch || {}).filter(key => key.startsWith('camera'));
+        if (cameraKeys.length === 1 && cameraKeys[0] === 'cameraFovDeg'
+          && target.cameraPose && typeof target.cameraPose === 'object') {
+          target.cameraPose = { ...target.cameraPose, fov: command.patch.cameraFovDeg };
+        } else if (cameraKeys.length > 0) {
+          delete target.cameraPose;
+        }
+      }
       await journal.restore(target);
     },
     mountHistory(parent) {

@@ -2,9 +2,7 @@ import { validCameraPose } from './view-workspace.js';
 export const COMPARISON_CHANNEL = 'deepscope-comparison-v1';
 const cameraSignature = pose => JSON.stringify(pose, (_, value) => typeof value === 'number' ? Math.round(value * 1e7) / 1e7 : value);
 
-const radialSignature = radial => radial && typeof radial === 'object'
-  ? JSON.stringify(radial, (_, value) => typeof value === 'number' ? Math.round(value * 1e6) / 1e6 : value)
-  : 'null';
+const radialSignature = radial => radial && typeof radial === 'object' ? JSON.stringify(radial) : 'null';
 
 // Same-origin, explicitly known window peers only. Never accept arbitrary URLs
 // or messages from other tabs/sites. Files/handles stay in the browser.
@@ -43,9 +41,13 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
       } else if (message.type === 'camera' && validCameraPose(message.pose) && ready() && !applying && !applyingView) {
         applyCamera(message.pose);
         lastCamera = cameraSignature(captureCamera()); // suppress echo to peer
-      } else if (message.type === 'radial' && message.radial && typeof message.radial === 'object' && ready() && !applying && !applyingView) {
-        applyRadial(message.radial);
-        lastRadial = radialSignature(captureRadial()); // suppress echo to peer
+      } else if (message.type === 'radial' && message.radial && typeof message.radial === 'object') {
+        if (ready() && !applying && !applyingView && !pending.has('frame') && !pending.has('radial')) {
+          applyRadial(message.radial);
+          lastRadial = radialSignature(captureRadial()); // suppress echo to peer
+        } else {
+          pending.set('radial', message.radial);
+        }
       } else if (message.type === 'request-camera' && ready()) {
         send(window.parent, 'camera', {pose:captureCamera()});
       } else if (message.type === 'request-frame' && ready()) {
@@ -69,6 +71,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
         if (typeof message.code !== 'string' || message.code.length > 2_000_000) throw new Error('Invalid comparison view code.');
         // The workspace journal owns the view transaction and its undo/rollback.
         // Keep link events out, without blocking that journal's readiness check.
+        pending.delete('radial');
         applyingView = true;
         try {
           await applyView(message.code);
@@ -102,6 +105,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
         const [kind,value] = pending.entries().next().value; pending.delete(kind); applying = true;
         try {
           if (kind === 'frame') { await applyFrame(value); lastFrame = captureFrame(); }
+          else if (kind === 'radial') { await applyRadial(value); lastRadial = radialSignature(captureRadial()); }
           else { await applyColours(value); lastColours = colourCandidate = JSON.stringify(captureColours()); }
           lastCamera = cameraSignature(captureCamera());
         } catch(error) { onError(error.message); send(window.parent,'error',{message:error.message}); }

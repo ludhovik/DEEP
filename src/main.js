@@ -1467,6 +1467,13 @@ function applyCameraViewFromParams() {
   if (typeof requestRender === "function") requestRender();
 }
 
+function applyCameraFovFromParams() {
+  camera.fov = clamp(Number(params.cameraFovDeg), 5.0, 120.0);
+  updateCameraClipping();
+  camera.updateProjectionMatrix();
+  if (typeof requestRender === "function") requestRender();
+}
+
 function formatNumber(x) {
   if (!Number.isFinite(x)) return "NaN";
   const ax = Math.abs(x);
@@ -6672,14 +6679,14 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
     const rOuter = Number(ref.meta.r_outer) || 1;
     const scope = request.scope;
     const cacheKey = JSON.stringify([
-      "VEC", ref.basePath, vecSpec.kind, vecSpec.rawComponents,
+      "VEC", ref.source, ref.basePath, vecSpec.kind, vecSpec.rawComponents,
       vecSpec.rawComponents.map(n => ref.meta.field_domains?.[n] || null),
       ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
       scope, scope === "surface" ? roundedCacheNumber(reqRadiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)],
       reqLmax, settings.magneticVolumeDomain,
     ]);
     const cached = spectrumCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) return { ...cached, label: vecSpec.label };
 
     const [vrVol, vtVol, vpVol] = await Promise.all(
       vecSpec.components.map(comp => loadDisplayField(comp, context, { requireCurrentContext: false })),
@@ -6791,18 +6798,17 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
   const surfaceInfo = isPhi ? null : ref.meta.surface_fields?.[ref.rawName];
   const rOuter = Number(ref.meta.r_outer) || 1;
   const scope = surfaceInfo ? "surface" : request.scope;
+  const fieldLabel = getDisplayFieldLabel(fieldName, settings);
 
   const cacheKey = JSON.stringify([
-    ref.basePath, ref.rawName, phiCalc, surfaceInfo || null,
+    ref.source, ref.basePath, ref.rawName, phiCalc, surfaceInfo || null,
     ref.meta.field_domains?.[ref.rawName] || null,
     ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
     scope, surfaceInfo ? "stored" : (scope === "surface" ? roundedCacheNumber(reqRadiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)]),
     reqLmax, settings.magneticVolumeDomain,
   ]);
   const cached = spectrumCache.get(cacheKey);
-  if (cached) return cached;
-
-  const fieldLabel = getDisplayFieldLabel(fieldName, settings);
+  if (cached) return { ...cached, label: fieldLabel };
   let result, scopeLabel;
   if (surfaceInfo) {
     const values = await loadFloat32ForBase(ref.basePath, surfaceInfo.file, ref.meta.ntheta * ref.meta.nphi);
@@ -7193,7 +7199,7 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
     const ref = resolveFieldSource(vecSpec.components[0], settings);
     const rOuter = Number(ref.meta.r_outer) || 1;
     const cacheKey = JSON.stringify([
-      "RAD-VEC", ref.basePath, vecSpec.kind, vecSpec.rawComponents,
+      "RAD-VEC", ref.source, ref.basePath, vecSpec.kind, vecSpec.rawComponents,
       vecSpec.rawComponents.map(n => ref.meta.field_domains?.[n] || null),
       ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
       ref.meta.r_icb ?? ref.meta.r_fluid_inner ?? null,
@@ -7202,7 +7208,17 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
       settings.magneticVolumeDomain,
     ]);
     const cached = radialCache.get(cacheKey);
-    if (cached) return { ...cached, slotIndex: slotReq.slotIndex, color: slotReq.color };
+    if (cached) {
+      return {
+        ...cached,
+        label: vecSpec.label,
+        source: ref.source,
+        meta: ref.meta,
+        primaryMeta: ref.primaryMeta || metadata,
+        slotIndex: slotReq.slotIndex,
+        color: slotReq.color,
+      };
+    }
 
     const [vrVol, vtVol, vpVol] = await Promise.all(
       vecSpec.components.map(comp => loadDisplayField(comp, context, { requireCurrentContext: false })),
@@ -7263,28 +7279,33 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
       });
     }
     const displayUnit = slotReq.mode === "spherical-rms" ? rawUnit : formatSquaredUnit(rawUnit);
-    const baseEntry = {
+    const cachedNumeric = {
       result,
-      label: vecSpec.label,
       unit: rawUnit,
       displayUnit,
-      source: ref.source,
-      meta: ref.meta,
-      primaryMeta: ref.primaryMeta || metadata,
     };
     if (radialCache.size >= 24) {
       const oldest = radialCache.keys().next().value;
       radialCache.delete(oldest);
     }
-    radialCache.set(cacheKey, baseEntry);
-    return { ...baseEntry, slotIndex: slotReq.slotIndex, color: slotReq.color };
+    radialCache.set(cacheKey, cachedNumeric);
+    return {
+      ...cachedNumeric,
+      label: vecSpec.label,
+      source: ref.source,
+      meta: ref.meta,
+      primaryMeta: ref.primaryMeta || metadata,
+      slotIndex: slotReq.slotIndex,
+      color: slotReq.color,
+    };
   }
 
   const ref = resolveFieldSource(slotReq.field, settings);
   const phiCalc = phiCalculation(slotReq.field, settings);
   const rOuter = Number(ref.meta.r_outer) || 1;
+  const fieldLabel = getDisplayFieldLabel(slotReq.field, settings);
   const cacheKey = JSON.stringify([
-    "RAD-SCALAR", ref.basePath, ref.rawName, phiCalc,
+    "RAD-SCALAR", ref.source, ref.basePath, ref.rawName, phiCalc,
     ref.meta.field_domains?.[ref.rawName] || null,
     ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
     ref.meta.r_icb ?? ref.meta.r_fluid_inner ?? null,
@@ -7293,9 +7314,18 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
     settings.magneticVolumeDomain,
   ]);
   const cached = radialCache.get(cacheKey);
-  if (cached) return { ...cached, slotIndex: slotReq.slotIndex, color: slotReq.color };
+  if (cached) {
+    return {
+      ...cached,
+      label: fieldLabel,
+      source: ref.source,
+      meta: ref.meta,
+      primaryMeta: ref.primaryMeta || metadata,
+      slotIndex: slotReq.slotIndex,
+      color: slotReq.color,
+    };
+  }
 
-  const fieldLabel = getDisplayFieldLabel(slotReq.field, settings);
   const volume = await loadDisplayField(slotReq.field, context, { requireCurrentContext: false });
   const domain = fieldRadialDomain(
     ref.meta,
@@ -7337,21 +7367,25 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
   const unitText = typeof resolveFieldUnit === "function"
     ? withCapturedRenderContext(context, () => resolveFieldUnit(fieldLabel, slotReq.field))
     : "";
-  const baseEntry = {
+  const cachedNumeric = {
     result,
-    label: fieldLabel,
     unit: unitText,
     displayUnit: unitText,
-    source: ref.source,
-    meta: ref.meta,
-    primaryMeta: ref.primaryMeta || metadata,
   };
   if (radialCache.size >= 24) {
     const oldest = radialCache.keys().next().value;
     radialCache.delete(oldest);
   }
-  radialCache.set(cacheKey, baseEntry);
-  return { ...baseEntry, slotIndex: slotReq.slotIndex, color: slotReq.color };
+  radialCache.set(cacheKey, cachedNumeric);
+  return {
+    ...cachedNumeric,
+    label: fieldLabel,
+    source: ref.source,
+    meta: ref.meta,
+    primaryMeta: ref.primaryMeta || metadata,
+    slotIndex: slotReq.slotIndex,
+    color: slotReq.color,
+  };
 }
 
 function disposeRadialGuideRays() {
@@ -7858,8 +7892,8 @@ function buildRadialControls(gui) {
     if (!radialState.autoX) {
       const bounds = radialOverlay.getLastAutoBounds?.();
       if (bounds && Number.isFinite(bounds.xMin) && Number.isFinite(bounds.xMax) && bounds.xMax > bounds.xMin) {
-        radialState.xMin = Number(bounds.xMin.toPrecision(4));
-        radialState.xMax = Number(bounds.xMax.toPrecision(4));
+        radialState.xMin = bounds.xMin;
+        radialState.xMax = bounds.xMax;
       }
     }
     syncAxisControls();
@@ -7875,8 +7909,8 @@ function buildRadialControls(gui) {
     if (!radialState.autoY) {
       const bounds = radialOverlay.getLastAutoBounds?.();
       if (bounds && Number.isFinite(bounds.yMin) && Number.isFinite(bounds.yMax) && bounds.yMax > bounds.yMin) {
-        radialState.yMin = Number(bounds.yMin.toPrecision(4));
-        radialState.yMax = Number(bounds.yMax.toPrecision(4));
+        radialState.yMin = bounds.yMin;
+        radialState.yMax = bounds.yMax;
       }
     }
     syncAxisControls();
@@ -9876,7 +9910,7 @@ function buildPointOfViewGui() {
   cameraParamControllers.push(povGui.add(params, "cameraTargetX", -2.0, 2.0, 0.01).name("Target x / r_o").onChange(applyCameraViewFromParams));
   cameraParamControllers.push(povGui.add(params, "cameraTargetY", -2.0, 2.0, 0.01).name("Target y / r_o").onChange(applyCameraViewFromParams));
   cameraParamControllers.push(povGui.add(params, "cameraTargetZ", -2.0, 2.0, 0.01).name("Target z / r_o").onChange(applyCameraViewFromParams));
-  cameraParamControllers.push(povGui.add(params, "cameraFovDeg", 10, 90, 1).name("FOV").onChange(applyCameraViewFromParams));
+  cameraParamControllers.push(povGui.add(params, "cameraFovDeg", 10, 90, 1).name("FOV").onChange(applyCameraFovFromParams));
   povGui.add(params, "captureCameraView").name("Use current mouse view");
   povGui.add(params, "applyCameraView").name("Apply view");
 

@@ -62,13 +62,18 @@ function formatPowerTick(exp) {
 function niceLinearTicks(min, max, count = 5) {
   if (!(max > min)) return [min];
   const rawStep = (max - min) / Math.max(1, count);
+  if (!(rawStep > 0) || !Number.isFinite(rawStep)) return [min, max];
   const mag = 10 ** Math.floor(Math.log10(rawStep));
   const norm = rawStep / mag;
   const mult = norm <= 1.5 ? 1 : norm <= 3 ? 2 : norm <= 7 ? 5 : 10;
   const step = mult * mag;
+  if (!(step > 0) || !Number.isFinite(step)) return [min, max];
   const start = Math.ceil(min / step - 1e-9) * step;
   const ticks = [];
-  for (let v = start; v <= max + step * 1e-6; v += step) {
+  for (let k = 0; k < 64; k++) {
+    const v = start + k * step;
+    if (v > max + step * 1e-6) break;
+    if (ticks.length > 0 && v <= ticks[ticks.length - 1]) break;
     ticks.push(Math.abs(v) < step * 1e-9 ? 0 : v);
   }
   return ticks.length ? ticks : [min, max];
@@ -384,8 +389,9 @@ export function paintRadialCanvas(canvas, payload) {
       drawMessageCanvas(ctx, width, height, "No finite profile values to plot.", true);
       return null;
     }
-    if (Math.abs(maxV - minV) <= 1e-15 * Math.max(1, Math.abs(maxV))) {
-      const span = Math.abs(maxV) > 0 ? 0.15 * Math.abs(maxV) : 1;
+    const scaleMag = Math.max(Math.abs(minV), Math.abs(maxV));
+    if (scaleMag === 0 || Math.abs(maxV - minV) <= 1e-15 * scaleMag) {
+      const span = scaleMag > 0 ? 0.15 * scaleMag : 1;
       autoVLo = minV - span;
       autoVHi = maxV + span;
     } else {
@@ -454,14 +460,16 @@ export function paintRadialCanvas(canvas, payload) {
   const plotW = Math.max(80, width - pad.left - pad.right);
   const plotH = Math.max(80, height - pad.top - pad.bottom);
 
+  const rSpan = rHi - rLo;
+  const vSpan = vHi - vLo;
   const mapR = r => {
-    const f = (r - rLo) / Math.max(1e-12, rHi - rLo);
+    const f = rSpan > 0 ? (r - rLo) / rSpan : 0.5;
     return orientation === "r-x"
       ? pad.left + f * plotW
       : pad.top + (1 - f) * plotH;
   };
   const mapV = v => {
-    const f = (v - vLo) / Math.max(1e-12, vHi - vLo);
+    const f = vSpan > 0 ? (v - vLo) / vSpan : 0.5;
     return orientation === "r-x"
       ? pad.top + (1 - f) * plotH
       : pad.left + f * plotW;
@@ -509,11 +517,15 @@ export function paintRadialCanvas(canvas, payload) {
   } else {
     vTicks = niceLinearTicks(vLo, vHi, orientation === "r-x" ? 5 : 5);
   }
+  const vScaleMag = Math.max(Math.abs(vLo), Math.abs(vHi));
+  const linearVDigits = (scale !== "log-abs" && vSpan > 0 && vScaleMag > 0)
+    ? Math.max(3, Math.min(10, Math.ceil(Math.log10(vScaleMag / vSpan)) + 2))
+    : 3;
   const formatVTick = t => {
     if (scale === "log-abs") {
       return Math.abs(t - Math.round(t)) < 1e-6 ? formatPowerTick(Math.round(t)) : formatSci(10 ** t, 2);
     }
-    return formatSci(t, 3);
+    return formatSci(t, linearVDigits);
   };
 
   ctx.strokeStyle = "#e2e8f0";
@@ -648,7 +660,9 @@ export function paintRadialCanvas(canvas, payload) {
   ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
   // Axis tick labels
-  const rDecimals = singleGlobalShell || (rHi - rLo) < 0.08 ? 3 : 2;
+  const rDecimals = singleGlobalShell
+    ? 3
+    : (rSpan >= 0.08 ? 2 : Math.min(7, Math.max(3, rSpan > 0 ? Math.ceil(-Math.log10(rSpan)) + 2 : 3)));
   ctx.fillStyle = "#334155";
   ctx.font = "10.5px system-ui, sans-serif";
   if (orientation === "r-x") {
@@ -889,8 +903,8 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
     const maxLeft = Math.max(1, vw - w - 8);
     const maxTop = Math.max(1, vh - Math.max(40, h) - 8);
     layoutState.panelCustomPos = true;
-    layoutState.panelX = Math.round(clamp((leftPx - 4) / maxLeft, 0, 1) * 10000) / 10000;
-    layoutState.panelY = Math.round(clamp((topPx - 4) / maxTop, 0, 1) * 10000) / 10000;
+    layoutState.panelX = Math.round(clamp((leftPx - 4) / maxLeft, 0, 1) * 1e6) / 1e6;
+    layoutState.panelY = Math.round(clamp((topPx - 4) / maxTop, 0, 1) * 1e6) / 1e6;
   }
 
   function applyPositionToDom() {
@@ -1101,12 +1115,20 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
   });
 
   collapseBtn.addEventListener("click", () => {
+    const parsedLeft = parseFloat(panel.style.left);
+    const parsedTop = parseFloat(panel.style.top);
+    const rect = panel.getBoundingClientRect();
+    const curLeft = Number.isFinite(parsedLeft) ? parsedLeft : rect.left;
+    const curTop = Number.isFinite(parsedTop) ? parsedTop : rect.top;
     collapsed = !collapsed;
     layoutState.panelCollapsed = collapsed;
     body.hidden = collapsed;
     resizeHandle.hidden = collapsed;
     collapseBtn.textContent = collapsed ? "+" : "−";
     if (!collapsed) render();
+    if (layoutState.panelCustomPos) {
+      recordDomPosition(curLeft, curTop, panel.offsetWidth, panel.offsetHeight);
+    }
     emitLayout();
   });
 

@@ -240,9 +240,9 @@ test('open/close commands target independent surface-sector masks', () => {
     assert.equal(closed[`${slot}Sector${h}${i}`], true);
 });
 
-test('command history drops inherited cameraPose only when a command updates camera parameters', async () => {
-  const pose = { position: [2, 1, 3], target: [0, 0, 0], up: [0.6, 0.8, 0], fov: 45 };
-  let state = { params: { showCMB: true, cameraAzimuthDeg: 20 }, cameraPose: structuredClone(pose) };
+test('command history preserves rolled cameraPose on FOV-only commands and drops it on orientation changes', async () => {
+  const pose = { position: [0, -3, 0], target: [0, 0, 0], up: [1, 0, 0], fov: 45 };
+  let state = { params: { showCMB: true, cameraFovDeg: 45, cameraAzimuthDeg: 20 }, cameraPose: structuredClone(pose) };
   const h = createCommandHistory({
     capture: () => structuredClone(state),
     identity: () => 1,
@@ -251,9 +251,14 @@ test('command history drops inherited cameraPose only when a command updates cam
   });
   await h.run({ action: 'apply', patch: { showCMB: false } });
   assert.deepEqual(state.cameraPose, pose, 'non-camera command keeps exact cameraPose');
-  await h.run({ action: 'apply', patch: { cameraAzimuthDeg: 90 } });
-  assert.equal(state.cameraPose, undefined, 'camera parameter command clears stale cameraPose');
-  assert.equal(state.params.cameraAzimuthDeg, 90);
+  await h.run({ action: 'apply', patch: { cameraFovDeg: 55 } });
+  assert.deepEqual(state.cameraPose, { ...pose, fov: 55 }, 'FOV-only command updates fov and preserves rolled up vector');
+  assert.equal(state.params.cameraFovDeg, 55);
   await h.run({ action: 'undo' });
   assert.deepEqual(state.cameraPose, pose, 'undo restores previous exact cameraPose');
+  await h.run({ action: 'apply', patch: { cameraAzimuthDeg: 90 } });
+  assert.equal(state.cameraPose, undefined, 'orientation camera command clears stale cameraPose');
+  assert.equal(state.params.cameraAzimuthDeg, 90);
+  await h.run({ action: 'undo' });
+  assert.deepEqual(state.cameraPose, pose, 'undo restores previous exact cameraPose after orientation change');
 });

@@ -729,3 +729,147 @@ test("spectrum and radial overlays capture and restore position, size, and colla
     await win.close();
   }
 });
+
+test("b05120e audit finding 1: manual bounds preserve weak-amplitude (1e-14) and narrow-offset ([1, 1.0002]) radial profiles in both orientations", () => {
+  const { metadata, coords } = buildGrid("uniform-closed", 3, 5, 8, 0.35, 1.0);
+  const { nr, ntheta, nphi } = metadata;
+
+  // 1) Weak-amplitude float32 profile: 0 -> 5e-15 -> 1e-14
+  const weakField = new Float32Array(nr * ntheta * nphi);
+  const weakVals = [0, 5e-15, 1e-14];
+  for (let ir = 0; ir < nr; ir++) {
+    weakField.fill(weakVals[ir], ir * ntheta * nphi, (ir + 1) * ntheta * nphi);
+  }
+  const weakProf = computeRadialProfile({ field: weakField, metadata, coords, mode: "point", thetaDeg: 90, phiDeg: 0 });
+  const weakEntry = { slotIndex: 0, color: "#2563eb", label: "weak", displayUnit: "", result: weakProf };
+
+  // In r-x: height=320, 1 legend row => pad.top=30, pad.bottom=40 => plotH = 250 px
+  const cWeakRx = makeRecordingCanvas();
+  let weakAutoBounds = null;
+  paintRadialCanvas(cWeakRx, {
+    entries: [weakEntry], orientation: "r-x", scale: "linear", width: 540, height: 320,
+    autoX: true, autoY: false, yMin: 0, yMax: 1e-14,
+    onAutoBounds: b => { weakAutoBounds = b; },
+  });
+  assert.ok(weakAutoBounds.yMin === 0 && weakAutoBounds.yMax > 1e-14 && weakAutoBounds.yMax < 1.2e-14,
+    `weak auto bounds should not treat [0, 1e-14] as constant (got ${JSON.stringify(weakAutoBounds)})`);
+  // Collect curve vertex positions (moveTo followed by 2 lineTos for 3 radial shells)
+  const curveSegmentsRx = [];
+  for (let i = 0; i < cWeakRx.ops.length - 2; i++) {
+    if (Array.isArray(cWeakRx.ops[i]) && cWeakRx.ops[i][0] === "moveTo"
+      && Array.isArray(cWeakRx.ops[i + 1]) && cWeakRx.ops[i + 1][0] === "lineTo"
+      && Array.isArray(cWeakRx.ops[i + 2]) && cWeakRx.ops[i + 2][0] === "lineTo") {
+      curveSegmentsRx.push([cWeakRx.ops[i], cWeakRx.ops[i + 1], cWeakRx.ops[i + 2]]);
+    }
+  }
+  assert.equal(curveSegmentsRx.length, 1);
+  const dyRx = Math.abs(curveSegmentsRx[0][2][2] - curveSegmentsRx[0][0][2]);
+  assert.ok(Math.abs(dyRx - 250) < 1e-3, `r-x weak endpoints should span full 250 px plotH, got ${dyRx} px`);
+
+  // In r-y: width=540, pad.left=64, pad.right=18 => plotW = 458 px
+  const cWeakRy = makeRecordingCanvas();
+  paintRadialCanvas(cWeakRy, {
+    entries: [weakEntry], orientation: "r-y", scale: "linear", width: 540, height: 320,
+    autoX: false, xMin: 0, xMax: 1e-14, autoY: true,
+  });
+  const curveSegmentsRy = [];
+  for (let i = 0; i < cWeakRy.ops.length - 2; i++) {
+    if (Array.isArray(cWeakRy.ops[i]) && cWeakRy.ops[i][0] === "moveTo"
+      && Array.isArray(cWeakRy.ops[i + 1]) && cWeakRy.ops[i + 1][0] === "lineTo"
+      && Array.isArray(cWeakRy.ops[i + 2]) && cWeakRy.ops[i + 2][0] === "lineTo") {
+      curveSegmentsRy.push([cWeakRy.ops[i], cWeakRy.ops[i + 1], cWeakRy.ops[i + 2]]);
+    }
+  }
+  assert.equal(curveSegmentsRy.length, 1);
+  const dxRy = Math.abs(curveSegmentsRy[0][2][1] - curveSegmentsRy[0][0][1]);
+  assert.ok(Math.abs(dxRy - 458) < 1e-3, `r-y weak endpoints should span full 458 px plotW, got ${dxRy} px`);
+
+  // 2) Narrow-offset float32 profile: [1, 1.0001, 1.0002]
+  const narrowField = new Float32Array(nr * ntheta * nphi);
+  const narrowVals = [1, 1.0001, 1.0002];
+  for (let ir = 0; ir < nr; ir++) {
+    narrowField.fill(narrowVals[ir], ir * ntheta * nphi, (ir + 1) * ntheta * nphi);
+  }
+  const narrowProf = computeRadialProfile({ field: narrowField, metadata, coords, mode: "point", thetaDeg: 90, phiDeg: 0 });
+  const narrowEntry = { slotIndex: 0, color: "#2563eb", label: "narrow", displayUnit: "", result: narrowProf };
+
+  for (const orientation of ["r-x", "r-y"]) {
+    let autoBounds = null;
+    const cAuto = makeRecordingCanvas();
+    paintRadialCanvas(cAuto, {
+      entries: [narrowEntry], orientation, scale: "linear", width: 540, height: 320,
+      onAutoBounds: b => { autoBounds = b; },
+    });
+    assert.ok(autoBounds.xMax > autoBounds.xMin && autoBounds.yMax > autoBounds.yMin);
+
+    const cManual = makeRecordingCanvas();
+    paintRadialCanvas(cManual, {
+      entries: [narrowEntry], orientation, scale: "linear", width: 540, height: 320,
+      autoX: false, xMin: autoBounds.xMin, xMax: autoBounds.xMax,
+      autoY: false, yMin: autoBounds.yMin, yMax: autoBounds.yMax,
+    });
+    assert.ok(!cManual.texts.some(t => /Manual .* axis bounds/i.test(t.text)), `${orientation} narrow manual bounds must render plot`);
+    const vTickLabels = cManual.texts.map(t => t.text).filter(s => /^1(?:\.000[0-9]+)?$/.test(s));
+    assert.ok(new Set(vTickLabels).size >= 3, `${orientation} narrow ticks should be distinct, got ${JSON.stringify(vTickLabels)}`);
+  }
+});
+
+test("b05120e audit finding 4: collapsing a custom-positioned analyzer preserves its header position across save and restore", async () => {
+  const win = new Window({ width: 1200, height: 800 });
+  try {
+    const doc = win.document;
+    const attachDynamicHeight = (panel, body) => {
+      Object.defineProperty(panel, "offsetWidth", { configurable: true, get: () => 540 });
+      Object.defineProperty(panel, "offsetHeight", { configurable: true, get: () => (body.hidden ? 36 : 400) });
+    };
+
+    for (const kind of ["spectrum", "radial"]) {
+      const make = () => {
+        const overlay = kind === "spectrum"
+          ? createSpectrumOverlay({ document: doc })
+          : createRadialOverlay({ document: doc });
+        const panels = doc.querySelectorAll(kind === "spectrum" ? ".spectrum-panel" : ".radial-panel");
+        const panel = panels[panels.length - 1];
+        const body = panel.querySelector(kind === "spectrum" ? ".spectrum-panel-body" : ".radial-panel-body");
+        const collapseBtn = [...panel.querySelectorAll("button")].find(btn => btn.title === "Collapse / expand");
+        attachDynamicHeight(panel, body);
+        return { overlay, panel, collapseBtn };
+      };
+
+      // Open panel placed at custom y = 298 px on 1200x800 (4 + 0.75 * (800 - 400 - 8) = 298)
+      const first = make();
+      first.overlay.setVisible(true);
+      first.overlay.setLayout({
+        panelCustomPos: true, panelX: 0.5, panelY: 0.75,
+        panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false,
+      });
+      assert.equal(parseInt(first.panel.style.top, 10), 298);
+
+      // Collapse while header stays visually at 298 px, then save & restore on same viewport
+      first.collapseBtn.click();
+      const savedCollapsed = first.overlay.getLayout();
+      assert.equal(savedCollapsed.panelCollapsed, true);
+
+      const second = make();
+      second.overlay.setLayout(savedCollapsed);
+      second.overlay.setVisible(true);
+      assert.equal(parseInt(second.panel.style.top, 10), 298, `${kind} collapsed restore must keep header at y=298 px`);
+
+      // Expand the restored panel, save & restore open on same viewport -> header stays at 298 px
+      second.collapseBtn.click();
+      const savedExpanded = second.overlay.getLayout();
+      assert.equal(savedExpanded.panelCollapsed, false);
+
+      const third = make();
+      third.overlay.setLayout(savedExpanded);
+      third.overlay.setVisible(true);
+      assert.equal(parseInt(third.panel.style.top, 10), 298, `${kind} re-expanded restore must keep header at y=298 px`);
+
+      first.overlay.dispose();
+      second.overlay.dispose();
+      third.overlay.dispose();
+    }
+  } finally {
+    await win.close();
+  }
+});
