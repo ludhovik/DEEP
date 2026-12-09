@@ -30,6 +30,24 @@ test("core-only worker geometry stays inside ICB and domain without cells return
   const empty=buildSphericalIsosurface({metadata,coords,field,isoValue:.3,requestedResolution:36,domain:{start:3,end:2,empty:true}});
   assert.equal(empty.attributes.position,undefined);
   mesh.dispose();empty.dispose();
+
+  // Float32-rounded outer boundary-only domain (1.3 -> 1.2999999523162842) must match ONLY the last shell,
+  // never broaden to index 0; truly out-of-range domain must return 0 shells (hasShells=false).
+  const f32Meta={nr:5,ntheta:4,nphi:8,r_inner:.45,r_outer:1.3};
+  const f32Coords={r:Float32Array.from([.45,.65,.85,1.05,1.3]),theta:[.1,1,2,3],phi:coords.phi};
+  const bnd=fieldRadialDomain(f32Meta,f32Coords,{r_min:1.3,r_max:1.3});
+  assert.equal(bnd.start,4);
+  assert.equal(bnd.end,4);
+  assert.equal(bnd.shellCount,1);
+  assert.equal(bnd.hasShells,true);
+  assert.equal(bnd.empty,true);
+  assert.equal(bnd.rMin,f32Coords.r[4]);
+  assert.equal(bnd.rMax,f32Coords.r[4]);
+  const miss=fieldRadialDomain(f32Meta,f32Coords,{r_min:1.5,r_max:2.0});
+  assert.equal(miss.shellCount,0);
+  assert.equal(miss.hasShells,false);
+  assert.equal(miss.empty,true);
+  assert.ok(Number.isNaN(miss.rMin)&&Number.isNaN(miss.rMax));
 });
 
 test("legend labels use text nodes and omit hidden, empty and transparent surfaces", () => {

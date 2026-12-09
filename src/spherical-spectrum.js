@@ -363,6 +363,78 @@ export function createRealFftPlan(n) {
   };
 }
 
+// Partial-pivoted Gaussian elimination solving A * X = B for n x n matrix A and n x m RHS B.
+// Returns X (n x m Float64Array) or null if A is numerically singular.
+function solveLinearSystem(A, B, n, m) {
+  const mat = new Float64Array(A);
+  const rhs = new Float64Array(B);
+  let maxAbs = 0;
+  for (let i = 0; i < n * n; i++) {
+    const v = Math.abs(mat[i]);
+    if (v > maxAbs) maxAbs = v;
+  }
+  const eps = 1e-12 * Math.max(1, maxAbs);
+
+  for (let col = 0; col < n; col++) {
+    let pivRow = col;
+    let pivAbs = Math.abs(mat[col * n + col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(mat[r * n + col]);
+      if (v > pivAbs) { pivAbs = v; pivRow = r; }
+    }
+    if (!(pivAbs > eps)) return null;
+    if (pivRow !== col) {
+      for (let j = col; j < n; j++) {
+        const tmp = mat[col * n + j];
+        mat[col * n + j] = mat[pivRow * n + j];
+        mat[pivRow * n + j] = tmp;
+      }
+      for (let j = 0; j < m; j++) {
+        const tmp = rhs[col * m + j];
+        rhs[col * m + j] = rhs[pivRow * m + j];
+        rhs[pivRow * m + j] = tmp;
+      }
+    }
+    const invPiv = 1 / mat[col * n + col];
+    const pivOff = col * n;
+    const rhsPivOff = col * m;
+    for (let r = col + 1; r < n; r++) {
+      const factor = mat[r * n + col] * invPiv;
+      if (factor === 0) continue;
+      const rOff = r * n;
+      for (let j = col + 1; j < n; j++) mat[rOff + j] -= factor * mat[pivOff + j];
+      const rhsROff = r * m;
+      for (let j = 0; j < m; j++) rhs[rhsROff + j] -= factor * rhs[rhsPivOff + j];
+    }
+  }
+
+  for (let r = n - 1; r >= 0; r--) {
+    const invDiag = 1 / mat[r * n + r];
+    const rOff = r * n;
+    const rhsROff = r * m;
+    for (let j = 0; j < m; j++) {
+      let sum = rhs[rhsROff + j];
+      for (let c = r + 1; c < n; c++) sum -= mat[rOff + c] * rhs[c * m + j];
+      rhs[rhsROff + j] = sum * invDiag;
+    }
+  }
+  return rhs;
+}
+
+function maxMatrixAmplification(C, rows, cols) {
+  let maxNorm2 = 0;
+  for (let i = 0; i < rows; i++) {
+    let norm2 = 0;
+    const off = i * cols;
+    for (let k = 0; k < cols; k++) {
+      const v = C[off + k];
+      norm2 += v * v;
+    }
+    if (norm2 > maxNorm2) maxNorm2 = norm2;
+  }
+  return Math.sqrt(cols * maxNorm2);
+}
+
 function createAzimuthalPlan(phi, nphi) {
   const weights = longitudeWeights(phi, nphi);
   let uniform = true;
@@ -385,47 +457,118 @@ function createAzimuthalPlan(phi, nphi) {
       transform: fft.transform,
     };
   }
-  // Exact piecewise-linear periodic Fourier integration for nonuniform longitude grids
-  // (still marked approximate because nonuniform nodes are not discretely orthogonal,
-  // but constant fields integrate with zero leakage into m > 0).
+
+  // Nonuniform trigonometric harmonic fit:
+  // On well-conditioned grids, exact trigonometric collocation (A * c = f in shifted angle psi = phi - phi_0)
+  // reproduces EVERY resolvable Fourier mode 0 <= m <= floor((nphi-1)/2) (and Nyquist for even nphi) to
+  // machine precision and matches the uniform DFT continuously across the uniformity tolerance.
+  // On severely clustered/ill-conditioned grids, it steps down to conditioned weighted least squares.
   const phiArr = Float64Array.from(phi, Number);
-  const gaps = new Float64Array(nphi);
-  for (let k = 0; k < nphi; k++) {
-    gaps[k] = k + 1 < nphi ? phiArr[k + 1] - phiArr[k] : phiArr[0] + TAU - phiArr[k];
-  }
+  const phi0 = phiArr[0];
+  const psi = new Float64Array(nphi);
+  for (let k = 0; k < nphi; k++) psi[k] = phiArr[k] - phi0;
+
   const maxM = Math.floor(nphi / 2);
+  const pairMmax = Math.floor((nphi - 1) / 2);
+  const hasNyquist = nphi % 2 === 0;
+  const MAX_AMP = 50;
+
+  const buildBasis = (mPair, includeNyquist) => {
+    const ncols = 1 + 2 * mPair + (includeNyquist ? 1 : 0);
+    const A = new Float64Array(nphi * ncols);
+    for (let k = 0; k < nphi; k++) {
+      const off = k * ncols;
+      A[off] = 1;
+      for (let m = 1; m <= mPair; m++) {
+        const ang = m * psi[k];
+        A[off + 2 * m - 1] = 2 * Math.cos(ang);
+        A[off + 2 * m] = -2 * Math.sin(ang);
+      }
+      if (includeNyquist) A[off + ncols - 1] = Math.cos(maxM * psi[k]);
+    }
+    return { A, ncols };
+  };
+
+  let coeffsMat = null;
+  let fitPairM = 0;
+  let fitNyquist = false;
+
+  // 1. Try exact square trigonometric collocation (fast O(nphi^3) once per spectrum for nphi <= 512).
+  if (nphi <= 512) {
+    const { A } = buildBasis(pairMmax, hasNyquist);
+    const I = new Float64Array(nphi * nphi);
+    for (let i = 0; i < nphi; i++) I[i * nphi + i] = 1;
+    const inv = solveLinearSystem(A, I, nphi, nphi);
+    if (inv && maxMatrixAmplification(inv, nphi, nphi) <= MAX_AMP) {
+      coeffsMat = inv;
+      fitPairM = pairMmax;
+      fitNyquist = hasNyquist;
+    }
+  }
+
+  // 2. Fallback for ill-conditioned / very large nonuniform grids: weighted least squares
+  // (A^T W A) c = A^T W f stepping down the fitted harmonic band until well-conditioned.
+  if (!coeffsMat) {
+    let mTry = Math.min(pairMmax, 128);
+    while (mTry >= 1) {
+      const { A, ncols } = buildBasis(mTry, false);
+      const G = new Float64Array(ncols * ncols);
+      const R = new Float64Array(ncols * nphi);
+      for (let k = 0; k < nphi; k++) {
+        const wk = weights[k];
+        const aOff = k * ncols;
+        for (let i = 0; i < ncols; i++) {
+          const wAi = wk * A[aOff + i];
+          R[i * nphi + k] = wAi;
+          const gOff = i * ncols;
+          for (let j = i; j < ncols; j++) {
+            G[gOff + j] += wAi * A[aOff + j];
+          }
+        }
+      }
+      for (let i = 0; i < ncols; i++) {
+        for (let j = 0; j < i; j++) G[i * ncols + j] = G[j * ncols + i];
+      }
+      const sol = solveLinearSystem(G, R, ncols, nphi);
+      if (sol && maxMatrixAmplification(sol, ncols, nphi) <= MAX_AMP) {
+        coeffsMat = sol;
+        fitPairM = mTry;
+        fitNyquist = false;
+        break;
+      }
+      mTry = mTry > 1 ? Math.floor(mTry * 0.7) : 0;
+    }
+  }
+
   const wRe = new Float64Array((maxM + 1) * nphi);
   const wIm = new Float64Array((maxM + 1) * nphi);
-  for (let k = 0; k < nphi; k++) wRe[k] = weights[k];
-  const cosBuf = new Float64Array(nphi);
-  const sinBuf = new Float64Array(nphi);
-  for (let m = 1; m <= maxM; m++) {
-    for (let k = 0; k < nphi; k++) {
-      const ang = m * phiArr[k];
-      cosBuf[k] = Math.cos(ang);
-      sinBuf[k] = -Math.sin(ang);
+  if (coeffsMat) {
+    for (let k = 0; k < nphi; k++) wRe[k] = coeffsMat[k];
+    for (let m = 1; m <= fitPairM; m++) {
+      const dstOff = m * nphi;
+      const reOff = (2 * m - 1) * nphi;
+      const imOff = (2 * m) * nphi;
+      for (let k = 0; k < nphi; k++) {
+        wRe[dstOff + k] = coeffsMat[reOff + k];
+        wIm[dstOff + k] = coeffsMat[imOff + k];
+      }
     }
-    const scale = 1 / (TAU * m * m);
-    const rowOff = m * nphi;
-    for (let k = 0; k < nphi; k++) {
-      const prev = (k - 1 + nphi) % nphi;
-      const next = (k + 1) % nphi;
-      const invPrev = 1 / Math.max(1e-15, gaps[prev]);
-      const invCurr = 1 / Math.max(1e-15, gaps[k]);
-      wRe[rowOff + k] = scale * (
-        (cosBuf[k] - cosBuf[prev]) * invPrev - (cosBuf[next] - cosBuf[k]) * invCurr
-      );
-      wIm[rowOff + k] = scale * (
-        (sinBuf[k] - sinBuf[prev]) * invPrev - (sinBuf[next] - sinBuf[k]) * invCurr
-      );
+    if (fitNyquist) {
+      const dstOff = maxM * nphi;
+      const srcOff = (nphi - 1) * nphi;
+      for (let k = 0; k < nphi; k++) wRe[dstOff + k] = coeffsMat[srcOff + k];
     }
+  } else {
+    for (let k = 0; k < nphi; k++) wRe[k] = weights[k];
   }
+
   return {
     uniform: false,
     weights,
+    fitMmax: fitNyquist ? maxM : fitPairM,
     transform(row, outRe, outIm, mCount) {
       let sum0 = 0;
-      for (let k = 0; k < nphi; k++) sum0 += weights[k] * row[k];
+      for (let k = 0; k < nphi; k++) sum0 += wRe[k] * row[k];
       outRe[0] = sum0;
       outIm[0] = 0;
       for (let m = 1; m < mCount; m++) {
@@ -1300,7 +1443,7 @@ function selectVolumeRadialShells(metadata, coords, rMin, rMax) {
         return ri + ((ro - ri) * ir) / (nr - 1);
       });
   const rScale = Math.max(1, Math.abs(rAxis[rAxis.length - 1]) || 1);
-  const tol = 1e-9 * rScale;
+  const tol = 1e-6 * rScale;
 
   const shellIndices = [];
   const shellRadii = [];
@@ -1473,6 +1616,16 @@ export function computeVectorVolumeSpectrum({
   return annotateCutoffMetadata(result, ntheta, nphi, quad, lmax);
 }
 
+// Mauersberger-Lowes R(l) is physically defined only for radial magnetic B_r
+// or full vector ME (inferred from its radial B_r component) on a spherical surface.
+export function isLowesApplicable(result, rawFieldName = "") {
+  if (!result || result.scope !== "surface") return false;
+  if (result.vector) return result.energyKind === "ME";
+  const clean = String(rawFieldName || "").trim();
+  const base = clean.includes(":") ? clean.slice(clean.lastIndexOf(":") + 1).trim() : clean;
+  return /^Br(?:_|$)/.test(base);
+}
+
 export function spectrumToCsv(primary, options = {}) {
   const mode = options.mode || "degree";
   const secondary = options.secondary || null;
@@ -1563,16 +1716,27 @@ export function spectrumToCsv(primary, options = {}) {
     return lines.join("\n") + "\n";
   }
 
-  const includeVectorLowes = spec => Boolean(spec.vector && spec.energyKind === "ME" && spec.scope === "surface" && spec.RlLowes);
-  const degreeColsFor = (spec, lbl) => {
+  const lowesEligible = (spec, explicitFlag, lbl) => {
+    if (!spec || !spec.RlLowes) return false;
+    if (typeof explicitFlag === "boolean") {
+      return explicitFlag && spec.scope === "surface" && (!spec.vector || spec.energyKind === "ME");
+    }
+    return isLowesApplicable(spec, lbl);
+  };
+  const includeLowes1 = lowesEligible(primary, options.lowesValid1, label1);
+  const includeLowes2 = secondary ? lowesEligible(secondary, options.lowesValid2, label2) : false;
+
+  const degreeColsFor = (spec, lbl, withLowes) => {
     if (spec.vector) {
       const cols = [`E_l(${lbl})`, `E_l_pol(${lbl})`, `E_l_tor(${lbl})`, `E_l_sym(${lbl})`, `E_l_asym(${lbl})`];
-      if (includeVectorLowes(spec)) cols.push(`R_l_lowes_Br(${lbl})`);
+      if (withLowes) cols.push(`R_l_lowes_Br(${lbl})`);
       return cols;
     }
-    return [`P_l(${lbl})`, `P_l_sym(${lbl})`, `P_l_asym(${lbl})`, `R_l_lowes(${lbl})`];
+    const cols = [`P_l(${lbl})`, `P_l_sym(${lbl})`, `P_l_asym(${lbl})`];
+    if (withLowes) cols.push(`R_l_lowes(${lbl})`);
+    return cols;
   };
-  const degreeValsFor = (spec, l) => {
+  const degreeValsFor = (spec, l, withLowes) => {
     if (spec.vector) {
       const vals = [
         l <= spec.lmax ? spec.Pl[l].toExponential(8) : "",
@@ -1581,22 +1745,25 @@ export function spectrumToCsv(primary, options = {}) {
         l <= spec.lmax ? spec.PlSym[l].toExponential(8) : "",
         l <= spec.lmax ? spec.PlAsym[l].toExponential(8) : "",
       ];
-      if (includeVectorLowes(spec)) {
+      if (withLowes) {
         vals.push(l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "");
       }
       return vals;
     }
-    return [
+    const vals = [
       l <= spec.lmax ? spec.Pl[l].toExponential(8) : "",
       l <= spec.lmax ? spec.PlSym[l].toExponential(8) : "",
       l <= spec.lmax ? spec.PlAsym[l].toExponential(8) : "",
-      l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "",
     ];
+    if (withLowes) {
+      vals.push(l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "");
+    }
+    return vals;
   };
 
   if (mode === "both") {
-    const header = ["l", ...degreeColsFor(primary, label1)];
-    if (secondary) header.push(...degreeColsFor(secondary, label2));
+    const header = ["l", ...degreeColsFor(primary, label1, includeLowes1)];
+    if (secondary) header.push(...degreeColsFor(secondary, label2, includeLowes2));
     header.push("m", ...orderColsFor(primary, label1));
     if (secondary) header.push(...orderColsFor(secondary, label2));
     lines.push(header.join(","));
@@ -1604,8 +1771,8 @@ export function spectrumToCsv(primary, options = {}) {
     const maxM = Math.max(primary.mmax, secondary ? secondary.mmax : 0);
     const rows = Math.max(maxL, maxM);
     for (let k = 0; k <= rows; k++) {
-      const row = [k <= maxL ? String(k) : "", ...degreeValsFor(primary, k)];
-      if (secondary) row.push(...degreeValsFor(secondary, k));
+      const row = [k <= maxL ? String(k) : "", ...degreeValsFor(primary, k, includeLowes1)];
+      if (secondary) row.push(...degreeValsFor(secondary, k, includeLowes2));
       row.push(k <= maxM ? String(k) : "", ...orderValsFor(primary, k));
       if (secondary) row.push(...orderValsFor(secondary, k));
       lines.push(row.join(","));
@@ -1613,13 +1780,13 @@ export function spectrumToCsv(primary, options = {}) {
     return lines.join("\n") + "\n";
   }
 
-  const header = ["l", ...degreeColsFor(primary, label1)];
-  if (secondary) header.push(...degreeColsFor(secondary, label2));
+  const header = ["l", ...degreeColsFor(primary, label1, includeLowes1)];
+  if (secondary) header.push(...degreeColsFor(secondary, label2, includeLowes2));
   lines.push(header.join(","));
   const maxL = Math.max(primary.lmax, secondary ? secondary.lmax : 0);
   for (let l = 0; l <= maxL; l++) {
-    const row = [String(l), ...degreeValsFor(primary, l)];
-    if (secondary) row.push(...degreeValsFor(secondary, l));
+    const row = [String(l), ...degreeValsFor(primary, l, includeLowes1)];
+    if (secondary) row.push(...degreeValsFor(secondary, l, includeLowes2));
     lines.push(row.join(","));
   }
   return lines.join("\n") + "\n";

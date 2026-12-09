@@ -6599,11 +6599,15 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
       },
       settings.magneticVolumeDomain,
     ));
+    if (domains.some(d => d.hasShells === false || !Number.isFinite(d.rMin) || !Number.isFinite(d.rMax))) {
+      throw new Error(`Vector components for ${vecSpec.label} have no valid radial shells in the dataset.`);
+    }
+    const tol = 1e-6 * Math.max(1, Math.abs(rOuter));
     const domain = {
       rMin: Math.max(...domains.map(d => d.rMin)),
       rMax: Math.min(...domains.map(d => d.rMax)),
     };
-    if (domain.rMin > domain.rMax) {
+    if (domain.rMin > domain.rMax + tol) {
       throw new Error(`Vector components for ${vecSpec.label} have no overlapping radial domain.`);
     }
 
@@ -6628,7 +6632,6 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
     } else {
       const rMin = Math.max(domain.rMin, rLoFrac * rOuter);
       const rMax = Math.min(domain.rMax, rHiFrac * rOuter);
-      const tol = 1e-9 * Math.max(1, Math.abs(rOuter));
       if (rMin > rMax + tol) {
         throw new Error(
           `No radial shells for ${vecSpec.label} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
@@ -6652,7 +6655,8 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
       }, `Computing ${vecSpec.label} volume mean spectrum`);
       const r0 = result.radii?.[0] ?? rMin;
       const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
-      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
+      const shellWord = result.shellCount === 1 ? "shell" : "shells";
+      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} ${shellWord})`;
     }
 
     let unitText = "";
@@ -6721,6 +6725,9 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
       },
       settings.magneticVolumeDomain
     );
+    if (domain.hasShells === false || !Number.isFinite(domain.rMin) || !Number.isFinite(domain.rMax)) {
+      throw new Error(`Field ${fieldLabel} has no valid radial shells in the dataset.`);
+    }
     if (scope === "surface") {
       const sample = sampleRadialSurface(volume, ref.coords, reqRadiusRo * rOuter, domain.rMin, domain.rMax);
       result = await runGeometryJob("surface-spectrum", {
@@ -6735,7 +6742,7 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
     } else {
       const rMin = Math.max(domain.rMin, rLoFrac * rOuter);
       const rMax = Math.min(domain.rMax, rHiFrac * rOuter);
-      const tol = 1e-9 * Math.max(1, Math.abs(rOuter));
+      const tol = 1e-6 * Math.max(1, Math.abs(rOuter));
       if (rMin > rMax + tol) {
         throw new Error(
           `No radial shells for ${fieldLabel} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
@@ -6761,7 +6768,8 @@ async function computeSingleFieldSpectrum(fieldName, context, request = snapshot
       }, `Computing volume mean spectrum: ${fieldLabel}`);
       const r0 = result.radii?.[0] ?? rMin;
       const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
-      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
+      const shellWord = result.shellCount === 1 ? "shell" : "shells";
+      scopeLabel = `volume mean r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} ${shellWord})`;
     }
   }
 

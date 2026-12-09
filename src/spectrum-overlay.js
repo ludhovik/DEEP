@@ -1,4 +1,6 @@
-import { spectrumToCsv } from "./spherical-spectrum.js";
+import { isLowesApplicable, spectrumToCsv } from "./spherical-spectrum.js";
+
+export { isLowesApplicable };
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -63,14 +65,6 @@ function formatSquaredUnit(unitText) {
   const u = unitText ? String(unitText).trim() : "";
   if (!u) return "";
   return /[\/\s]/.test(u) ? `(${u})²` : `${u}²`;
-}
-
-// Mauersberger-Lowes R(l) is physically defined for radial B_r or full vector ME on a spherical surface.
-export function isLowesApplicable(result, rawFieldName = "") {
-  if (!result || result.scope !== "surface") return false;
-  if (result.vector) return result.energyKind === "ME";
-  const clean = String(rawFieldName || "").trim();
-  return /^Br(?:_|$)/.test(clean);
 }
 
 export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energyKind = null, unitText2 = null, energyKind2 = null) {
@@ -784,6 +778,16 @@ function paintDepthHeatmap(ctx, width, height, payload) {
   const totalH = Math.max(80, height - pad.top - pad.bottom - gap);
   const panelH = totalH / panels.length;
 
+  // Share one horizontal degree/order scale across panels so matching pixels represent
+  // the exact same harmonic index; panels with lower cutoff leave unavailable bins blank.
+  const sharedKMax = Math.max(
+    startK + 1,
+    ...panels.map(panel => (isOrder ? panel.data.mmax : panel.data.lmax)),
+  );
+  const xLo = logX ? Math.log10(Math.max(1, startK)) : startK;
+  const xHi = logX ? Math.log10(Math.max(startK + 1, sharedKMax)) : sharedKMax;
+  const mapX = k => pad.left + ((logX ? Math.log10(Math.max(1, k)) : k) - xLo) / Math.max(1e-12, xHi - xLo) * plotW;
+
   let hoverInfo = null;
 
   panels.forEach((panel, pIdx) => {
@@ -792,7 +796,6 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     const arr = isOrder ? data.radialPm : data.radialPl;
     const cols = isOrder ? data.mmax + 1 : data.lmax + 1;
     const rows = data.radii.length;
-    const kMax = Math.max(startK + 1, cols - 1);
     const rOuter = data.rOuter || 1;
     const rMin = data.radii[0] / rOuter;
     const rMax = data.radii[rows - 1] / rOuter;
@@ -811,11 +814,11 @@ function paintDepthHeatmap(ctx, width, height, payload) {
     const scopeSuffix = scopeLabel ? ` · ${scopeLabel}` : "";
     ctx.fillText(`${title}${unitNote} · ${isOrder ? `${mapSym}(r, m)` : `${mapSym}(r, ℓ)`}${scopeSuffix}`, pad.left, top - 4, plotW);
 
-    // Render cells
-    const xLo = logX ? Math.log10(Math.max(1, startK)) : startK;
-    const xHi = logX ? Math.log10(Math.max(startK + 1, kMax)) : kMax;
-    const mapX = k => pad.left + ((logX ? Math.log10(Math.max(1, k)) : k) - xLo) / Math.max(1e-12, xHi - xLo) * plotW;
+    // Light background so unavailable high-k bins beyond a lower-cutoff panel stay clearly blank.
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillRect(pad.left, top, plotW, panelH);
 
+    // Render cells on the shared horizontal harmonic scale
     for (let s = 0; s < rows; s++) {
       const rLo = s === 0 ? rMin : 0.5 * (data.radii[s - 1] + data.radii[s]) / rOuter;
       const rHi = s === rows - 1 ? rMax : 0.5 * (data.radii[s] + data.radii[s + 1]) / rOuter;
@@ -830,10 +833,23 @@ function paintDepthHeatmap(ctx, width, height, payload) {
           : (v - cLo) / Math.max(1e-9, cHi - cLo);
         const rgb = sampleHeatmapRgb(t);
         const x1 = k === startK ? pad.left : mapX(k - 0.5);
-        const x2 = k === cols - 1 ? pad.left + plotW : mapX(k + 0.5);
+        const x2 = k === sharedKMax ? pad.left + plotW : Math.min(pad.left + plotW, mapX(k + 0.5));
         ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
         ctx.fillRect(x1, y1, Math.max(1, x2 - x1 + 0.5), cellH);
       }
+    }
+
+    if (cols - 1 < sharedKMax) {
+      const xCut = Math.min(pad.left + plotW, mapX(cols - 0.5));
+      ctx.save();
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(xCut, top);
+      ctx.lineTo(xCut, top + panelH);
+      ctx.stroke();
+      ctx.restore();
     }
 
     ctx.strokeStyle = "#475569";
@@ -851,7 +867,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       ctx.fillText(rv.toFixed(2), pad.left - 6, py);
     }
 
-    // X ticks on bottom panel
+    // X ticks on bottom panel (shared across all panels)
     if (pIdx === panels.length - 1) {
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
@@ -861,15 +877,15 @@ function paintDepthHeatmap(ctx, width, height, payload) {
         for (let e = minE; e <= maxE; e++) {
           for (const mult of [1, 2, 5]) {
             const val = mult * (10 ** e);
-            if (val < startK || val > kMax) continue;
+            if (val < startK || val > sharedKMax) continue;
             if (mult !== 1 && maxE - minE > 1) continue;
             ctx.fillText(String(val), mapX(val), top + panelH + 6);
           }
         }
       } else {
-        for (const tick of niceLinearTicks(startK, kMax, 6)) {
+        for (const tick of niceLinearTicks(startK, sharedKMax, 6)) {
           const k = Math.round(tick);
-          if (k < startK || k > kMax) continue;
+          if (k < startK || k > sharedKMax) continue;
           ctx.fillText(String(k), mapX(k), top + panelH + 6);
         }
       }
@@ -879,26 +895,28 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       ctx.fillText(isOrder ? "Azimuthal order m" : "Spherical harmonic degree ℓ", pad.left + plotW / 2, height - 6);
     }
 
-    // Hover readout inside this heatmap panel
+    // Hover readout inside this heatmap panel (blank unavailable bins return no reading)
     if (hoverPx && hoverPx.x >= pad.left && hoverPx.x <= pad.left + plotW
       && hoverPx.y >= top && hoverPx.y <= top + panelH) {
       const xf = (hoverPx.x - pad.left) / plotW;
       const yf = 1 - (hoverPx.y - top) / panelH;
       const kRaw = logX ? 10 ** (xLo + xf * (xHi - xLo)) : xLo + xf * (xHi - xLo);
-      const k = clamp(Math.round(kRaw), startK, cols - 1);
-      const targetR = rMin + yf * (rMax - rMin);
-      let bestS = 0, bestDist = Infinity;
-      for (let s = 0; s < rows; s++) {
-        const d = Math.abs(data.radii[s] / rOuter - targetR);
-        if (d < bestDist) { bestDist = d; bestS = s; }
+      const k = clamp(Math.round(kRaw), startK, sharedKMax);
+      if (k < cols) {
+        const targetR = rMin + yf * (rMax - rMin);
+        let bestS = 0, bestDist = Infinity;
+        for (let s = 0; s < rows; s++) {
+          const d = Math.abs(data.radii[s] / rOuter - targetR);
+          if (d < bestDist) { bestDist = d; bestS = s; }
+        }
+        const v = cellValue(data, arr, cols, bestS, k);
+        hoverInfo = {
+          symbol: isOrder ? "m" : "ℓ",
+          index: k,
+          rOverRo: data.radii[bestS] / rOuter,
+          readings: [{ name: title, color: "#1d4ed8", value: v }],
+        };
       }
-      const v = cellValue(data, arr, cols, bestS, k);
-      hoverInfo = {
-        symbol: isOrder ? "m" : "ℓ",
-        index: k,
-        rOverRo: data.radii[bestS] / rOuter,
-        readings: [{ name: title, color: "#1d4ed8", value: v }],
-      };
     }
   });
 
@@ -913,7 +931,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
   ctx.fillText("Radius r / r_o", 0, 0);
   ctx.restore();
 
-  // Right vertical colourbar
+  // Right vertical colourbar with ticks placed at their exact actual values
   const cbX = pad.left + plotW + 12;
   const cbW = 12;
   const cbTop = pad.top;
@@ -931,11 +949,42 @@ function paintDepthHeatmap(ctx, width, height, payload) {
   ctx.font = "10px system-ui, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  for (const frac of [0, 0.5, 1]) {
-    const val = cLo + frac * (cHi - cLo);
-    const py = cbTop + (1 - frac) * cbH;
-    const text = logC ? formatPowerTick(Math.round(val)) : formatSci(val, 2);
-    ctx.fillText(text, cbX + cbW + 4, py);
+  if (logC) {
+    const span = Math.max(1e-9, cHi - cLo);
+    const mapCbY = expVal => cbTop + (1 - (expVal - cLo) / span) * cbH;
+    const exactTop = Math.abs(cHi - Math.round(cHi)) <= 1e-3;
+    const minExp = Math.ceil(cLo - 1e-9);
+    const maxExp = Math.floor(cHi + 1e-9);
+    const intTicks = [];
+    for (let e = minExp; e <= maxExp; e++) {
+      if (e >= cLo - 1e-9 && e <= cHi + 1e-9) intTicks.push(e);
+    }
+    let lastPy = -Infinity;
+    if (!exactTop) {
+      ctx.beginPath();
+      ctx.moveTo(cbX + cbW, cbTop);
+      ctx.lineTo(cbX + cbW + 3, cbTop);
+      ctx.stroke();
+      ctx.fillText(formatSci(10 ** cHi, 2), cbX + cbW + 5, cbTop);
+      lastPy = cbTop;
+    }
+    for (let i = intTicks.length - 1; i >= 0; i--) {
+      const e = intTicks[i];
+      const py = mapCbY(e);
+      if (py - lastPy < 13) continue;
+      ctx.beginPath();
+      ctx.moveTo(cbX + cbW, py);
+      ctx.lineTo(cbX + cbW + 3, py);
+      ctx.stroke();
+      ctx.fillText(formatPowerTick(e), cbX + cbW + 5, py);
+      lastPy = py;
+    }
+  } else {
+    for (const frac of [0, 0.5, 1]) {
+      const val = cLo + frac * (cHi - cLo);
+      const py = cbTop + (1 - frac) * cbH;
+      ctx.fillText(formatSci(val, 2), cbX + cbW + 4, py);
+    }
   }
 
   return hoverInfo;
@@ -1221,6 +1270,8 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
       secondary: latestPayload.secondary,
       label1: latestPayload.label1,
       label2: latestPayload.label2,
+      lowesValid1: latestPayload.lowesValid1,
+      lowesValid2: latestPayload.lowesValid2,
     });
     const safe = String(latestPayload.label1 || "spectrum").replace(/[^a-z0-9._-]+/gi, "_");
     triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `deepscope_spectrum_${safe}.csv`);

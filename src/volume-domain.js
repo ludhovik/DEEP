@@ -8,11 +8,18 @@ export function fieldRadialDomain(metadata, coordinates, domain = {}, selection 
     if (selection === "inner-core") maximum = Math.min(maximum, icb);
     if (selection === "fluid") minimum = Math.max(minimum, icb);
   }
-  const tolerance = 1e-9 * Math.max(1, metadata.r_outer);
+  const tolerance = 1e-6 * Math.max(1, Math.abs(metadata.r_outer));
   const start = r.findIndex(value => value >= minimum - tolerance);
   let end = r.length - 1;
   while (end >= 0 && r[end] > maximum + tolerance) end--;
-  return { start: Math.max(0, start), end,
-    rMin: r[Math.max(0, start)], rMax: r[end],
-    empty: start < 0 || end <= start };
+  const noShells = start < 0 || end < start;
+  return {
+    start: noShells ? 0 : start,
+    end: noShells ? -1 : end,
+    rMin: noShells ? NaN : r[start],
+    rMax: noShells ? NaN : r[end],
+    shellCount: noShells ? 0 : (end - start + 1),
+    hasShells: !noShells,
+    empty: noShells || end <= start,
+  };
 }

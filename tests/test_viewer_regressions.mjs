@@ -4892,4 +4892,45 @@ test("spectrum analyzer rejects invalid radial bounds (incl. rMax=0), prevents d
   await ctx.rebuildSpectrum();
   assert.equal(ctx.spectrumState.field, "VEC:ME", "VEC:ME must never be silently replaced by VEC:KE");
   assert.match(overlayUpdates.at(-1).errorMessage, /unavailable/i);
+
+  // 7. Boundary-only velocity field with float32-rounded r_outer=1.3 selects ONLY the outer boundary shell (1 shell, never all 5)
+  const r13 = Float32Array.from([0.45, 0.65, 0.85, 1.05, 1.3]);
+  const bndMeta = {
+    nr: r13.length, ntheta: 4, nphi: 4, r_inner: 0.45, r_outer: 1.3,
+    fields: { ur: "ur.f32", ut: "ut.f32", up: "up.f32" },
+    field_domains: {
+      ur: { r_min: 1.3, r_max: 1.3 },
+      ut: { r_min: 1.3, r_max: 1.3 },
+      up: { r_min: 1.3, r_max: 1.3 },
+    },
+  };
+  const bndUp = new Float32Array(r13.length * 4 * 4);
+  for (let ir = 0; ir < r13.length; ir++) {
+    for (let it = 0; it < 4; it++) {
+      const val = ir === 4 ? Math.sin(glTheta[it]) : 100.0;
+      for (let ip = 0; ip < 4; ip++) bndUp[(ir * 4 + it) * 4 + ip] = val;
+    }
+  }
+  ctx.metadata = bndMeta;
+  ctx.coords = { r: r13, theta: Float32Array.from(glTheta), phi: Float32Array.from(phi) };
+  ctx.loadField = async (name) => (name === "up" ? bndUp : zeroVol);
+  ctx.spectrumCache.clear();
+  ctx.spectrumState.scope = "volume";
+  ctx.spectrumState.field = "VEC:KE";
+  ctx.spectrumState.rMinRo = 0.0;
+  ctx.spectrumState.rMaxRo = 1.0;
+  const bndEntry = await ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext());
+  assert.equal(bndEntry.result.shellCount, 1, "boundary-only float32 r_outer=1.3 must select only 1 shell, not all 5");
+  assert.ok(Math.abs(bndEntry.result.spatialMeanSq - (1 / 3)) < 1e-5, `expected outer shell KE 1/3, got ${bndEntry.result.spatialMeanSq}`);
+
+  // Truly out-of-range domain must fail cleanly instead of broadening to full grid
+  ctx.metadata = {
+    ...bndMeta,
+    field_domains: { ur: { r_min: 1.5, r_max: 2.0 }, ut: { r_min: 1.5, r_max: 2.0 }, up: { r_min: 1.5, r_max: 2.0 } },
+  };
+  ctx.spectrumCache.clear();
+  await assert.rejects(
+    () => ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext()),
+    /no valid radial shells/i
+  );
 });

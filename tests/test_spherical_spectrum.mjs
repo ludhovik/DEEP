@@ -494,7 +494,7 @@ test("zero field, worker executeGeometryJob/transferList, series normalizations,
   assert.ok(depthRows[0].startsWith("r_over_ro,l_0,l_1,"));
 
   const cmpCsv = spectrumToCsv(vRes1, { mode: "degree", secondary: vRes2, label1: "DC02:Br", label2: "DC08:Br" });
-  assert.ok(cmpCsv.startsWith("l,P_l(DC02:Br),P_l_sym(DC02:Br),P_l_asym(DC02:Br),R_l_lowes(DC02:Br),P_l(DC08:Br),"));
+  assert.ok(cmpCsv.startsWith("l,P_l(DC02:Br),P_l_sym(DC02:Br),P_l_asym(DC02:Br),P_l(DC08:Br),P_l_sym(DC08:Br),P_l_asym(DC08:Br)\n"));
 });
 
 test("real geometry worker runs surface-spectrum and volume-spectrum without detaching cached volumes", async () => {
@@ -1105,4 +1105,160 @@ test("review regressions: fraction invariance across axes/cutoffs, lmax quadratu
   assert.ok(dRows[0].startsWith("field,r_over_ro,l_0,"));
   assert.equal(dRows.length, 1 + 2 * nr);
   assert.ok(dRows[1].startsWith("Br,") && dRows[1 + nr].startsWith("T,"));
+});
+
+test("re-audit regressions: nonuniform longitude preserves high orders continuously, scalar Lowes CSV respects eligibility, and depth heatmaps align axes and log colour ticks", async () => {
+  const { paintSpectrumCanvas } = await import("../src/spectrum-overlay.js");
+
+  // 1. Nonuniform longitude continuity: 20 GL x 16 phi with sin^7(theta) cos(7 phi).
+  // Shifting one longitude by 2e-5 rad (or 0.05 rad) must preserve exact degree-7 power for scalar AND ME.
+  const ntheta = 20, nphi = 16;
+  const theta = Array.from(gaussLegendreNodesWeights(ntheta).nodes, Math.acos);
+  const phiUniform = Array.from({ length: nphi }, (_, k) => (2 * Math.PI * k) / nphi);
+  const phiTinyShift = phiUniform.slice();
+  phiTinyShift[3] += 2e-5;
+  const phiModShift = phiUniform.slice();
+  phiModShift[3] += 0.05;
+  phiModShift[11] -= 0.04;
+
+  const evalField = phiGrid => Float64Array.from(
+    theta.flatMap(t => {
+      const s7 = Math.sin(t) ** 7;
+      return phiGrid.map(p => s7 * Math.cos(7 * p));
+    }),
+  );
+
+  const scalarUnif = computeSurfaceSpectrum({ values: evalField(phiUniform), theta, phi: phiUniform });
+  const scalarTiny = computeSurfaceSpectrum({ values: evalField(phiTinyShift), theta, phi: phiTinyShift });
+  const scalarMod = computeSurfaceSpectrum({ values: evalField(phiModShift), theta, phi: phiModShift });
+  assert.equal(scalarTiny.phiUniform, false);
+  assert.ok(Math.abs(scalarTiny.Pl[7] - scalarUnif.Pl[7]) < 1e-12,
+    `tiny shift scalar Pl[7]=${scalarTiny.Pl[7]} vs uniform ${scalarUnif.Pl[7]}`);
+  assert.ok(Math.abs(scalarMod.Pl[7] - scalarUnif.Pl[7]) < 1e-12,
+    `moderate shift scalar Pl[7]=${scalarMod.Pl[7]} vs uniform ${scalarUnif.Pl[7]}`);
+  assert.ok(scalarTiny.Pl[0] < 1e-26, "no DC leakage from m=7 on perturbed grid");
+
+  const zeros = new Float64Array(ntheta * nphi);
+  const meUnif = computeVectorSurfaceSpectrum({ vr: evalField(phiUniform), vt: zeros, vp: zeros, theta, phi: phiUniform, energyKind: "ME" });
+  const meTiny = computeVectorSurfaceSpectrum({ vr: evalField(phiTinyShift), vt: zeros, vp: zeros, theta, phi: phiTinyShift, energyKind: "ME" });
+  assert.ok(Math.abs(meTiny.Pl[7] - meUnif.Pl[7]) < 1e-12,
+    `tiny shift ME Pl[7]=${meTiny.Pl[7]} vs uniform ${meUnif.Pl[7]}`);
+
+  // Mixed harmonics through m=4 on irregular 10-point longitude grid are also exact, and constants stay exact
+  const phiIrreg = [0, 0.25, 0.7, 1.3, 2.0, 2.7, 3.6, 4.4, 5.2, 5.9];
+  const mixIrreg = Float64Array.from(theta.flatMap(() =>
+    phiIrreg.map(p => 1.5 + 2 * Math.cos(p - 0.2) + Math.sin(3 * p + 0.4) + 0.5 * Math.cos(4 * p))));
+  const mixRes = computeSurfaceSpectrum({ values: mixIrreg, theta, phi: phiIrreg });
+  // Expected order powers: m=0: 2.25, m=1: 2.0, m=2: 0, m=3: 0.5, m=4: 0.125
+  assert.ok(Math.abs(mixRes.Pm[0] - 2.25) < 1e-11);
+  assert.ok(Math.abs(mixRes.Pm[1] - 2.0) < 1e-11);
+  assert.ok(mixRes.Pm[2] < 1e-24);
+  assert.ok(Math.abs(mixRes.Pm[3] - 0.5) < 1e-11);
+  assert.ok(Math.abs(mixRes.Pm[4] - 0.125) < 1e-11);
+
+  // Pathological clustered longitude grid falls back cleanly to conditioned WLS without blow-up and preserves constants
+  const phiClustered = Array.from({ length: 16 }, (_, k) => (Math.PI * k) / 16);
+  const constClustered = Float64Array.from({ length: ntheta * 16 }, () => 3.0);
+  const clRes = computeSurfaceSpectrum({ values: constClustered, theta, phi: phiClustered });
+  assert.ok(Math.abs(clRes.Pm[0] - 9.0) < 1e-11);
+  for (let m = 1; m <= clRes.mmax; m++) assert.ok(Number.isFinite(clRes.Pm[m]) && clRes.Pm[m] < 1e-20);
+
+  // 2. Per-field Lowes CSV eligibility for scalar T, surface Br, volume Br, and mixed exports
+  const tVals = Float64Array.from(theta.flatMap(t => phiUniform.map(() => Math.cos(t))));
+  const tSurf = computeSurfaceSpectrum({ values: tVals, theta, phi: phiUniform });
+  const brSurf = computeSurfaceSpectrum({ values: tVals, theta, phi: phiUniform });
+  const tCsv = spectrumToCsv(tSurf, { mode: "degree", label1: "T" });
+  assert.equal(tCsv.split("\n")[0], "l,P_l(T),P_l_sym(T),P_l_asym(T)", "temperature CSV omits R_l_lowes");
+  const brCsv = spectrumToCsv(brSurf, { mode: "degree", label1: "Br" });
+  assert.equal(brCsv.split("\n")[0], "l,P_l(Br),P_l_sym(Br),P_l_asym(Br),R_l_lowes(Br)", "surface Br CSV includes R_l_lowes");
+  const mixedCsv = spectrumToCsv(brSurf, { mode: "degree", secondary: tSurf, label1: "Br", label2: "T" });
+  assert.equal(
+    mixedCsv.split("\n")[0],
+    "l,P_l(Br),P_l_sym(Br),P_l_asym(Br),R_l_lowes(Br),P_l(T),P_l_sym(T),P_l_asym(T)",
+    "mixed surface Br vs T CSV includes Lowes only for Br"
+  );
+  const explicitCsv = spectrumToCsv(tSurf, { mode: "degree", secondary: brSurf, label1: "custom1", label2: "custom2", lowesValid1: false, lowesValid2: true });
+  assert.equal(
+    explicitCsv.split("\n")[0],
+    "l,P_l(custom1),P_l_sym(custom1),P_l_asym(custom1),P_l(custom2),P_l_sym(custom2),P_l_asym(custom2),R_l_lowes(custom2)"
+  );
+
+  // 3. Dual-panel depth heatmap shares one horizontal degree scale (lmax=8 top, lmax=16 bottom)
+  //    and places log colourbar ticks at their actual values (maxVal=0.4 -> "0.4", NOT "10⁰").
+  const makeDepthSpec = (lmax, peakVal) => {
+    const radii = Float64Array.from([0.4, 0.7, 1.0]);
+    const cols = lmax + 1;
+    const radialPl = new Float64Array(radii.length * cols);
+    for (let s = 0; s < radii.length; s++) {
+      for (let l = 0; l < cols; l++) radialPl[s * cols + l] = peakVal * 0.5 ** l;
+    }
+    return {
+      spectrum: true, vector: false, scope: "volume", lmax, mmax: lmax,
+      radii, rOuter: 1.0, shellCount: radii.length,
+      radialMeanSq: Float64Array.from([peakVal, peakVal, peakVal]),
+      radialPl, radialPm: radialPl,
+    };
+  };
+  const makeRecordingCanvas = () => {
+    const texts = [];
+    const ctx = {
+      fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "", textBaseline: "",
+      setTransform() {}, fillRect() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, save() {}, restore() {}, translate() {}, rotate() {}, clip() {}, rect() {},
+      arc() {}, fill() {}, setLineDash() {}, measureText: t => ({ width: String(t).length * 6 }),
+      fillText(text, x, y) { texts.push({ text: String(text), x, y }); },
+    };
+    return { canvas: { width: 0, height: 0, getContext: () => ctx }, texts };
+  };
+
+  const spec8 = makeDepthSpec(8, 0.4);
+  const spec16 = makeDepthSpec(16, 0.4);
+  const width = 540, height = 340;
+  // pad = { left: 56, right: 64, top: 28, bottom: 42 }, gap = 26 -> plotW = 420, totalH = 244, panelH = 122
+  const panel0Y = 28 + 60;
+  const panel1Y = 28 + 122 + 26 + 60;
+  // At 50% width in linear x over shared [0, 16], BOTH panels must read degree 8!
+  const midX = 56 + 0.5 * 420;
+  const rec0 = makeRecordingCanvas();
+  const h0 = paintSpectrumCanvas(rec0.canvas, {
+    primary: spec8, secondary: spec16, label1: "A", label2: "B",
+    plotMode: "depth-degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: midX, y: panel0Y },
+  });
+  const rec1 = makeRecordingCanvas();
+  const h1 = paintSpectrumCanvas(rec1.canvas, {
+    primary: spec8, secondary: spec16, label1: "A", label2: "B",
+    plotMode: "depth-degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: midX, y: panel1Y },
+  });
+  assert.equal(h0.index, 8, "top panel (lmax=8) at 50% width reads shared degree 8");
+  assert.equal(h1.index, 8, "bottom panel (lmax=16) at 50% width reads shared degree 8");
+
+  // At 75% width (degree 12): top panel (lmax=8) is blank -> null hover; bottom panel reads degree 12
+  const hiX = 56 + 0.75 * 420;
+  const hBlank = paintSpectrumCanvas(makeRecordingCanvas().canvas, {
+    primary: spec8, secondary: spec16, label1: "A", label2: "B",
+    plotMode: "depth-degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: hiX, y: panel0Y },
+  });
+  const hBottom = paintSpectrumCanvas(makeRecordingCanvas().canvas, {
+    primary: spec8, secondary: spec16, label1: "A", label2: "B",
+    plotMode: "depth-degree", normalization: "power", scale: "semilog-y", excludeZero: false,
+    width, height, dpr: 1, hoverPx: { x: hiX, y: panel1Y },
+  });
+  assert.equal(hBlank, null, "hover over blank region past lmax=8 returns null");
+  assert.equal(hBottom.index, 12, "bottom panel at 75% width reads degree 12");
+
+  // Log colourbar ticks for maxVal = 0.4 must show exact "0.4" at top, NEVER "10⁰", and place 10−¹ at its exact log pixel
+  const cbEntries = rec0.texts.filter(t => t.x > 56 + 420);
+  const cbTexts = cbEntries.map(t => t.text);
+  assert.ok(cbTexts.includes("0.4"), `colourbar should label actual max 0.4, got ${JSON.stringify(cbTexts)}`);
+  assert.ok(!cbTexts.includes("10⁰"), `colourbar must not mislabel 0.4 as 10⁰, got ${JSON.stringify(cbTexts)}`);
+  const topTick = cbEntries.find(t => t.text === "0.4");
+  const decTick = cbEntries.find(t => t.text === "10−¹");
+  assert.ok(decTick, `colourbar should include exact 10−¹ tick, got ${JSON.stringify(cbTexts)}`);
+  const cbTop = 28, cbH = 270, cHi = Math.log10(0.4);
+  const expectedDecY = cbTop + ((cHi - (-1)) / 6) * cbH;
+  assert.equal(topTick.y, cbTop, "max label 0.4 sits at top of colourbar");
+  assert.ok(Math.abs(decTick.y - expectedDecY) < 1e-6, `10−¹ tick at y=${decTick.y}, expected ${expectedDecY}`);
 });
