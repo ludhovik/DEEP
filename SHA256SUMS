@@ -15,7 +15,7 @@ a7ac44196f13b3f802004abd54d496bb35d8bc71bcae8f8539860a70f5e03808  ./README.md
 f5915ee49278cb26b2529f67f3f00f0d06dd7bb77e9181b880d5c928c58b4f1c  ./index.html
 d15d64142ca51802ef33d6b78c0b517acdaec5dc3a0c41e8583c8ef95ef27ba0  ./modules.py
 ee2ccd77fd5f69437e082aa7239f5d0e4210d496af28e2b6ae880e4515e87b80  ./package-lock.json
-6f714f1d18134c1af14f372a6893adad1a2f3d3d9ae2656aec02fadd7b20c5e3  ./package.json
+fb62429c81f9a8f01afae8630d1429eda82521429ec18c66f133f5b221dba5c9  ./package.json
 4c59a72760416e6c2bdf85b3cd194d026106ac3202dc435017cd8c53fae08617  ./public/assets/README_EARTH_TEXTURE.txt
 221a57f05db75943ddaad561d78ccb76e14e442b93aa24d09006f63115dd99bf  ./public/assets/surfaces/CREDITS.txt
 1d861c81d22629d1e0d74429b0a830dbb7a36cf3dcaa751812d2ea7ad44de29a  ./public/assets/surfaces/asteroid-bennu.jpg
@@ -47,15 +47,15 @@ fb9dda62b3d19b93d101d8c2663c604fc4f83860b63f1891e4a8b2aa5a97d6e3  ./requirements
 94ea8356254b61ba0fa5d9680d01812d1dec0fe9ec6fbe75a5be15d2bca268d3  ./src/command-settings.js
 1d8bb89ef264278975d5d5934526b9f8c8bfab7beb6f9f04118e925652daa78b  ./src/command-suggestions.js
 6c48ae0bdfefce102bcb8dc015185608ee674ef3489c0d4662c2b1806b953ab2  ./src/dataset-placement.js
-71aea6d5fe7114a6768e3d67ab74198594d567206c309272876c624264bed99c  ./src/geometry-jobs.js
+863532a1b3ec3c55ce5f5573850d8f663ffb8cc6150b11483e79db8f33067e1a  ./src/geometry-jobs.js
 0f70897533ecd79f8de179a5e310d7290ed0084cbdd21d93cf15126b75e5c731  ./src/longitude-average.js
-76b00d563484e463a082a7324a46eb16101c92d557465968b0d7361657f9cd18  ./src/main.js
+0151da460c703eacf53d01abc850fb8d9b28da4ec4d99c73ba607cb87bf9eb6f  ./src/main.js
 6d965d742bf50fc0e41f7fc110e5957704bec75da028bf6f921097f4fb94ea36  ./src/mollweide.js
 229cccc87c5f8af80e14fe30218a8536212a061df70969eb7b3ba9e7592bb121  ./src/overlay-floater.js
 fcc86d54dfceedaf3133bb2c29e08f1b41b92ef4d54c88111d5476f774f120ec  ./src/simulation-time.js
 cbd5a9cadce0db042078d7579d86038c2fb8714fb928197a296db6b9989eae70  ./src/slice-colours.js
 bacfad3766bd0e0b8c693f8aeae7e2788943fc34efd52ba990917e9dba34002a  ./src/slice-sampling.js
-783667873d6803f2e82d0d428152f327871ff0a265f3d0c41cfc3b5cb42cc329  ./src/style.css
+17a924b15ab1c1d84d66d0191ea531d7768a99d2bbeb9d5329bd443286442245  ./src/style.css
 f1a288565b9c49a75dff9d7f0e65705bc74181b80d5323bb80976065f1b413fa  ./src/surface-textures.js
 0d9b9e89f9b483de8c795c273d43d8522a7048893f5fb4f7125330f2bb32beab  ./src/viewer-commands.js
 05a61920143e5cbbb45629b8f9a6dae91e14d59771c094dfcdbf663d261b33b8  ./tests/test_aspect_converter.py

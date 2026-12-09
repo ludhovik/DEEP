@@ -1,0 +1,915 @@
+import { longitudeWeights, volumeDisplayValue } from "./longitude-average.js";
+
+const TAU = 2 * Math.PI;
+const SCALE = 1e280;
+const INV_SCALE = 1e-280;
+const LOG_SCALE = Math.log(SCALE);
+
+function isPowerOfTwo(n) {
+  return n > 0 && (n & (n - 1)) === 0;
+}
+
+function nextPowerOfTwo(n) {
+  let m = 1;
+  while (m < n) m <<= 1;
+  return m;
+}
+
+// Exact n-point Gauss-Legendre quadrature on [-1, 1], sorted descending
+// (north pole x ~ +1 to south pole x ~ -1) to match colatitude theta in [0, pi].
+export function gaussLegendreNodesWeights(n) {
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error("Gauss-Legendre quadrature requires a positive integer node count.");
+  }
+  const nodes = new Float64Array(n);
+  const weights = new Float64Array(n);
+  const half = Math.floor((n + 1) / 2);
+
+  for (let i = 0; i < half; i++) {
+    if (n % 2 === 1 && i === half - 1) {
+      let pPrev = 1;
+      let pCur = 0;
+      for (let k = 2; k <= n; k++) {
+        const pNext = -((k - 1) * pPrev) / k;
+        pPrev = pCur;
+        pCur = pNext;
+      }
+      const dPn = n * pPrev;
+      nodes[i] = 0;
+      weights[i] = 2 / (dPn * dPn);
+      continue;
+    }
+
+    let x = Math.cos(Math.PI * (i + 0.75) / (n + 0.5));
+    let dPn = 1;
+    for (let iter = 0; iter < 20; iter++) {
+      let pPrev = 1;
+      let pCur = x;
+      for (let k = 2; k <= n; k++) {
+        const pNext = ((2 * k - 1) * x * pCur - (k - 1) * pPrev) / k;
+        pPrev = pCur;
+        pCur = pNext;
+      }
+      dPn = (n * (pPrev - x * pCur)) / (1 - x * x);
+      const dx = pCur / dPn;
+      x -= dx;
+      if (Math.abs(dx) <= 1e-15 && Math.abs(pCur) <= 1e-15) break;
+    }
+    const w = 2 / ((1 - x * x) * dPn * dPn);
+    nodes[i] = x;
+    nodes[n - 1 - i] = -x;
+    weights[i] = w;
+    weights[n - 1 - i] = w;
+  }
+
+  return { nodes, weights };
+}
+
+function clenshawCurtisWeights(n) {
+  const N = n - 1;
+  const weights = new Float64Array(n);
+  const half = Math.floor(N / 2);
+  for (let j = 0; j < n; j++) {
+    const tj = (Math.PI * j) / N;
+    let sum = 0;
+    for (let k = 1; k <= half; k++) {
+      const bk = 2 * k === N ? 1 : 2;
+      sum += (bk / (4 * k * k - 1)) * Math.cos(2 * k * tj);
+    }
+    const cj = j === 0 || j === N ? 1 : 2;
+    weights[j] = (cj / N) * (1 - sum);
+  }
+  return weights;
+}
+
+function fejer1Weights(n) {
+  const weights = new Float64Array(n);
+  const half = Math.floor((n - 1) / 2);
+  for (let j = 0; j < n; j++) {
+    const tj = (Math.PI * (j + 0.5)) / n;
+    let sum = 0;
+    for (let k = 1; k <= half; k++) {
+      sum += (2 / (4 * k * k - 1)) * Math.cos(2 * k * tj);
+    }
+    weights[j] = (2 / n) * (1 - sum);
+  }
+  return weights;
+}
+
+// Auto-detect latitude quadrature on colatitudes theta in [0, pi]:
+// 1. Gauss-Legendre -> exact SHT up to lmax = n - 1
+// 2. Clenshaw-Curtis (uniform including poles) -> exact up to floor((n - 1) / 2)
+// 3. Fejer-1 (midpoint uniform, poles excluded) -> exact up to floor((n - 1) / 2)
+// 4. General positive cell-boundary Delta(-cos theta) weights summing to 2.
+export function detectLatitudeQuadrature(thetaInput, nthetaFallback = null) {
+  let theta;
+  if (thetaInput == null) {
+    if (!Number.isInteger(nthetaFallback) || nthetaFallback < 2) {
+      throw new Error("Latitude coordinates require at least two colatitude points.");
+    }
+    theta = Float64Array.from({ length: nthetaFallback }, (_, j) => (Math.PI * j) / (nthetaFallback - 1));
+  } else {
+    theta = Float64Array.from(thetaInput, Number);
+  }
+  const n = theta.length;
+  if (n < 2) throw new Error("Latitude coordinates require at least two colatitude points.");
+  for (let j = 0; j < n; j++) {
+    if (!Number.isFinite(theta[j]) || theta[j] < -1e-6 || theta[j] > Math.PI + 1e-6) {
+      throw new Error("Latitude coordinates must be finite colatitudes in [0, pi].");
+    }
+    if (j > 0 && !(theta[j] > theta[j - 1])) {
+      throw new Error("Latitude coordinates must be strictly increasing from north to south.");
+    }
+  }
+
+  const gl = gaussLegendreNodesWeights(n);
+  let maxErrGL = 0;
+  for (let j = 0; j < n; j++) {
+    const err = Math.abs(theta[j] - Math.acos(gl.nodes[j]));
+    if (err > maxErrGL) maxErrGL = err;
+  }
+  if (maxErrGL < 1e-4) {
+    const sinTheta = Float64Array.from(gl.nodes, x => Math.sqrt(Math.max(0, 1 - x * x)));
+    return {
+      kind: "gauss-legendre",
+      cosTheta: gl.nodes,
+      sinTheta,
+      weights: gl.weights,
+      symmetric: true,
+      exactLmax: n - 1,
+    };
+  }
+
+  if (n >= 3) {
+    let maxErrCC = 0;
+    for (let j = 0; j < n; j++) {
+      const err = Math.abs(theta[j] - (Math.PI * j) / (n - 1));
+      if (err > maxErrCC) maxErrCC = err;
+    }
+    if (maxErrCC < 1e-4) {
+      const cosTheta = Float64Array.from({ length: n }, (_, j) => Math.cos((Math.PI * j) / (n - 1)));
+      cosTheta[0] = 1;
+      cosTheta[n - 1] = -1;
+      if (n % 2 === 1) cosTheta[(n - 1) / 2] = 0;
+      const sinTheta = Float64Array.from(cosTheta, x => Math.sqrt(Math.max(0, 1 - x * x)));
+      return {
+        kind: "clenshaw-curtis",
+        cosTheta,
+        sinTheta,
+        weights: clenshawCurtisWeights(n),
+        symmetric: true,
+        exactLmax: Math.floor((n - 1) / 2),
+      };
+    }
+  }
+
+  let maxErrF1 = 0;
+  for (let j = 0; j < n; j++) {
+    const err = Math.abs(theta[j] - (Math.PI * (j + 0.5)) / n);
+    if (err > maxErrF1) maxErrF1 = err;
+  }
+  if (maxErrF1 < 1e-4) {
+    const cosTheta = Float64Array.from({ length: n }, (_, j) => Math.cos((Math.PI * (j + 0.5)) / n));
+    if (n % 2 === 1) cosTheta[(n - 1) / 2] = 0;
+    const sinTheta = Float64Array.from(cosTheta, x => Math.sqrt(Math.max(0, 1 - x * x)));
+    return {
+      kind: "fejer-1",
+      cosTheta,
+      sinTheta,
+      weights: fejer1Weights(n),
+      symmetric: true,
+      exactLmax: Math.floor((n - 1) / 2),
+    };
+  }
+
+  // General positive cell-boundary Delta(-cos theta) weights summing to 2.
+  const cosTheta = Float64Array.from(theta, t => Math.cos(t));
+  const sinTheta = Float64Array.from(theta, t => Math.sin(Math.max(0, Math.min(Math.PI, t))));
+  const weights = new Float64Array(n);
+  let upper = 1;
+  for (let j = 0; j < n; j++) {
+    const lower = j + 1 < n ? Math.cos(0.5 * (theta[j] + theta[j + 1])) : -1;
+    weights[j] = Math.max(0, upper - lower);
+    upper = lower;
+  }
+  let symmetric = true;
+  for (let j = 0; j < Math.floor(n / 2); j++) {
+    const k = n - 1 - j;
+    if (Math.abs(theta[j] + theta[k] - Math.PI) > 1e-5
+      || Math.abs(weights[j] - weights[k]) > 1e-5 * Math.max(weights[j], weights[k], 1e-12)) {
+      symmetric = false;
+      break;
+    }
+  }
+  if (symmetric && n % 2 === 1 && Math.abs(theta[(n - 1) / 2] - Math.PI / 2) > 1e-5) {
+    symmetric = false;
+  }
+  return {
+    kind: "cell-cos-theta",
+    cosTheta,
+    sinTheta,
+    weights,
+    symmetric,
+    exactLmax: Math.floor((n - 1) / 2),
+  };
+}
+
+// Exact piecewise-linear integration of g(r) * r^2 dr over sorted radii r_0 < ... < r_{K-1}.
+// Exact for g(r) = 1 (total = (r_max^3 - r_min^3) / 3) and g(r) = r (total = (r_max^4 - r_min^4) / 4).
+export function radialVolumeWeights(radii) {
+  const n = radii.length;
+  if (n === 0) throw new Error("Radial volume integration requires at least one radius.");
+  const raw = new Float64Array(n);
+  if (n === 1) {
+    raw[0] = 1;
+    return { weights: new Float64Array([1]), rawWeights: raw, totalVolumeFactor: 1 };
+  }
+  for (let k = 0; k < n - 1; k++) {
+    const a = Number(radii[k]);
+    const b = Number(radii[k + 1]);
+    const h = b - a;
+    if (!(h > 0)) throw new Error("Radial coordinates must be strictly increasing.");
+    raw[k] += (h / 12) * (3 * a * a + 2 * a * b + b * b);
+    raw[k + 1] += (h / 12) * (a * a + 2 * a * b + 3 * b * b);
+  }
+  let total = 0;
+  for (let k = 0; k < n; k++) total += raw[k];
+  const weights = Float64Array.from(raw, w => w / total);
+  return { weights, rawWeights: raw, totalVolumeFactor: total };
+}
+
+function fftRadix2(re, im, inverse) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  const sign = inverse ? 1 : -1;
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const angle = (sign * TAU) / len;
+    const wStepRe = Math.cos(angle);
+    const wStepIm = Math.sin(angle);
+    for (let start = 0; start < n; start += len) {
+      let wRe = 1;
+      let wIm = 0;
+      for (let k = 0; k < half; k++) {
+        const i = start + k;
+        const j = i + half;
+        const uRe = re[i];
+        const uIm = im[i];
+        const vRe = re[j] * wRe - im[j] * wIm;
+        const vIm = re[j] * wIm + im[j] * wRe;
+        re[i] = uRe + vRe;
+        im[i] = uIm + vIm;
+        re[j] = uRe - vRe;
+        im[j] = uIm - vIm;
+        const nextRe = wRe * wStepRe - wIm * wStepIm;
+        wIm = wRe * wStepIm + wIm * wStepRe;
+        wRe = nextRe;
+      }
+    }
+  }
+  if (inverse) {
+    const invN = 1 / n;
+    for (let i = 0; i < n; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
+    }
+  }
+}
+
+// Exact O(N log N) real-to-complex average Fourier transform for any N >= 2:
+// out[m] = (1 / N) * sum_{k=0}^{N-1} row[k] * exp(-i * 2*pi*m*k / N), m = 0..mCount-1.
+export function createRealFftPlan(n) {
+  if (!Number.isInteger(n) || n < 2) {
+    throw new Error("Azimuthal FFT requires at least two longitude points.");
+  }
+  const invN = 1 / n;
+  if (isPowerOfTwo(n)) {
+    const re = new Float64Array(n);
+    const im = new Float64Array(n);
+    return {
+      n,
+      transform(row, outRe, outIm, mCount) {
+        for (let k = 0; k < n; k++) {
+          re[k] = row[k];
+          im[k] = 0;
+        }
+        fftRadix2(re, im, false);
+        for (let m = 0; m < mCount; m++) {
+          outRe[m] = re[m] * invN;
+          outIm[m] = im[m] * invN;
+        }
+      },
+    };
+  }
+
+  // Bluestein chirp-z algorithm for arbitrary non-power-of-2 N.
+  const mLen = nextPowerOfTwo(2 * n - 1);
+  const chirpRe = new Float64Array(n);
+  const chirpIm = new Float64Array(n);
+  const bRe = new Float64Array(mLen);
+  const bIm = new Float64Array(mLen);
+  const aRe = new Float64Array(mLen);
+  const aIm = new Float64Array(mLen);
+
+  for (let k = 0; k < n; k++) {
+    const mod = (k * k) % (2 * n);
+    const angle = (Math.PI * mod) / n;
+    chirpRe[k] = Math.cos(angle);
+    chirpIm[k] = -Math.sin(angle);
+  }
+  bRe[0] = 1;
+  bIm[0] = 0;
+  for (let k = 1; k < n; k++) {
+    bRe[k] = chirpRe[k];
+    bIm[k] = -chirpIm[k];
+    bRe[mLen - k] = chirpRe[k];
+    bIm[mLen - k] = -chirpIm[k];
+  }
+  fftRadix2(bRe, bIm, false);
+
+  return {
+    n,
+    transform(row, outRe, outIm, mCount) {
+      aRe.fill(0);
+      aIm.fill(0);
+      for (let k = 0; k < n; k++) {
+        const v = row[k];
+        aRe[k] = v * chirpRe[k];
+        aIm[k] = v * chirpIm[k];
+      }
+      fftRadix2(aRe, aIm, false);
+      for (let i = 0; i < mLen; i++) {
+        const tRe = aRe[i] * bRe[i] - aIm[i] * bIm[i];
+        const tIm = aRe[i] * bIm[i] + aIm[i] * bRe[i];
+        aRe[i] = tRe;
+        aIm[i] = tIm;
+      }
+      fftRadix2(aRe, aIm, true);
+      for (let m = 0; m < mCount; m++) {
+        const cRe = aRe[m];
+        const cIm = aIm[m];
+        outRe[m] = (cRe * chirpRe[m] - cIm * chirpIm[m]) * invN;
+        outIm[m] = (cRe * chirpIm[m] + cIm * chirpRe[m]) * invN;
+      }
+    },
+  };
+}
+
+function createAzimuthalPlan(phi, nphi) {
+  const weights = longitudeWeights(phi, nphi);
+  let uniform = true;
+  if (phi != null) {
+    const step = TAU / nphi;
+    const tol = 1e-5 * step + 1e-6;
+    for (let k = 0; k < nphi; k++) {
+      const gap = k + 1 < nphi ? phi[k + 1] - phi[k] : phi[0] + TAU - phi[k];
+      if (Math.abs(gap - step) > tol) {
+        uniform = false;
+        break;
+      }
+    }
+  }
+  if (uniform) {
+    const fft = createRealFftPlan(nphi);
+    return {
+      uniform: true,
+      weights,
+      transform: fft.transform,
+    };
+  }
+  // Weighted direct Fourier transform for nonuniform periodic longitude grids.
+  const phiArr = Float64Array.from(phi, Number);
+  return {
+    uniform: false,
+    weights,
+    transform(row, outRe, outIm, mCount) {
+      let sum0 = 0;
+      for (let k = 0; k < nphi; k++) sum0 += weights[k] * row[k];
+      outRe[0] = sum0;
+      outIm[0] = 0;
+      for (let m = 1; m < mCount; m++) {
+        let re = 0;
+        let im = 0;
+        for (let k = 0; k < nphi; k++) {
+          const wv = weights[k] * row[k];
+          const ang = m * phiArr[k];
+          re += wv * Math.cos(ang);
+          im -= wv * Math.sin(ang);
+        }
+        outRe[m] = re;
+        outIm[m] = im;
+      }
+    },
+  };
+}
+
+// Precompute log-constants for the diagonal seed P_m^m(x) = exp(seedLog[m]) * sin(theta)^m
+// normalized so (1/2) * int_{-1}^1 [P_l^m(x)]^2 dx = 1.
+function makeSeedLogConstants(mmax) {
+  const seedLog = new Float64Array(mmax + 1);
+  seedLog[0] = 0;
+  for (let m = 1; m <= mmax; m++) {
+    seedLog[m] = seedLog[m - 1] + 0.5 * Math.log((2 * m + 1) / (2 * m));
+  }
+  return seedLog;
+}
+
+// Compute unit-sphere-orthonormal P_l^m(x) for l = m..lmax at a single latitude (x, sinTheta)
+// using Holmes-Featherstone scaling to prevent underflow at large m near the poles.
+// Returns the first index k where P_{m+k}^m is non-zero (or len if all underflowed).
+function fillLegendreColumn(m, lmax, x, sinTheta, seedLogM, aCoeff, bCoeff, out) {
+  const len = lmax - m + 1;
+  out.fill(0, 0, len);
+  if (m > 0 && sinTheta <= 0) return len;
+
+  let ex = 0;
+  let firstNz = len;
+  let pPrev;
+  if (m === 0) {
+    pPrev = 1;
+  } else {
+    const lnVal = seedLogM + m * Math.log(sinTheta);
+    if (lnVal >= -600) {
+      pPrev = Math.exp(lnVal);
+    } else {
+      ex = Math.ceil((-lnVal - 600) / LOG_SCALE);
+      pPrev = Math.exp(lnVal + ex * LOG_SCALE);
+    }
+  }
+  if (ex === 0) {
+    out[0] = pPrev;
+    firstNz = 0;
+  }
+  if (len === 1) return firstNz;
+
+  let pCur = Math.sqrt(2 * m + 3) * x * pPrev;
+  while (ex > 0 && Math.max(Math.abs(pCur), Math.abs(pPrev)) > 1e100) {
+    pCur *= INV_SCALE;
+    pPrev *= INV_SCALE;
+    ex -= 1;
+  }
+  if (ex === 0) {
+    out[1] = pCur;
+    if (firstNz === len) firstNz = 1;
+  }
+
+  for (let k = 2; k < len; k++) {
+    const pNext = aCoeff[k] * x * pCur - bCoeff[k] * pPrev;
+    pPrev = pCur;
+    pCur = pNext;
+    while (ex > 0 && Math.max(Math.abs(pCur), Math.abs(pPrev)) > 1e100) {
+      pCur *= INV_SCALE;
+      pPrev *= INV_SCALE;
+      ex -= 1;
+    }
+    if (ex === 0) {
+      out[k] = pCur;
+      if (firstNz === len) firstNz = k;
+    }
+  }
+  return firstNz;
+}
+
+function buildRecurrenceCoeffs(m, lmax, aCoeff, bCoeff) {
+  const len = lmax - m + 1;
+  for (let k = 2; k < len; k++) {
+    const l = m + k;
+    const denom = (l - m) * (l + m);
+    aCoeff[k] = Math.sqrt(((2 * l - 1) * (2 * l + 1)) / denom);
+    bCoeff[k] = Math.sqrt(((2 * l + 1) * (l - m - 1) * (l + m - 1)) / ((2 * l - 3) * denom));
+  }
+}
+
+export function resolveSpectrumLmax(ntheta, nphi, quad, requestedLmax = 0) {
+  const nyquistPhi = Math.floor((nphi - 1) / 2);
+  const maxSafe = Math.max(0, Math.min(ntheta - 1, nyquistPhi));
+  const auto = Math.max(0, Math.min(quad.exactLmax, nyquistPhi));
+  const req = Math.round(Number(requestedLmax) || 0);
+  if (req <= 0) return auto;
+  return Math.max(1, Math.min(req, maxSafe));
+}
+
+// Core multi-shell spherical harmonic analyzer. Evaluates associated Legendre functions
+// once per (m, latitude) across a chunk of radial shells for high speed and low memory.
+function computeShellsSpectrum({
+  ntheta, nphi, shellCount, readValue, quad, azPlan, lmax, radialWeights, includeRadialMaps = false,
+}, report = () => {}) {
+  const pmMax = Math.floor(nphi / 2);
+  const pmCount = pmMax + 1;
+  const shtMmax = Math.min(lmax, Math.floor((nphi - 1) / 2));
+  const shtMCount = shtMmax + 1;
+  const lCount = lmax + 1;
+
+  const Pl = new Float64Array(lCount);
+  const PlSym = new Float64Array(lCount);
+  const PlAsym = new Float64Array(lCount);
+  const Pm = new Float64Array(pmCount);
+  const radialMeanSq = new Float64Array(shellCount);
+  const radialPl = includeRadialMaps ? new Float64Array(shellCount * lCount) : null;
+  const radialPm = includeRadialMaps ? new Float64Array(shellCount * pmCount) : null;
+
+  let spatialMeanSq = 0;
+  let zonalPower = 0;
+
+  const { cosTheta, sinTheta, weights: latWeights, symmetric } = quad;
+  const nPairs = Math.floor(ntheta / 2);
+  const hasMid = symmetric && ntheta % 2 === 1;
+  const latRows = symmetric ? nPairs + (hasMid ? 1 : 0) : ntheta;
+
+  const CHUNK = Math.min(shellCount, 32);
+  const rowBuf = new Float64Array(nphi);
+  const fftRe = new Float64Array(pmCount);
+  const fftIm = new Float64Array(pmCount);
+
+  // Per-chunk storage of azimuthal Fourier coefficients indexed by [m][chunkShell][latRow].
+  const chunkSize = CHUNK * latRows;
+  const evenRe = new Float64Array(shtMCount * chunkSize);
+  const evenIm = new Float64Array(shtMCount * chunkSize);
+  const oddRe = symmetric ? new Float64Array(shtMCount * nPairs * CHUNK) : null;
+  const oddIm = symmetric ? new Float64Array(shtMCount * nPairs * CHUNK) : null;
+  const tempRe = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+  const tempIm = symmetric ? new Float64Array(ntheta * shtMCount) : null;
+
+  const seedLog = makeSeedLogConstants(shtMmax);
+  const aCoeff = new Float64Array(lCount);
+  const bCoeff = new Float64Array(lCount);
+  const pCol = new Float64Array(lCount);
+  const cReChunk = new Float64Array(CHUNK * lCount);
+  const cImChunk = new Float64Array(CHUNK * lCount);
+  const phiWeights = azPlan.weights;
+
+  const totalSteps = Math.ceil(shellCount / CHUNK) * shtMCount;
+  let completedSteps = 0;
+
+  for (let s0 = 0; s0 < shellCount; s0 += CHUNK) {
+    const sLen = Math.min(CHUNK, shellCount - s0);
+
+    // Pass 1: Azimuthal FFT, spatial mean-square, and exact P(m) for shells [s0 .. s0 + sLen - 1].
+    for (let cs = 0; cs < sLen; cs++) {
+      const s = s0 + cs;
+      const rw = radialWeights[s];
+      let shellMeanSq = 0;
+      const shellPmOffset = includeRadialMaps ? s * pmCount : 0;
+
+      for (let it = 0; it < ntheta; it++) {
+        const wLatHalf = 0.5 * latWeights[it];
+        let rowSq = 0;
+        for (let ip = 0; ip < nphi; ip++) {
+          const v = readValue(s, it, ip);
+          if (!Number.isFinite(v)) {
+            throw new Error("Cannot compute spectrum of a field containing non-finite values.");
+          }
+          rowBuf[ip] = v;
+          rowSq += phiWeights[ip] * v * v;
+        }
+        shellMeanSq += wLatHalf * rowSq;
+        azPlan.transform(rowBuf, fftRe, fftIm, pmCount);
+
+        for (let m = 0; m < pmCount; m++) {
+          const mu = m === 0 || (nphi % 2 === 0 && m === pmMax) ? 1 : 2;
+          const p = mu * wLatHalf * (fftRe[m] * fftRe[m] + fftIm[m] * fftIm[m]);
+          Pm[m] += rw * p;
+          if (includeRadialMaps) radialPm[shellPmOffset + m] += p;
+        }
+
+        if (symmetric) {
+          const base = it * shtMCount;
+          for (let m = 0; m < shtMCount; m++) {
+            tempRe[base + m] = fftRe[m];
+            tempIm[base + m] = fftIm[m];
+          }
+        } else {
+          for (let m = 0; m < shtMCount; m++) {
+            const dst = (m * sLen + cs) * latRows + it;
+            evenRe[dst] = fftRe[m];
+            evenIm[dst] = fftIm[m];
+          }
+        }
+      }
+
+      radialMeanSq[s] = shellMeanSq;
+      spatialMeanSq += rw * shellMeanSq;
+
+      if (symmetric) {
+        for (let m = 0; m < shtMCount; m++) {
+          const evenShellBase = (m * sLen + cs) * latRows;
+          const oddShellBase = (m * sLen + cs) * nPairs;
+          for (let j = 0; j < nPairs; j++) {
+            const k = ntheta - 1 - j;
+            const nRe = tempRe[j * shtMCount + m];
+            const nIm = tempIm[j * shtMCount + m];
+            const sRe = tempRe[k * shtMCount + m];
+            const sIm = tempIm[k * shtMCount + m];
+            evenRe[evenShellBase + j] = nRe + sRe;
+            evenIm[evenShellBase + j] = nIm + sIm;
+            oddRe[oddShellBase + j] = nRe - sRe;
+            oddIm[oddShellBase + j] = nIm - sIm;
+          }
+          if (hasMid) {
+            evenRe[evenShellBase + nPairs] = tempRe[nPairs * shtMCount + m];
+            evenIm[evenShellBase + nPairs] = tempIm[nPairs * shtMCount + m];
+          }
+        }
+      }
+    }
+
+    // Pass 2: Shared-Legendre projection across all shells in this chunk.
+    for (let m = 0; m < shtMCount; m++) {
+      const len = lmax - m + 1;
+      const mu = m === 0 ? 1 : 2;
+      buildRecurrenceCoeffs(m, lmax, aCoeff, bCoeff);
+      cReChunk.fill(0, 0, sLen * len);
+      cImChunk.fill(0, 0, sLen * len);
+
+      for (let j = 0; j < latRows; j++) {
+        const firstNz = fillLegendreColumn(m, lmax, cosTheta[j], sinTheta[j], seedLog[m], aCoeff, bCoeff, pCol);
+        if (firstNz >= len) continue;
+        const wHalf = 0.5 * latWeights[j];
+
+        if (symmetric) {
+          const isMid = hasMid && j === nPairs;
+          const firstEven = firstNz + (firstNz & 1);
+          const firstOdd = firstNz + ((firstNz & 1) ? 0 : 1);
+          for (let cs = 0; cs < sLen; cs++) {
+            const evenIdx = (m * sLen + cs) * latRows + j;
+            const eRe = wHalf * evenRe[evenIdx];
+            const eIm = wHalf * evenIm[evenIdx];
+            const cBase = cs * len;
+            for (let k = firstEven; k < len; k += 2) {
+              const p = pCol[k];
+              cReChunk[cBase + k] += eRe * p;
+              cImChunk[cBase + k] += eIm * p;
+            }
+            if (!isMid) {
+              const oddIdx = (m * sLen + cs) * nPairs + j;
+              const oRe = wHalf * oddRe[oddIdx];
+              const oIm = wHalf * oddIm[oddIdx];
+              for (let k = firstOdd; k < len; k += 2) {
+                const p = pCol[k];
+                cReChunk[cBase + k] += oRe * p;
+                cImChunk[cBase + k] += oIm * p;
+              }
+            }
+          }
+        } else {
+          for (let cs = 0; cs < sLen; cs++) {
+            const idx = (m * sLen + cs) * latRows + j;
+            const fRe = wHalf * evenRe[idx];
+            const fIm = wHalf * evenIm[idx];
+            const cBase = cs * len;
+            for (let k = firstNz; k < len; k++) {
+              const p = pCol[k];
+              cReChunk[cBase + k] += fRe * p;
+              cImChunk[cBase + k] += fIm * p;
+            }
+          }
+        }
+      }
+
+      for (let cs = 0; cs < sLen; cs++) {
+        const s = s0 + cs;
+        const rw = radialWeights[s];
+        const cBase = cs * len;
+        const rPlOffset = includeRadialMaps ? s * lCount : 0;
+        for (let k = 0; k < len; k++) {
+          const l = m + k;
+          const cr = cReChunk[cBase + k];
+          const ci = cImChunk[cBase + k];
+          const p = mu * (cr * cr + ci * ci);
+          const wp = rw * p;
+          Pl[l] += wp;
+          if ((k & 1) === 0) PlSym[l] += wp;
+          else PlAsym[l] += wp;
+          if (m === 0) zonalPower += wp;
+          if (includeRadialMaps) radialPl[rPlOffset + l] += p;
+        }
+      }
+
+      completedSteps++;
+      if (completedSteps % 8 === 0 || completedSteps === totalSteps) {
+        report({ label: "Computing spectrum", fraction: completedSteps / Math.max(1, totalSteps) });
+      }
+    }
+  }
+
+  // Mauersberger-Lowes potential-field conversion: R(l) = ((2l + 1) / (l + 1)) * P_Br(l).
+  const RlLowes = new Float64Array(lCount);
+  let spectralSumL = 0;
+  let symTotal = 0;
+  for (let l = 0; l < lCount; l++) {
+    spectralSumL += Pl[l];
+    symTotal += PlSym[l];
+    RlLowes[l] = ((2 * l + 1) / (l + 1)) * Pl[l];
+  }
+  let spectralSumM = 0;
+  for (let m = 0; m < pmCount; m++) spectralSumM += Pm[m];
+
+  const parsevalRatioL = spatialMeanSq > 0 ? spectralSumL / spatialMeanSq : 1;
+  const parsevalRatioM = spatialMeanSq > 0 ? spectralSumM / spatialMeanSq : 1;
+  const zonalFraction = spectralSumL > 0 ? zonalPower / spectralSumL : 0;
+  const symFraction = spectralSumL > 0 ? symTotal / spectralSumL : 0;
+
+  return {
+    spectrum: true,
+    lmax,
+    mmax: pmMax,
+    quadrature: quad.kind,
+    phiUniform: azPlan.uniform,
+    ntheta,
+    nphi,
+    Pl,
+    PlSym,
+    PlAsym,
+    RlLowes,
+    Pm,
+    spatialMeanSq,
+    spectralSumL,
+    spectralSumM,
+    parsevalRatioL,
+    parsevalRatioM,
+    zonalFraction,
+    symFraction,
+    radialMeanSq,
+    radialPl,
+    radialPm,
+  };
+}
+
+export function computeSurfaceSpectrum({ values, theta, phi, ntheta, nphi, lmax = 0 }, report = () => {}) {
+  const nt = Number.isInteger(ntheta) ? ntheta : theta?.length;
+  const np = Number.isInteger(nphi) ? nphi : phi?.length;
+  if (!Number.isInteger(nt) || !Number.isInteger(np) || nt < 2 || np < 2) {
+    throw new Error("Surface spectrum requires valid (ntheta, nphi) dimensions.");
+  }
+  if (!values || values.length !== nt * np) {
+    throw new Error("Surface array length does not match ntheta * nphi.");
+  }
+  const quad = detectLatitudeQuadrature(theta, nt);
+  const azPlan = createAzimuthalPlan(phi, np);
+  const resolvedLmax = resolveSpectrumLmax(nt, np, quad, lmax);
+  const result = computeShellsSpectrum({
+    ntheta: nt,
+    nphi: np,
+    shellCount: 1,
+    readValue: (_s, it, ip) => values[it * np + ip],
+    quad,
+    azPlan,
+    lmax: resolvedLmax,
+    radialWeights: new Float64Array([1]),
+    includeRadialMaps: false,
+  }, report);
+  result.scope = "surface";
+  return result;
+}
+
+export function computeVolumeSpectrum({
+  field, metadata, coords, rMin = -Infinity, rMax = Infinity, lmax = 0, includeRadialMaps = true,
+}, report = () => {}) {
+  const { nr, ntheta, nphi } = metadata || {};
+  if (![nr, ntheta, nphi].every(n => Number.isInteger(n) && n >= 2)) {
+    throw new Error("Volume spectrum requires valid (nr, ntheta, nphi) dimensions.");
+  }
+  const expected = nr * ntheta * nphi;
+  const sourceLen = field?.mode
+    ? (field.mode === "mean" ? field.mean?.length * field.nphi : field.source?.length)
+    : field?.length;
+  if (sourceLen !== expected) {
+    throw new Error("Volume dimensions do not match the field.");
+  }
+
+  const rAxis = coords?.r
+    ? Float64Array.from(coords.r, Number)
+    : Float64Array.from({ length: nr }, (_, ir) => {
+        const ri = Number(metadata.r_inner ?? 0);
+        const ro = Number(metadata.r_outer ?? 1);
+        return ri + ((ro - ri) * ir) / (nr - 1);
+      });
+  const rScale = Math.max(1, Math.abs(rAxis[rAxis.length - 1]) || 1);
+  const tol = 1e-9 * rScale;
+
+  const shellIndices = [];
+  const shellRadii = [];
+  for (let ir = 0; ir < nr; ir++) {
+    const r = rAxis[ir];
+    if (r >= rMin - tol && r <= rMax + tol) {
+      shellIndices.push(ir);
+      shellRadii.push(r);
+    }
+  }
+  if (shellIndices.length === 0) {
+    throw new Error("No radial shells fall inside the requested radial range.");
+  }
+
+  const quad = detectLatitudeQuadrature(coords?.theta ?? null, ntheta);
+  const azPlan = createAzimuthalPlan(coords?.phi ?? null, nphi);
+  const resolvedLmax = resolveSpectrumLmax(ntheta, nphi, quad, lmax);
+  const radii = Float64Array.from(shellRadii);
+  const { weights: rWeights } = radialVolumeWeights(radii);
+  const stride = ntheta * nphi;
+
+  const result = computeShellsSpectrum({
+    ntheta,
+    nphi,
+    shellCount: shellIndices.length,
+    readValue: (s, it, ip) => volumeDisplayValue(field, shellIndices[s] * stride + it * nphi + ip),
+    quad,
+    azPlan,
+    lmax: resolvedLmax,
+    radialWeights: rWeights,
+    includeRadialMaps,
+  }, report);
+  result.scope = "volume";
+  result.radii = radii;
+  result.rOuter = Number(metadata.r_outer) || radii[radii.length - 1] || 1;
+  result.shellCount = shellIndices.length;
+  return result;
+}
+
+export function spectrumToCsv(primary, options = {}) {
+  const mode = options.mode || "degree";
+  const secondary = options.secondary || null;
+  const label1 = String(options.label1 || "field1").replace(/,/g, ";");
+  const label2 = String(options.label2 || "field2").replace(/,/g, ";");
+
+  const lines = [];
+  if (mode === "depth-degree" && primary.radialPl && primary.radii) {
+    const rOuter = primary.rOuter || 1;
+    const cols = ["r_over_ro"];
+    for (let l = 0; l <= primary.lmax; l++) cols.push(`l_${l}`);
+    lines.push(cols.join(","));
+    const lCount = primary.lmax + 1;
+    for (let s = 0; s < primary.radii.length; s++) {
+      const row = [(primary.radii[s] / rOuter).toPrecision(8)];
+      for (let l = 0; l < lCount; l++) row.push(primary.radialPl[s * lCount + l].toExponential(8));
+      lines.push(row.join(","));
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  if (mode === "depth-order" && primary.radialPm && primary.radii) {
+    const rOuter = primary.rOuter || 1;
+    const cols = ["r_over_ro"];
+    for (let m = 0; m <= primary.mmax; m++) cols.push(`m_${m}`);
+    lines.push(cols.join(","));
+    const mCount = primary.mmax + 1;
+    for (let s = 0; s < primary.radii.length; s++) {
+      const row = [(primary.radii[s] / rOuter).toPrecision(8)];
+      for (let m = 0; m < mCount; m++) row.push(primary.radialPm[s * mCount + m].toExponential(8));
+      lines.push(row.join(","));
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  if (mode === "order") {
+    const header = ["m", `P_m(${label1})`];
+    if (secondary) header.push(`P_m(${label2})`);
+    lines.push(header.join(","));
+    const maxM = Math.max(primary.mmax, secondary ? secondary.mmax : 0);
+    for (let m = 0; m <= maxM; m++) {
+      const row = [String(m), m <= primary.mmax ? primary.Pm[m].toExponential(8) : ""];
+      if (secondary) row.push(m <= secondary.mmax ? secondary.Pm[m].toExponential(8) : "");
+      lines.push(row.join(","));
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  const header = [
+    "l",
+    `P_l(${label1})`,
+    `P_l_sym(${label1})`,
+    `P_l_asym(${label1})`,
+    `R_l_lowes(${label1})`,
+  ];
+  if (secondary) {
+    header.push(`P_l(${label2})`, `P_l_sym(${label2})`, `P_l_asym(${label2})`, `R_l_lowes(${label2})`);
+  }
+  lines.push(header.join(","));
+  const maxL = Math.max(primary.lmax, secondary ? secondary.lmax : 0);
+  for (let l = 0; l <= maxL; l++) {
+    const row = [
+      String(l),
+      l <= primary.lmax ? primary.Pl[l].toExponential(8) : "",
+      l <= primary.lmax ? primary.PlSym[l].toExponential(8) : "",
+      l <= primary.lmax ? primary.PlAsym[l].toExponential(8) : "",
+      l <= primary.lmax ? primary.RlLowes[l].toExponential(8) : "",
+    ];
+    if (secondary) {
+      row.push(
+        l <= secondary.lmax ? secondary.Pl[l].toExponential(8) : "",
+        l <= secondary.lmax ? secondary.PlSym[l].toExponential(8) : "",
+        l <= secondary.lmax ? secondary.PlAsym[l].toExponential(8) : "",
+        l <= secondary.lmax ? secondary.RlLowes[l].toExponential(8) : "",
+      );
+    }
+    lines.push(row.join(","));
+  }
+  return lines.join("\n") + "\n";
+}

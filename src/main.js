@@ -12,6 +12,7 @@ import { createMobileLayout } from "./mobile-layout.js";
 import * as THREE from "three";
 import { createSimulationTimeOverlay, simulationTimeLabel, TIME_BOX_POSITIONS } from "./simulation-time.js";
 import { createMollweideOverlay, sampleRadialSurface, surfaceRange as mollweideRange } from "./mollweide.js";
+import { createSpectrumOverlay, createSpectrumState } from "./spectrum-overlay.js";
 import { createOverlayFloater, OVERLAY_POSITION_OPTIONS } from "./overlay-floater.js";
 import { LongitudeAverageCache, longitudeDisplayField,
   volumeDisplayValue, longitudeFieldLabel } from "./longitude-average.js";
@@ -271,6 +272,20 @@ let mollweideRequest = null;
 const mollweideImageCache = new Map();
 const mollweideBuildPromises = new Map();
 let activeMollweideEntry = null;
+const spectrumState = createSpectrumState();
+const spectrumCache = new Map();
+let spectrumRequestVersion = 0;
+let spectrumShowController = null;
+const spectrumOverlay = createSpectrumOverlay({
+  onClose: () => {
+    spectrumState.show = false;
+    spectrumShowController?.updateDisplay();
+  },
+});
+function clearSpectrumCache() {
+  spectrumCache.clear();
+  spectrumOverlay.clear();
+}
 const timeFloater = createOverlayFloater({ label: "Simulation time", getSize: () => params.simulationTimeSize,
   minimum: 6, maximum: 96, zIndex: 11, onChange: ({ position, x, y, size }) => {
     Object.assign(params, { simulationTimePosition: position, simulationTimeX: x, simulationTimeY: y, simulationTimeSize: size });
@@ -3111,6 +3126,7 @@ function disposeHeavyPlaybackCaches() {
   heavyCacheGeneration++;
   mollweideBuildPromises.clear(); mollweideImageCache.clear();
   activeMollweideEntry = null; mollweideRequest = null; mollweideOverlay.clear();
+  if (typeof clearSpectrumCache === "function") clearSpectrumCache();
   isosurfaceBuildPromises.clear();
   fieldLineBuildPromises.clear();
   detachActiveIsosurfaces();
@@ -6476,6 +6492,269 @@ async function buildMollweideImage(context, ref, stops, generation) {
   });
 }
 
+// Experimental local spherical-spectrum analyzer (self-contained for easy removal).
+async function computeSingleFieldSpectrum(fieldName, context) {
+  const settings = context.params;
+  const isPhi = /^PHI:([1-4])$/.test(String(fieldName || ""));
+  const ref = resolveFieldSource(fieldName, settings);
+  const phiCalc = phiCalculation(fieldName, settings);
+  const surfaceInfo = isPhi ? null : ref.meta.surface_fields?.[ref.rawName];
+  const rOuter = Number(ref.meta.r_outer) || 1;
+  const scope = surfaceInfo ? "surface" : spectrumState.scope;
+  const reqLmax = Math.max(0, Math.round(Number(spectrumState.maxDegree) || 0));
+  const rLoFrac = Math.min(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
+  const rHiFrac = Math.max(Number(spectrumState.rMinRo) || 0, Number(spectrumState.rMaxRo) || 1);
+
+  const cacheKey = JSON.stringify([
+    ref.basePath, ref.rawName, phiCalc, surfaceInfo || null,
+    ref.meta.field_domains?.[ref.rawName] || null,
+    ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
+    scope, scope === "surface" ? roundedCacheNumber(spectrumState.radiusRo) : [roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac)],
+    reqLmax, settings.magneticVolumeDomain,
+  ]);
+  const cached = spectrumCache.get(cacheKey);
+  if (cached) return cached;
+
+  const fieldLabel = getDisplayFieldLabel(fieldName, settings);
+  let result, scopeLabel;
+  if (surfaceInfo) {
+    const values = await loadFloat32ForBase(ref.basePath, surfaceInfo.file, ref.meta.ntheta * ref.meta.nphi);
+    result = await runGeometryJob("surface-spectrum", {
+      values,
+      theta: ref.coords.theta,
+      phi: ref.coords.phi,
+      ntheta: ref.meta.ntheta,
+      nphi: ref.meta.nphi,
+      lmax: reqLmax,
+    }, `Computing spectrum: ${fieldLabel}`);
+    scopeLabel = `${surfaceInfo.surface || "stored"} surface`;
+  } else {
+    const volume = await loadDisplayField(fieldName, context, { requireCurrentContext: false });
+    const domain = fieldRadialDomain(
+      ref.meta,
+      ref.coords,
+      volume?.viewerDomain || {
+        ...ref.meta.field_domains?.[ref.rawName],
+        magnetic: /^(Br|Bt|Bp|Babs)(_|$)/.test(ref.rawName),
+      },
+      settings.magneticVolumeDomain
+    );
+    if (scope === "surface") {
+      const sample = sampleRadialSurface(volume, ref.coords, spectrumState.radiusRo * rOuter, domain.rMin, domain.rMax);
+      result = await runGeometryJob("surface-spectrum", {
+        values: sample.surface,
+        theta: ref.coords.theta,
+        phi: ref.coords.phi,
+        ntheta: ref.meta.ntheta,
+        nphi: ref.meta.nphi,
+        lmax: reqLmax,
+      }, `Computing spectrum: ${fieldLabel}`);
+      scopeLabel = `r/r_o = ${Number((sample.radius / rOuter).toPrecision(4))}${sample.clamped ? " (clamped)" : ""}`;
+    } else {
+      let rMin = Math.max(domain.rMin, rLoFrac * rOuter);
+      let rMax = Math.min(domain.rMax, rHiFrac * rOuter);
+      if (rMin > rMax) { rMin = domain.rMin; rMax = domain.rMax; }
+      const workerField = volume?.mode
+        ? (volume.mode === "mean"
+          ? { mean: volume.mean, mode: volume.mode, nphi: volume.nphi }
+          : { source: volume.source, mean: volume.mean, mode: volume.mode, nphi: volume.nphi })
+        : volume;
+      result = await runGeometryJob("volume-spectrum", {
+        field: workerField,
+        metadata: {
+          nr: ref.meta.nr, ntheta: ref.meta.ntheta, nphi: ref.meta.nphi,
+          r_inner: ref.meta.r_inner, r_outer: ref.meta.r_outer,
+        },
+        coords: ref.coords,
+        rMin,
+        rMax,
+        lmax: reqLmax,
+        includeRadialMaps: true,
+      }, `Computing volume spectrum: ${fieldLabel}`);
+      const r0 = result.radii?.[0] ?? rMin;
+      const r1 = result.radii?.[result.radii.length - 1] ?? rMax;
+      scopeLabel = `volume r/r_o ∈ [${(r0 / rOuter).toFixed(2)}, ${(r1 / rOuter).toFixed(2)}] (${result.shellCount} shells)`;
+    }
+  }
+
+  const unitText = typeof resolveFieldUnit === "function"
+    ? withCapturedRenderContext(context, () => resolveFieldUnit(fieldLabel, fieldName))
+    : "";
+  const entry = { result, label: fieldLabel, unit: unitText, scopeLabel };
+  if (spectrumCache.size >= 16) {
+    const oldest = spectrumCache.keys().next().value;
+    spectrumCache.delete(oldest);
+  }
+  spectrumCache.set(cacheKey, entry);
+  return entry;
+}
+
+async function rebuildSpectrum() {
+  const myVersion = ++spectrumRequestVersion;
+  if (!spectrumState.show || !metadata) {
+    spectrumOverlay.setVisible(false);
+    return;
+  }
+  spectrumOverlay.setVisible(true);
+  const available = Object.values(getMollweideFieldOptions());
+  if (!available.length) {
+    spectrumOverlay.update({ errorMessage: "No displayable fields in this dataset." });
+    return;
+  }
+  if (!available.includes(spectrumState.field)) spectrumState.field = available[0];
+  if (spectrumState.compareField && !available.includes(spectrumState.compareField)) {
+    spectrumState.compareField = "";
+  }
+
+  const context = captureRenderContext();
+  spectrumOverlay.update({
+    loadingMessage: `Computing ${spectrumState.scope === "volume" ? "volume " : ""}spectrum…`,
+  });
+  try {
+    const primary = await computeSingleFieldSpectrum(spectrumState.field, context);
+    if (myVersion !== spectrumRequestVersion || !spectrumState.show) return;
+    const secondary = spectrumState.compareField
+      ? await computeSingleFieldSpectrum(spectrumState.compareField, context)
+      : null;
+    if (myVersion !== spectrumRequestVersion || !spectrumState.show) return;
+    spectrumOverlay.update({
+      primary: primary.result,
+      secondary: secondary?.result || null,
+      label1: primary.label,
+      label2: secondary?.label || "",
+      unit1: primary.unit,
+      unit2: secondary?.unit || "",
+      scopeLabel1: primary.scopeLabel,
+      scopeLabel2: secondary?.scopeLabel || "",
+      plotMode: spectrumState.plotMode,
+      normalization: spectrumState.normalization,
+      scale: spectrumState.scale,
+      excludeZero: spectrumState.excludeZero,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" || myVersion !== spectrumRequestVersion) return;
+    console.error("Spectrum computation failed", err);
+    spectrumOverlay.update({ errorMessage: err?.message || String(err) });
+  }
+}
+
+function buildSpectrumControls(gui) {
+  const available = Object.values(getMollweideFieldOptions());
+  if (available.length > 0 && !available.includes(spectrumState.field)) {
+    spectrumState.field = chooseField(["Br", "Br_CMB_lmax13", "T", "C", "ur"], available);
+  }
+  if (spectrumState.compareField && !available.includes(spectrumState.compareField)) {
+    spectrumState.compareField = "";
+  }
+
+  const folder = gui.addFolder("Spectrum analyzer");
+  const refresh = debouncedViewerTask("Spectrum update", rebuildSpectrum);
+  spectrumShowController = folder.add(spectrumState, "show").name("Show spectrum").onChange(() => {
+    spectrumOverlay.setVisible(spectrumState.show);
+    if (spectrumState.show) refresh();
+  });
+
+  const fieldCtrl = folder.add(spectrumState, "field", getMollweideFieldOptions()).name("Field").onChange(() => {
+    syncControls();
+    if (spectrumState.show) refresh();
+  });
+  const compareCtrl = folder.add(spectrumState, "compareField", { None: "", ...getMollweideFieldOptions() })
+    .name("Compare with").onChange(() => {
+      syncControls();
+      if (spectrumState.show) refresh();
+    });
+  const scopeCtrl = folder.add(spectrumState, "scope", {
+    "Surface / radial r/r_o": "surface",
+    "Volume-integrated (r² dr)": "volume",
+  }).name("Region").onChange(() => {
+    syncControls();
+    if (spectrumState.show) refresh();
+  });
+  const radiusCtrl = folder.add(spectrumState, "radiusRo", 0, 1, 0.005).name("Radius r/r_o").onFinishChange(() => {
+    if (spectrumState.show) refresh();
+  });
+  const rMinCtrl = folder.add(spectrumState, "rMinRo", 0, 1, 0.01).name("Volume r min / r_o").onFinishChange(() => {
+    if (spectrumState.show) refresh();
+  });
+  const rMaxCtrl = folder.add(spectrumState, "rMaxRo", 0, 1, 0.01).name("Volume r max / r_o").onFinishChange(() => {
+    if (spectrumState.show) refresh();
+  });
+  const modeCtrl = folder.add(spectrumState, "plotMode", {
+    "Degree P(ℓ)": "degree",
+    "Order P(m)": "order",
+    "Both P(ℓ) & P(m)": "both",
+    "Symmetry split (sym / asym)": "symmetry",
+    "Depth × ℓ map P(r, ℓ)": "depth-degree",
+    "Depth × m map P(r, m)": "depth-order",
+  }).name("Plot").onChange(() => {
+    if ((spectrumState.plotMode === "depth-degree" || spectrumState.plotMode === "depth-order")
+      && spectrumState.scope !== "volume" && !isStoredSurfaceField(spectrumState.field)) {
+      spectrumState.scope = "volume";
+      scopeCtrl.updateDisplay();
+    }
+    syncControls();
+    if (spectrumState.show) refresh();
+  });
+  folder.add(spectrumState, "normalization", {
+    "Mean square P": "power",
+    "RMS amplitude √P": "rms",
+    "Normalized fraction": "fraction",
+    "Mauersberger–Lowes R(ℓ)": "lowes",
+  }).name("Normalization").onChange(() => { if (spectrumState.show) refresh(); });
+  folder.add(spectrumState, "scale", {
+    "Log–log": "log-log",
+    "Semilog-y": "semilog-y",
+    "Linear": "linear",
+  }).name("Axes scale").onChange(() => { if (spectrumState.show) refresh(); });
+  folder.add(spectrumState, "excludeZero").name("Exclude ℓ=0 / m=0").onChange(() => {
+    if (spectrumState.show) refresh();
+  });
+  folder.add(spectrumState, "maxDegree", 0, 512, 1).name("Max ℓ (0 = auto)").onFinishChange(() => {
+    if (spectrumState.show) refresh();
+  });
+
+  function isStoredSurfaceField(name) {
+    if (!name || /^PHI:([1-4])$/.test(String(name))) return false;
+    const ref = resolveFieldSource(name);
+    return Boolean(ref.meta.surface_fields?.[ref.rawName]);
+  }
+
+  function syncControls() {
+    const valid = Object.values(getMollweideFieldOptions());
+    if (valid.length && !valid.includes(spectrumState.field)) {
+      const m = /^PHI:([1-4])$/.exec(String(spectrumState.field || ""));
+      const src = m ? params[`phiAvg${m[1]}Field`] : null;
+      spectrumState.field = src && valid.includes(src) ? src : valid[0];
+      fieldCtrl.updateDisplay();
+    }
+    if (spectrumState.compareField && !valid.includes(spectrumState.compareField)) {
+      spectrumState.compareField = "";
+      compareCtrl.updateDisplay();
+    }
+    const storedOnly = isStoredSurfaceField(spectrumState.field)
+      && (!spectrumState.compareField || isStoredSurfaceField(spectrumState.compareField));
+    scopeCtrl.disable(storedOnly);
+    radiusCtrl.disable(storedOnly || spectrumState.scope !== "surface");
+    rMinCtrl.disable(storedOnly || spectrumState.scope !== "volume");
+    rMaxCtrl.disable(storedOnly || spectrumState.scope !== "volume");
+  }
+
+  phiAwareFieldControllers.push({
+    controller: fieldCtrl,
+    kind: "mollweide",
+    onRefresh: syncControls,
+  });
+  phiAwareFieldControllers.push({
+    controller: compareCtrl,
+    getOptions: () => ({ None: "", ...getMollweideFieldOptions() }),
+    onRefresh: syncControls,
+  });
+  enhanceChoice(fieldCtrl);
+  syncControls();
+  closeGuiFolder(folder);
+  return folder;
+}
+
 async function rebuildAllMeshes(options = {}) {
   if (metadata.surface_only && getVolumeFieldNames().length === 0) {
     // A saved volume-view preset must not revive meshes from the previous data.
@@ -6514,6 +6793,9 @@ async function rebuildAllMeshes(options = {}) {
   if (!renderContextIsCurrent(context)) return;
   if (includeHeavy && (!visibleOnly || params.showIsosurfaces)) await rebuildIsosurfaces();
   if (!renderContextIsCurrent(context)) return;
+  if (typeof rebuildSpectrum === "function" && typeof spectrumState !== "undefined" && spectrumState.show) {
+    void rebuildSpectrum();
+  }
 
   updateVisibility();
   setStatusSummary();
@@ -6984,7 +7266,7 @@ function refreshPhiAverageSelections() {
   if (typeof phiAwareFieldControllers !== "undefined") {
     for (let i = 0; i < phiAwareFieldControllers.length; i++) {
       const entry = phiAwareFieldControllers[i];
-      const nextOptions = optionsByKind[entry.kind] || volumeOptions;
+      const nextOptions = entry.getOptions ? entry.getOptions() : (optionsByKind[entry.kind] || volumeOptions);
       entry.controller = entry.controller.options(nextOptions);
       entry.controller.updateDisplay();
       entry.onRefresh?.();
@@ -7007,6 +7289,9 @@ function addPhiAverageCalculator(gui, fields) {
     ["meridian2", () => params.showMeridian2, () => isPhiField(params.meridian2Field) || isPhiField(params.meridian2LeftField), () => rebuildMeridian2()],
     ["isosurface", () => params.showIsosurfaces, () => isPhiField(params.isoField), () => rebuildIsosurfaces()],
     ["mollweide", () => params.showMollweide, () => isPhiField(params.mollweideField), () => rebuildMollweide()],
+    ["spectrum", () => typeof spectrumState !== "undefined" && spectrumState.show,
+      () => typeof spectrumState !== "undefined" && (isPhiField(spectrumState.field) || isPhiField(spectrumState.compareField)),
+      () => rebuildSpectrum()],
   ];
   const rebuild = debouncedViewerTask("φ calculator update", async () => {
     const slots = [...pendingSlots];
@@ -8197,6 +8482,7 @@ function buildGui() {
   mapFolder.add(params, "mollweidePosition", OVERLAY_POSITION_OPTIONS).name("Position").listen();
   mapFolder.add(params, "mollweideWidth", .1, .9, .01).name("Width / viewport").listen();
   closeGuiFolder(mapFolder);
+  buildSpectrumControls(gui);
   const timeFolder = sequenceFolder.addFolder("Simulation time box");
   timeFolder.add(params, "showSimulationTime").name("Show in view and exports");
   timeFolder.add(params, "simulationTimePosition", OVERLAY_POSITION_OPTIONS).name("Position").listen();

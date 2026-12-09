@@ -1,0 +1,994 @@
+import { spectrumToCsv } from "./spherical-spectrum.js";
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+export function createSpectrumState() {
+  return {
+    show: false,
+    field: "Br",
+    compareField: "",
+    scope: "surface",        // "surface" | "volume"
+    radiusRo: 1.0,
+    rMinRo: 0.0,
+    rMaxRo: 1.0,
+    plotMode: "degree",      // "degree" | "order" | "both" | "symmetry" | "depth-degree" | "depth-order"
+    normalization: "power",  // "power" | "rms" | "fraction" | "lowes"
+    scale: "log-log",        // "log-log" | "semilog-y" | "linear"
+    excludeZero: false,
+    maxDegree: 0,            // 0 = auto
+  };
+}
+
+// Perceptually uniform inferno-like stops for 2-D depth-spectrum heatmaps.
+const HEATMAP_STOPS = [
+  [0.00, [10, 8, 28]],
+  [0.20, [74, 16, 108]],
+  [0.42, [148, 38, 103]],
+  [0.64, [215, 76, 60]],
+  [0.82, [249, 152, 24]],
+  [1.00, [252, 250, 164]],
+];
+
+function sampleHeatmapRgb(t) {
+  const u = clamp(t, 0, 1);
+  for (let i = 1; i < HEATMAP_STOPS.length; i++) {
+    const [t1, c1] = HEATMAP_STOPS[i];
+    if (u <= t1 || i === HEATMAP_STOPS.length - 1) {
+      const [t0, c0] = HEATMAP_STOPS[i - 1];
+      const f = t1 > t0 ? (u - t0) / (t1 - t0) : 0;
+      return [
+        Math.round(c0[0] + (c1[0] - c0[0]) * f),
+        Math.round(c0[1] + (c1[1] - c0[1]) * f),
+        Math.round(c0[2] + (c1[2] - c0[2]) * f),
+      ];
+    }
+  }
+  return HEATMAP_STOPS[HEATMAP_STOPS.length - 1][1];
+}
+
+function formatSci(v, digits = 3) {
+  if (!Number.isFinite(v)) return "—";
+  if (v === 0) return "0";
+  const av = Math.abs(v);
+  if (av >= 1e4 || av < 1e-3) return v.toExponential(digits - 1);
+  return Number(v.toPrecision(digits)).toString();
+}
+
+function formatPowerTick(exp) {
+  const sup = String(exp).replace(/-/g, "−").replace(/[0-9]/g, d => "⁰¹²³⁴⁵⁶⁷⁸⁹"[Number(d)]);
+  return `10${sup}`;
+}
+
+export function spectrumYAxisLabel(normalization, plotMode, unitText = "") {
+  const u = unitText ? String(unitText).trim() : "";
+  if (normalization === "fraction") return "Fraction of total power";
+  if (normalization === "lowes" && plotMode !== "order" && plotMode !== "depth-order") {
+    return u ? `Mauersberger–Lowes R(ℓ) [${u}²]` : "Mauersberger–Lowes R(ℓ)";
+  }
+  if (normalization === "rms") {
+    return u ? `RMS amplitude √P [${u}]` : "RMS amplitude √P";
+  }
+  return u ? `Mean-square power P [${u}²]` : "Mean-square power P";
+}
+
+// Pure series builder: applies normalization, Mauersberger-Lowes conversion,
+// and consistent total-power denominators for symmetry splits.
+export function buildSpectrumSeries(result, {
+  axis = "degree",
+  component = "total", // "total" | "sym" | "asym"
+  normalization = "power",
+  excludeZero = false,
+  logX = false,
+} = {}) {
+  if (!result) return [];
+  const isDegree = axis === "degree";
+  const baseTotal = isDegree ? result.Pl : result.Pm;
+  const raw = !isDegree
+    ? result.Pm
+    : component === "sym"
+      ? result.PlSym
+      : component === "asym"
+        ? result.PlAsym
+        : result.Pl;
+
+  const start = excludeZero || logX ? 1 : 0;
+  let denom = 0;
+  if (normalization === "fraction") {
+    for (let k = start; k < baseTotal.length; k++) denom += Math.max(0, baseTotal[k]);
+    if (!(denom > 0)) denom = 1;
+  }
+
+  const points = [];
+  for (let k = start; k < raw.length; k++) {
+    let y = Math.max(0, raw[k]);
+    if (normalization === "lowes" && isDegree) {
+      y *= (2 * k + 1) / (k + 1);
+    } else if (normalization === "rms") {
+      y = Math.sqrt(y);
+    } else if (normalization === "fraction") {
+      y /= denom;
+    }
+    points.push({ x: k, y });
+  }
+  return points;
+}
+
+function niceLinearTicks(min, max, count = 5) {
+  if (!(max > min)) return [min];
+  const rawStep = (max - min) / Math.max(1, count);
+  const mag = 10 ** Math.floor(Math.log10(rawStep));
+  const norm = rawStep / mag;
+  const mult = norm <= 1.5 ? 1 : norm <= 3 ? 2 : norm <= 7 ? 5 : 10;
+  const step = mult * mag;
+  const start = Math.ceil(min / step) * step;
+  const ticks = [];
+  for (let v = start; v <= max + step * 1e-6; v += step) {
+    ticks.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+  }
+  return ticks;
+}
+
+function niceLogTicks(minExp, maxExp) {
+  const lo = Math.floor(minExp);
+  const hi = Math.ceil(maxExp);
+  const span = hi - lo;
+  const step = span <= 7 ? 1 : span <= 14 ? 2 : Math.ceil(span / 6);
+  const ticks = [];
+  for (let e = lo; e <= hi; e += step) ticks.push(e);
+  return ticks;
+}
+
+export function paintSpectrumCanvas(canvas, payload) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const dpr = payload.dpr || 1;
+  const width = payload.width || 540;
+  const height = payload.height || 340;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Clean light-paper plot background so PNG exports drop directly into papers/slides.
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+
+  const {
+    primary, secondary, label1, label2, unit1, unit2, scopeLabel1, scopeLabel2,
+    plotMode, normalization, scale, excludeZero, hoverPx, loadingMessage, errorMessage,
+  } = payload;
+
+  if (errorMessage) {
+    ctx.fillStyle = "#b42318";
+    ctx.font = "13px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(errorMessage, width / 2, height / 2, width - 32);
+    return null;
+  }
+
+  if (loadingMessage || !primary) {
+    ctx.fillStyle = "#475467";
+    ctx.font = "13px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(loadingMessage || "Select a field to compute its spherical spectrum…", width / 2, height / 2, width - 32);
+    return null;
+  }
+
+  if (plotMode === "depth-degree" || plotMode === "depth-order") {
+    return paintDepthHeatmap(ctx, width, height, payload);
+  }
+
+  return paint1DCurves(ctx, width, height, payload);
+}
+
+function paint1DCurves(ctx, width, height, payload) {
+  const {
+    primary, secondary, label1, label2, unit1, scopeLabel1,
+    plotMode, normalization, scale, excludeZero, hoverPx,
+  } = payload;
+
+  const logX = scale === "log-log";
+  const logY = scale !== "linear";
+
+  const curves = [];
+  if (plotMode === "degree") {
+    curves.push({
+      name: label1,
+      color: "#1d4ed8",
+      dash: [],
+      points: buildSpectrumSeries(primary, { axis: "degree", normalization, excludeZero, logX }),
+    });
+    if (secondary) {
+      curves.push({
+        name: label2,
+        color: "#dc2626",
+        dash: [],
+        points: buildSpectrumSeries(secondary, { axis: "degree", normalization, excludeZero, logX }),
+      });
+    }
+  } else if (plotMode === "order") {
+    curves.push({
+      name: label1,
+      color: "#1d4ed8",
+      dash: [],
+      points: buildSpectrumSeries(primary, { axis: "order", normalization, excludeZero, logX }),
+    });
+    if (secondary) {
+      curves.push({
+        name: label2,
+        color: "#dc2626",
+        dash: [],
+        points: buildSpectrumSeries(secondary, { axis: "order", normalization, excludeZero, logX }),
+      });
+    }
+  } else if (plotMode === "both") {
+    curves.push({
+      name: `${label1} P(ℓ)`,
+      color: "#1d4ed8",
+      dash: [],
+      points: buildSpectrumSeries(primary, { axis: "degree", normalization, excludeZero, logX }),
+    });
+    curves.push({
+      name: `${label1} P(m)`,
+      color: "#0d9488",
+      dash: [5, 3],
+      points: buildSpectrumSeries(primary, { axis: "order", normalization, excludeZero, logX }),
+    });
+    if (secondary) {
+      curves.push({
+        name: `${label2} P(ℓ)`,
+        color: "#dc2626",
+        dash: [],
+        points: buildSpectrumSeries(secondary, { axis: "degree", normalization, excludeZero, logX }),
+      });
+      curves.push({
+        name: `${label2} P(m)`,
+        color: "#d97706",
+        dash: [5, 3],
+        points: buildSpectrumSeries(secondary, { axis: "order", normalization, excludeZero, logX }),
+      });
+    }
+  } else if (plotMode === "symmetry") {
+    curves.push({
+      name: `${label1} total`,
+      color: "#111827",
+      dash: [],
+      points: buildSpectrumSeries(primary, { axis: "degree", component: "total", normalization, excludeZero, logX }),
+    });
+    curves.push({
+      name: "Sym (ℓ+m even)",
+      color: "#1d4ed8",
+      dash: [],
+      points: buildSpectrumSeries(primary, { axis: "degree", component: "sym", normalization, excludeZero, logX }),
+    });
+    curves.push({
+      name: "Antisym (ℓ+m odd)",
+      color: "#dc2626",
+      dash: [5, 3],
+      points: buildSpectrumSeries(primary, { axis: "degree", component: "asym", normalization, excludeZero, logX }),
+    });
+    if (secondary) {
+      curves.push({
+        name: `${label2} total`,
+        color: "#059669",
+        dash: [2, 2],
+        points: buildSpectrumSeries(secondary, { axis: "degree", component: "total", normalization, excludeZero, logX }),
+      });
+    }
+  }
+
+  let xMin = Infinity, xMax = -Infinity;
+  let yMax = 0, yMinPos = Infinity;
+  for (const curve of curves) {
+    for (const pt of curve.points) {
+      if (pt.x < xMin) xMin = pt.x;
+      if (pt.x > xMax) xMax = pt.x;
+      if (pt.y > yMax) yMax = pt.y;
+      if (pt.y > 0 && pt.y < yMinPos) yMinPos = pt.y;
+    }
+  }
+  if (!Number.isFinite(xMin) || xMax <= xMin) { xMin = logX ? 1 : 0; xMax = Math.max(2, xMin + 1); }
+
+  const pad = { left: 66, right: 18, top: 34, bottom: 44 };
+  const plotW = Math.max(80, width - pad.left - pad.right);
+  const plotH = Math.max(80, height - pad.top - pad.bottom);
+
+  const xLo = logX ? Math.log10(Math.max(1, xMin)) : xMin;
+  const xHi = logX ? Math.log10(Math.max(xMin + 1, xMax)) : xMax;
+  let yLo, yHi;
+  if (logY) {
+    if (yMax <= 0) {
+      yHi = 0; yLo = -6;
+    } else {
+      const topExp = Math.ceil(Math.log10(yMax * 1.15));
+      const floorCandidate = Number.isFinite(yMinPos) ? Math.floor(Math.log10(yMinPos)) : topExp - 6;
+      yHi = topExp;
+      yLo = Math.max(floorCandidate, topExp - 10);
+      if (yHi - yLo < 2) yLo = yHi - 2;
+    }
+  } else {
+    yLo = 0;
+    yHi = yMax > 0 ? yMax * 1.08 : 1;
+  }
+
+  const mapX = x => pad.left + ((logX ? Math.log10(Math.max(1, x)) : x) - xLo) / Math.max(1e-12, xHi - xLo) * plotW;
+  const mapY = y => {
+    if (logY) {
+      if (!(y > 0)) return pad.top + plotH + 20;
+      const ly = Math.log10(y);
+      return pad.top + (1 - (ly - yLo) / Math.max(1e-12, yHi - yLo)) * plotH;
+    }
+    return pad.top + (1 - (y - yLo) / Math.max(1e-12, yHi - yLo)) * plotH;
+  };
+
+  // Title
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "600 12.5px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  const headerText = secondary
+    ? `${label1} vs ${label2} · ${scopeLabel1}`
+    : `${label1} · ${scopeLabel1}`;
+  ctx.fillText(headerText, pad.left, 10, plotW);
+
+  // Gridlines & ticks
+  ctx.strokeStyle = "#e2e8f0";
+  ctx.lineWidth = 1;
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.fillStyle = "#334155";
+
+  // X ticks
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  if (logX) {
+    const minE = Math.floor(xLo);
+    const maxE = Math.ceil(xHi);
+    for (let e = minE; e <= maxE; e++) {
+      for (const mult of [1, 2, 3, 5]) {
+        const val = mult * (10 ** e);
+        if (val < xMin || val > xMax) continue;
+        const px = mapX(val);
+        ctx.strokeStyle = mult === 1 ? "#cbd5e1" : "#f1f5f9";
+        ctx.beginPath(); ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotH); ctx.stroke();
+        if (mult === 1 || (maxE - minE <= 1 && (mult === 2 || mult === 5))) {
+          ctx.fillText(String(val), px, pad.top + plotH + 6);
+        }
+      }
+    }
+  } else {
+    for (const tick of niceLinearTicks(xLo, xHi, 6)) {
+      if (tick < xLo - 1e-9 || tick > xHi + 1e-9) continue;
+      const px = mapX(tick);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.beginPath(); ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotH); ctx.stroke();
+      ctx.fillText(String(Math.round(tick)), px, pad.top + plotH + 6);
+    }
+  }
+
+  // Y ticks
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  if (logY) {
+    for (const e of niceLogTicks(yLo, yHi)) {
+      if (e < yLo - 1e-9 || e > yHi + 1e-9) continue;
+      const py = pad.top + (1 - (e - yLo) / Math.max(1e-12, yHi - yLo)) * plotH;
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.beginPath(); ctx.moveTo(pad.left, py); ctx.lineTo(pad.left + plotW, py); ctx.stroke();
+      ctx.fillText(formatPowerTick(e), pad.left - 7, py);
+    }
+  } else {
+    for (const tick of niceLinearTicks(yLo, yHi, 5)) {
+      if (tick < yLo - 1e-9 || tick > yHi + 1e-9) continue;
+      const py = mapY(tick);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.beginPath(); ctx.moveTo(pad.left, py); ctx.lineTo(pad.left + plotW, py); ctx.stroke();
+      ctx.fillText(formatSci(tick, 2), pad.left - 7, py);
+    }
+  }
+
+  // Plot frame
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(pad.left, pad.top, plotW, plotH);
+
+  // Axis labels
+  ctx.fillStyle = "#1e293b";
+  ctx.font = "500 11.5px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  const xLabel = plotMode === "order"
+    ? "Azimuthal order m"
+    : plotMode === "both"
+      ? "Harmonic index (ℓ or m)"
+      : "Spherical harmonic degree ℓ";
+  ctx.fillText(xLabel, pad.left + plotW / 2, height - 6);
+
+  ctx.save();
+  ctx.translate(15, pad.top + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText(spectrumYAxisLabel(normalization, plotMode, unit1), 0, 0);
+  ctx.restore();
+
+  // Clip & draw curves
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(pad.left, pad.top, plotW, plotH);
+  ctx.clip();
+
+  const floorY = logY ? 10 ** (yLo - 1) : -Infinity;
+  for (const curve of curves) {
+    ctx.strokeStyle = curve.color;
+    ctx.lineWidth = 1.9;
+    ctx.setLineDash(curve.dash);
+    ctx.beginPath();
+    let started = false;
+    for (const pt of curve.points) {
+      if (logY && !(pt.y > floorY)) {
+        started = false;
+        continue;
+      }
+      const px = mapX(pt.x);
+      const py = mapY(pt.y);
+      if (!started) { ctx.moveTo(px, py); started = true; }
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Small dots when curve has <= 48 points (e.g. lmax=13 CMB maps)
+    if (curve.points.length <= 48) {
+      ctx.setLineDash([]);
+      ctx.fillStyle = curve.color;
+      for (const pt of curve.points) {
+        if (logY && !(pt.y > floorY)) continue;
+        ctx.beginPath();
+        ctx.arc(mapX(pt.x), mapY(pt.y), 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // Legend (top-right inside plot)
+  if (curves.length > 1) {
+    ctx.font = "11px system-ui, sans-serif";
+    const lineH = 16;
+    const maxW = Math.max(...curves.map(c => ctx.measureText(c.name).width));
+    const boxW = Math.min(plotW - 12, maxW + 34);
+    const boxH = curves.length * lineH + 10;
+    const lx = pad.left + plotW - boxW - 6;
+    const ly = pad.top + 6;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 1;
+    ctx.fillRect(lx, ly, boxW, boxH);
+    ctx.strokeRect(lx, ly, boxW, boxH);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    curves.forEach((curve, i) => {
+      const cy = ly + 5 + i * lineH + lineH / 2;
+      ctx.strokeStyle = curve.color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash(curve.dash);
+      ctx.beginPath(); ctx.moveTo(lx + 7, cy); ctx.lineTo(lx + 23, cy); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#0f172a";
+      ctx.fillText(curve.name, lx + 28, cy, boxW - 34);
+    });
+  }
+
+  // Interactive hover crosshair & readout
+  let hoverInfo = null;
+  if (hoverPx && hoverPx.x >= pad.left && hoverPx.x <= pad.left + plotW
+    && hoverPx.y >= pad.top && hoverPx.y <= pad.top + plotH) {
+    const frac = (hoverPx.x - pad.left) / plotW;
+    const xRaw = logX ? 10 ** (xLo + frac * (xHi - xLo)) : xLo + frac * (xHi - xLo);
+    const k = clamp(Math.round(xRaw), Math.round(xMin), Math.round(xMax));
+    const px = mapX(k);
+    ctx.save();
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotH); ctx.stroke();
+    ctx.setLineDash([]);
+
+    const readings = [];
+    for (const curve of curves) {
+      const pt = curve.points.find(p => p.x === k);
+      if (!pt) continue;
+      readings.push({ name: curve.name, color: curve.color, value: pt.y });
+      if (!logY || pt.y > floorY) {
+        const py = mapY(pt.y);
+        if (py >= pad.top && py <= pad.top + plotH) {
+          ctx.fillStyle = curve.color;
+          ctx.beginPath(); ctx.arc(px, py, 3.8, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+    const sym = plotMode === "order" ? "m" : plotMode === "both" ? "ℓ/m" : "ℓ";
+    hoverInfo = { symbol: sym, index: k, readings };
+  }
+
+  return hoverInfo;
+}
+
+function paintDepthHeatmap(ctx, width, height, payload) {
+  const {
+    primary, secondary, label1, label2, unit1, plotMode, normalization, scale, excludeZero, hoverPx,
+  } = payload;
+  const isOrder = plotMode === "depth-order";
+  const hasMap1 = primary && primary.radii && (isOrder ? primary.radialPm : primary.radialPl);
+  if (!hasMap1) {
+    ctx.fillStyle = "#475467";
+    ctx.font = "12.5px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(
+      "Depth–spectrum map requires Scope → Volume-integrated on a 3-D volume field.",
+      width / 2, height / 2, width - 32
+    );
+    return null;
+  }
+
+  const hasMap2 = secondary && secondary.radii && (isOrder ? secondary.radialPm : secondary.radialPl);
+  const panels = hasMap2
+    ? [{ data: primary, title: label1 }, { data: secondary, title: label2 }]
+    : [{ data: primary, title: label1 }];
+
+  const logX = scale === "log-log";
+  const logC = scale !== "linear";
+  const startK = excludeZero || logX ? 1 : 0;
+
+  const cellValue = (data, arr, cols, s, k) => {
+    let v = Math.max(0, arr[s * cols + k]);
+    if (!isOrder && normalization === "lowes") v *= (2 * k + 1) / (k + 1);
+    else if (normalization === "rms") v = Math.sqrt(v);
+    else if (normalization === "fraction") {
+      const shellTotal = data.radialMeanSq?.[s] || 0;
+      v = shellTotal > 0 ? v / shellTotal : 0;
+    }
+    return v;
+  };
+
+  // Shared colour scale across panels so comparison differences are visually direct.
+  let maxVal = 0;
+  for (const panel of panels) {
+    const arr = isOrder ? panel.data.radialPm : panel.data.radialPl;
+    const cols = isOrder ? panel.data.mmax + 1 : panel.data.lmax + 1;
+    const rows = panel.data.radii.length;
+    for (let s = 0; s < rows; s++) {
+      for (let k = startK; k < cols; k++) {
+        const v = cellValue(panel.data, arr, cols, s, k);
+        if (v > maxVal) maxVal = v;
+      }
+    }
+  }
+  const cHi = logC ? (maxVal > 0 ? Math.log10(maxVal) : 0) : (maxVal || 1);
+  const cLo = logC ? cHi - 6 : 0;
+
+  const pad = { left: 56, right: 64, top: 28, bottom: 42 };
+  const gap = panels.length > 1 ? 26 : 0;
+  const plotW = Math.max(80, width - pad.left - pad.right);
+  const totalH = Math.max(80, height - pad.top - pad.bottom - gap);
+  const panelH = totalH / panels.length;
+
+  let hoverInfo = null;
+
+  panels.forEach((panel, pIdx) => {
+    const top = pad.top + pIdx * (panelH + gap);
+    const { data, title } = panel;
+    const arr = isOrder ? data.radialPm : data.radialPl;
+    const cols = isOrder ? data.mmax + 1 : data.lmax + 1;
+    const rows = data.radii.length;
+    const kMax = Math.max(startK + 1, cols - 1);
+    const rOuter = data.rOuter || 1;
+    const rMin = data.radii[0] / rOuter;
+    const rMax = data.radii[rows - 1] / rOuter;
+
+    // Panel title
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "600 12px system-ui, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(`${title} · ${isOrder ? "P(r, m)" : "P(r, ℓ)"}`, pad.left, top - 4, plotW);
+
+    // Render cells
+    const xLo = logX ? Math.log10(Math.max(1, startK)) : startK;
+    const xHi = logX ? Math.log10(Math.max(startK + 1, kMax)) : kMax;
+    const mapX = k => pad.left + ((logX ? Math.log10(Math.max(1, k)) : k) - xLo) / Math.max(1e-12, xHi - xLo) * plotW;
+
+    for (let s = 0; s < rows; s++) {
+      const rLo = s === 0 ? rMin : 0.5 * (data.radii[s - 1] + data.radii[s]) / rOuter;
+      const rHi = s === rows - 1 ? rMax : 0.5 * (data.radii[s] + data.radii[s + 1]) / rOuter;
+      const y1 = top + (1 - (rHi - rMin) / Math.max(1e-9, rMax - rMin)) * panelH;
+      const y2 = top + (1 - (rLo - rMin) / Math.max(1e-9, rMax - rMin)) * panelH;
+      const cellH = Math.max(1, y2 - y1 + 0.5);
+
+      for (let k = startK; k < cols; k++) {
+        const v = cellValue(data, arr, cols, s, k);
+        const t = logC
+          ? (v > 0 ? (Math.log10(v) - cLo) / Math.max(1e-9, cHi - cLo) : 0)
+          : (v - cLo) / Math.max(1e-9, cHi - cLo);
+        const rgb = sampleHeatmapRgb(t);
+        const x1 = k === startK ? pad.left : mapX(k - 0.5);
+        const x2 = k === cols - 1 ? pad.left + plotW : mapX(k + 0.5);
+        ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+        ctx.fillRect(x1, y1, Math.max(1, x2 - x1 + 0.5), cellH);
+      }
+    }
+
+    ctx.strokeStyle = "#475569";
+    ctx.lineWidth = 1.1;
+    ctx.strokeRect(pad.left, top, plotW, panelH);
+
+    // Y ticks (r / r_o)
+    ctx.fillStyle = "#334155";
+    ctx.font = "10.5px system-ui, sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const frac of [0, 0.5, 1]) {
+      const rv = rMin + frac * (rMax - rMin);
+      const py = top + (1 - frac) * panelH;
+      ctx.fillText(rv.toFixed(2), pad.left - 6, py);
+    }
+
+    // X ticks on bottom panel
+    if (pIdx === panels.length - 1) {
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      if (logX) {
+        const minE = Math.floor(xLo);
+        const maxE = Math.ceil(xHi);
+        for (let e = minE; e <= maxE; e++) {
+          for (const mult of [1, 2, 5]) {
+            const val = mult * (10 ** e);
+            if (val < startK || val > kMax) continue;
+            if (mult !== 1 && maxE - minE > 1) continue;
+            ctx.fillText(String(val), mapX(val), top + panelH + 6);
+          }
+        }
+      } else {
+        for (const tick of niceLinearTicks(startK, kMax, 6)) {
+          const k = Math.round(tick);
+          if (k < startK || k > kMax) continue;
+          ctx.fillText(String(k), mapX(k), top + panelH + 6);
+        }
+      }
+      ctx.fillStyle = "#1e293b";
+      ctx.font = "500 11.5px system-ui, sans-serif";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(isOrder ? "Azimuthal order m" : "Spherical harmonic degree ℓ", pad.left + plotW / 2, height - 6);
+    }
+
+    // Hover readout inside this heatmap panel
+    if (hoverPx && hoverPx.x >= pad.left && hoverPx.x <= pad.left + plotW
+      && hoverPx.y >= top && hoverPx.y <= top + panelH) {
+      const xf = (hoverPx.x - pad.left) / plotW;
+      const yf = 1 - (hoverPx.y - top) / panelH;
+      const kRaw = logX ? 10 ** (xLo + xf * (xHi - xLo)) : xLo + xf * (xHi - xLo);
+      const k = clamp(Math.round(kRaw), startK, cols - 1);
+      const targetR = rMin + yf * (rMax - rMin);
+      let bestS = 0, bestDist = Infinity;
+      for (let s = 0; s < rows; s++) {
+        const d = Math.abs(data.radii[s] / rOuter - targetR);
+        if (d < bestDist) { bestDist = d; bestS = s; }
+      }
+      const v = cellValue(data, arr, cols, bestS, k);
+      hoverInfo = {
+        symbol: isOrder ? "m" : "ℓ",
+        index: k,
+        rOverRo: data.radii[bestS] / rOuter,
+        readings: [{ name: title, color: "#1d4ed8", value: v }],
+      };
+    }
+  });
+
+  // Y-axis label
+  ctx.save();
+  ctx.translate(14, pad.top + totalH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillStyle = "#1e293b";
+  ctx.font = "500 11.5px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText("Radius r / r_o", 0, 0);
+  ctx.restore();
+
+  // Right vertical colourbar
+  const cbX = pad.left + plotW + 12;
+  const cbW = 12;
+  const cbTop = pad.top;
+  const cbH = totalH + gap;
+  for (let y = 0; y < Math.ceil(cbH); y++) {
+    const t = 1 - y / Math.max(1, cbH - 1);
+    const rgb = sampleHeatmapRgb(t);
+    ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+    ctx.fillRect(cbX, cbTop + y, cbW, 1.5);
+  }
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cbX, cbTop, cbW, cbH);
+  ctx.fillStyle = "#334155";
+  ctx.font = "10px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  for (const frac of [0, 0.5, 1]) {
+    const val = cLo + frac * (cHi - cLo);
+    const py = cbTop + (1 - frac) * cbH;
+    const text = logC ? formatPowerTick(Math.round(val)) : formatSci(val, 2);
+    ctx.fillText(text, cbX + cbW + 4, py);
+  }
+
+  return hoverInfo;
+}
+
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Floating, draggable, resizable Spectrum panel with HiDPI canvas, hover readout,
+// and one-click CSV / PNG export. Self-contained so the feature can be reverted cleanly.
+export function createSpectrumOverlay({ onClose, document: doc = document } = {}) {
+  const panel = doc.createElement("div");
+  panel.className = "spectrum-panel";
+  panel.hidden = true;
+  panel.style.left = "24px";
+  panel.style.bottom = "24px";
+  panel.style.width = "540px";
+
+  const header = doc.createElement("div");
+  header.className = "spectrum-panel-header";
+
+  const titleWrap = doc.createElement("div");
+  titleWrap.className = "spectrum-panel-title-wrap";
+  const titleEl = doc.createElement("span");
+  titleEl.className = "spectrum-panel-title";
+  titleEl.textContent = "Spectrum";
+  const badgeEl = doc.createElement("span");
+  badgeEl.className = "spectrum-panel-badge";
+  titleWrap.append(titleEl, badgeEl);
+
+  const actions = doc.createElement("div");
+  actions.className = "spectrum-panel-actions";
+  const csvBtn = doc.createElement("button");
+  csvBtn.type = "button"; csvBtn.textContent = "CSV"; csvBtn.title = "Download spectrum table as CSV";
+  const pngBtn = doc.createElement("button");
+  pngBtn.type = "button"; pngBtn.textContent = "PNG"; pngBtn.title = "Download high-resolution spectrum PNG";
+  const collapseBtn = doc.createElement("button");
+  collapseBtn.type = "button"; collapseBtn.textContent = "−"; collapseBtn.title = "Collapse / expand";
+  const closeBtn = doc.createElement("button");
+  closeBtn.type = "button"; closeBtn.textContent = "×"; closeBtn.title = "Hide spectrum panel";
+  actions.append(csvBtn, pngBtn, collapseBtn, closeBtn);
+  header.append(titleWrap, actions);
+
+  const body = doc.createElement("div");
+  body.className = "spectrum-panel-body";
+  const canvas = doc.createElement("canvas");
+  canvas.className = "spectrum-panel-canvas";
+  const readoutEl = doc.createElement("div");
+  readoutEl.className = "spectrum-panel-readout";
+  readoutEl.textContent = "Hover over the plot to inspect individual harmonic modes.";
+  const metaEl = doc.createElement("div");
+  metaEl.className = "spectrum-panel-meta";
+  body.append(canvas, readoutEl, metaEl);
+
+  const resizeHandle = doc.createElement("div");
+  resizeHandle.className = "spectrum-panel-resize";
+  resizeHandle.title = "Drag to resize";
+
+  panel.append(header, body, resizeHandle);
+  doc.body.appendChild(panel);
+
+  let latestPayload = null;
+  let hoverPx = null;
+  let plotHeight = 320;
+  let collapsed = false;
+
+  function render() {
+    if (panel.hidden || collapsed || !latestPayload) return;
+    const width = Math.max(320, Math.round(panel.clientWidth - 16));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const hoverInfo = paintSpectrumCanvas(canvas, {
+      ...latestPayload,
+      width,
+      height: plotHeight,
+      dpr,
+      hoverPx,
+    });
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${plotHeight}px`;
+
+    if (hoverInfo && hoverInfo.readings.length > 0) {
+      const prefix = hoverInfo.rOverRo !== undefined
+        ? `r/r_o = ${hoverInfo.rOverRo.toFixed(3)}, ${hoverInfo.symbol} = ${hoverInfo.index}`
+        : `${hoverInfo.symbol} = ${hoverInfo.index}`;
+      const parts = hoverInfo.readings.map(r => `${r.name}: ${formatSci(r.value, 4)}`);
+      if (hoverInfo.readings.length === 2 && hoverInfo.readings[0].value > 0) {
+        const ratio = hoverInfo.readings[1].value / hoverInfo.readings[0].value;
+        parts.push(`ratio: ${formatSci(ratio, 3)}×`);
+      }
+      readoutEl.textContent = `${prefix}  ·  ${parts.join("  |  ")}`;
+    } else if (latestPayload.primary) {
+      readoutEl.textContent = "Hover over the plot to inspect harmonic modes.";
+    } else {
+      readoutEl.textContent = "";
+    }
+  }
+
+  function updateMetadata(payload) {
+    const p = payload?.primary;
+    if (!p) {
+      badgeEl.textContent = payload?.loadingMessage ? "computing…" : "";
+      metaEl.textContent = "";
+      return;
+    }
+    const quadNames = {
+      "gauss-legendre": "Gauss–Legendre",
+      "clenshaw-curtis": "Clenshaw–Curtis",
+      "fejer-1": "Fejér-1",
+      "cell-cos-theta": "Δ(−cosθ)",
+    };
+    const qLabel = quadNames[p.quadrature] || p.quadrature;
+    const parseval = Number.isFinite(p.parsevalRatioL) ? p.parsevalRatioL.toFixed(4) : "—";
+    badgeEl.textContent = `${qLabel} · ℓ≤${p.lmax} · Parseval ${parseval}`;
+    const uSq = payload.unit1 ? ` ${payload.unit1}²` : "";
+    const parts = [
+      `⟨f²⟩ = ${formatSci(p.spatialMeanSq, 4)}${uSq}`,
+      `m=0: ${(p.zonalFraction * 100).toFixed(1)}%`,
+      `sym: ${(p.symFraction * 100).toFixed(1)}%`,
+      `asym: ${((1 - p.symFraction) * 100).toFixed(1)}%`,
+    ];
+    if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 0) {
+      parts.push(`P(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
+    }
+    metaEl.textContent = parts.join("  ·  ");
+  }
+
+  // Hover tracking
+  canvas.addEventListener("pointermove", event => {
+    const rect = canvas.getBoundingClientRect();
+    hoverPx = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    render();
+  });
+  canvas.addEventListener("pointerleave", () => {
+    hoverPx = null;
+    render();
+  });
+
+  // Drag panel by header
+  let drag = null;
+  header.addEventListener("pointerdown", event => {
+    if (event.target.closest("button") || event.button !== 0) return;
+    event.preventDefault();
+    const rect = panel.getBoundingClientRect();
+    panel.style.left = `${rect.left}px`;
+    panel.style.top = `${rect.top}px`;
+    panel.style.bottom = "";
+    panel.style.right = "";
+    drag = { id: event.pointerId, x0: event.clientX, y0: event.clientY, left: rect.left, top: rect.top };
+    header.setPointerCapture?.(event.pointerId);
+  });
+  header.addEventListener("pointermove", event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const left = clamp(drag.left + (event.clientX - drag.x0), 4, Math.max(4, window.innerWidth - panel.offsetWidth - 4));
+    const top = clamp(drag.top + (event.clientY - drag.y0), 4, Math.max(4, window.innerHeight - 40));
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+  });
+  const endDrag = event => {
+    if (drag && event.pointerId === drag.id) {
+      header.releasePointerCapture?.(drag.id);
+      drag = null;
+    }
+  };
+  header.addEventListener("pointerup", endDrag);
+  header.addEventListener("pointercancel", endDrag);
+
+  // Resize panel by bottom-right corner
+  let resize = null;
+  resizeHandle.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = panel.getBoundingClientRect();
+    panel.style.left = `${rect.left}px`;
+    panel.style.top = `${rect.top}px`;
+    panel.style.bottom = "";
+    resize = { id: event.pointerId, x0: event.clientX, y0: event.clientY, w0: rect.width, h0: plotHeight };
+    resizeHandle.setPointerCapture?.(event.pointerId);
+  });
+  resizeHandle.addEventListener("pointermove", event => {
+    if (!resize || event.pointerId !== resize.id) return;
+    const nextW = clamp(resize.w0 + (event.clientX - resize.x0), 360, Math.min(960, window.innerWidth - 16));
+    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), 220, Math.min(680, window.innerHeight - 110)));
+    panel.style.width = `${Math.round(nextW)}px`;
+    render();
+  });
+  const endResize = event => {
+    if (resize && event.pointerId === resize.id) {
+      resizeHandle.releasePointerCapture?.(resize.id);
+      resize = null;
+    }
+  };
+  resizeHandle.addEventListener("pointerup", endResize);
+  resizeHandle.addEventListener("pointercancel", endResize);
+
+  // Actions
+  csvBtn.addEventListener("click", () => {
+    if (!latestPayload?.primary) return;
+    const csv = spectrumToCsv(latestPayload.primary, {
+      mode: latestPayload.plotMode,
+      secondary: latestPayload.secondary,
+      label1: latestPayload.label1,
+      label2: latestPayload.label2,
+    });
+    const safe = String(latestPayload.label1 || "spectrum").replace(/[^a-z0-9._-]+/gi, "_");
+    triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `deepscope_spectrum_${safe}.csv`);
+  });
+
+  pngBtn.addEventListener("click", () => {
+    if (!latestPayload?.primary) return;
+    const exportCanvas = doc.createElement("canvas");
+    paintSpectrumCanvas(exportCanvas, {
+      ...latestPayload,
+      width: 1100,
+      height: 680,
+      dpr: 2,
+      hoverPx: null,
+    });
+    exportCanvas.toBlob(blob => {
+      if (!blob) return;
+      const safe = String(latestPayload.label1 || "spectrum").replace(/[^a-z0-9._-]+/gi, "_");
+      triggerDownload(blob, `deepscope_spectrum_${safe}.png`);
+    }, "image/png");
+  });
+
+  collapseBtn.addEventListener("click", () => {
+    collapsed = !collapsed;
+    body.hidden = collapsed;
+    resizeHandle.hidden = collapsed;
+    collapseBtn.textContent = collapsed ? "+" : "−";
+    if (!collapsed) render();
+  });
+
+  closeBtn.addEventListener("click", () => {
+    panel.hidden = true;
+    onClose?.();
+  });
+
+  return {
+    setVisible(visible) {
+      panel.hidden = !visible;
+      if (visible && !collapsed) render();
+    },
+    update(payload) {
+      latestPayload = payload;
+      updateMetadata(payload);
+      if (!panel.hidden && !collapsed) render();
+    },
+    clear() {
+      latestPayload = null;
+      hoverPx = null;
+      badgeEl.textContent = "";
+      readoutEl.textContent = "";
+      metaEl.textContent = "";
+    },
+    dispose() {
+      panel.remove();
+    },
+  };
+}

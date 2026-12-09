@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { computeLongitudeAverage } from "./longitude-average.js";
+import { computeSurfaceSpectrum, computeVolumeSpectrum } from "./spherical-spectrum.js";
 import { buildSphericalIsosurface } from "./isosurface-geometry.js";
 import { simplifyMagneticLine, estimateTubeBytes, makeMagneticTubeGeometry } from "./field-line-tubes.js";
 
@@ -30,6 +31,12 @@ export function geometryTransferList(result) {
   const buffers = new Set();
   for (const data of Array.isArray(result) ? result : [result]) {
     if (ArrayBuffer.isView(data)) { buffers.add(data.buffer); continue; }
+    if (data?.spectrum) {
+      for (const value of Object.values(data)) {
+        if (ArrayBuffer.isView(value)) buffers.add(value.buffer);
+      }
+      continue;
+    }
     if (!data?.attributes) continue;
     for (const attribute of Object.values(data.attributes)) buffers.add(attribute.array.buffer);
     if (data.index) buffers.add(data.index.buffer);
@@ -67,6 +74,8 @@ export function prepareTubeLines({ selected, settings, radius, limitBytes }, rep
 
 export function executeGeometryJob(type, payload, report = () => {}) {
   if (type === "longitude-average") return computeLongitudeAverage(payload, report);
+  if (type === "surface-spectrum") return computeSurfaceSpectrum(payload, report);
+  if (type === "volume-spectrum") return computeVolumeSpectrum(payload, report);
   if (type === "isosurface") return packGeometry(buildSphericalIsosurface(payload, report));
   if (type === "prepare-tubes") return prepareTubeLines(payload, report);
   if (type === "tubes") return payload.lines.map((line, i) => {
