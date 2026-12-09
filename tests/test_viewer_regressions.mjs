@@ -4819,4 +4819,77 @@ test("spectrum analyzer rejects invalid radial bounds (incl. rMax=0), prevents d
   assert.equal(overlayUpdates.at(-1).label2, "T");
   assert.ok(Math.abs(overlayUpdates.at(-1).primary.spatialMeanSq - 1.0) < 1e-5);
   assert.ok(Math.abs(overlayUpdates.at(-1).secondary.spatialMeanSq - 0.25) < 1e-5);
+
+  // 4. Vector disjoint component domains throw instead of substituting first component
+  const disjointMeta = {
+    ...fullMeta,
+    field_domains: {
+      ...fullMeta.field_domains,
+      ur: { r_min: 0.35, r_max: 0.5 },
+      ut: { r_min: 0.75, r_max: 1.0 },
+      up: { r_min: 0.75, r_max: 1.0 },
+    },
+  };
+  ctx.metadata = disjointMeta;
+  ctx.spectrumCache.clear();
+  ctx.spectrumState.scope = "volume";
+  ctx.spectrumState.rMinRo = 0.0;
+  ctx.spectrumState.rMaxRo = 1.0;
+  await assert.rejects(
+    () => ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext()),
+    /no overlapping radial domain/i,
+    "disjoint vector component radial domains must fail cleanly"
+  );
+
+  // 5. Delayed vector KE read (u_phi = r sin theta) during radius change 0.5 -> 0.9 -> 0.5 never poisons cache
+  ctx.metadata = fullMeta;
+  ctx.spectrumCache.clear();
+  const { gaussLegendreNodesWeights } = await import("../src/spherical-spectrum.js");
+  const glTheta = Array.from(gaussLegendreNodesWeights(4).nodes, Math.acos);
+  ctx.coords = { r: Float32Array.from(r), theta: Float32Array.from(glTheta), phi: Float32Array.from(phi) };
+  const zeroVol = new Float32Array(r.length * 4 * 4);
+  const upVol = new Float32Array(r.length * 4 * 4);
+  for (let ir = 0; ir < r.length; ir++) {
+    for (let it = 0; it < 4; it++) {
+      const val = r[ir] * Math.sin(glTheta[it]);
+      for (let ip = 0; ip < 4; ip++) upVol[(ir * 4 + it) * 4 + ip] = val;
+    }
+  }
+  let releaseVecRead = null;
+  let delayUpRead = false;
+  ctx.loadField = async (name) => {
+    if (name === "up" && delayUpRead) {
+      delayUpRead = false;
+      await new Promise(resolve => { releaseVecRead = resolve; });
+    }
+    if (name === "ur" || name === "ut") return zeroVol;
+    if (name === "up") return upVol;
+    if (name === "T") return volT;
+    if (name === "C") return volC;
+    return volBr;
+  };
+  ctx.spectrumState.scope = "surface";
+  ctx.spectrumState.field = "VEC:KE";
+  ctx.spectrumState.compareField = "";
+  ctx.spectrumState.radiusRo = 0.5;
+  delayUpRead = true;
+  const vecP05 = ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext());
+  await Promise.resolve();
+  ctx.spectrumState.radiusRo = 0.9;
+  releaseVecRead();
+  const vecFirst05 = await vecP05;
+  assert.ok(Math.abs(vecFirst05.result.spatialMeanSq - (0.25 / 3)) < 1e-5, `expected 0.5^2/3, got ${vecFirst05.result.spatialMeanSq}`);
+  const vecAt09 = await ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext());
+  assert.ok(Math.abs(vecAt09.result.spatialMeanSq - (0.81 / 3)) < 1e-5, `expected 0.9^2/3, got ${vecAt09.result.spatialMeanSq}`);
+  ctx.spectrumState.radiusRo = 0.5;
+  const vecCached05 = await ctx.computeSingleFieldSpectrum("VEC:KE", ctx.captureRenderContext());
+  assert.ok(Math.abs(vecCached05.result.spatialMeanSq - (0.25 / 3)) < 1e-5, "cached vector 0.5 must stay 0.5^2/3, not 0.9^2/3");
+
+  // 6. Velocity-only sequence frame preserves VEC:ME selection instead of substituting VEC:KE
+  ctx.spectrumState.field = "VEC:ME";
+  ctx.spectrumState.compareField = "";
+  ctx.metadata = { ...fullMeta, fields: { ur: "ur.f32", ut: "ut.f32", up: "up.f32" } };
+  await ctx.rebuildSpectrum();
+  assert.equal(ctx.spectrumState.field, "VEC:ME", "VEC:ME must never be silently replaced by VEC:KE");
+  assert.match(overlayUpdates.at(-1).errorMessage, /unavailable/i);
 });

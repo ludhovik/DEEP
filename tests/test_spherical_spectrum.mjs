@@ -905,7 +905,7 @@ test("asymmetric non-folded vector grid, KE/ME series normalizations, CSV export
     assert.ok(Math.abs(res.parsevalRatioL - 1) < 1e-6);
 
     // Series normalizations for vector energy:
-    // fraction: pol + tor === total === 1; RMS = sqrt(2*E) = sqrt(10); Lowes = 2*E = 10
+    // fraction: pol + tor === total === 1; RMS = sqrt(2*E) = sqrt(10); Lowes disabled for KE -> []
     const sPol = buildSpectrumSeries(res, { axis: "degree", component: "pol", normalization: "fraction", logX: true });
     const sTor = buildSpectrumSeries(res, { axis: "degree", component: "tor", normalization: "fraction", logX: true });
     const sRms = buildSpectrumSeries(res, { axis: "degree", normalization: "rms", logX: true });
@@ -918,23 +918,28 @@ test("asymmetric non-folded vector grid, KE/ME series normalizations, CSV export
     assert.ok(Math.abs(mPol[0].y - 0.4) < 1e-5);
     assert.ok(Math.abs(mTor[0].y - 0.6) < 1e-5);
     assert.ok(Math.abs(sRms[0].y - Math.sqrt(10)) < 1e-4);
-    assert.ok(Math.abs(sLowes[0].y - 10) < 1e-4);
+    assert.equal(res.RlLowes, null, "KE has no Mauersberger-Lowes potential spectrum");
+    assert.equal(sLowes.length, 0, "Lowes series is disabled for KE");
 
-    assert.match(spectrumYAxisLabel("power", "degree", "m/s", "KE"), /Kinetic energy E_K \[\(m\/s\)²\]/);
-    assert.match(spectrumYAxisLabel("power", "degree", "mT", "ME"), /Magnetic energy E_M \[mT²\]/);
-    assert.match(spectrumYAxisLabel("rms", "order", "m/s", "KE"), /RMS amplitude √\(2E\) \[m\/s\]/);
+    assert.match(spectrumYAxisLabel("power", "degree", "m/s", "KE"), /Raw ½⟨\|u\|²⟩ \[\(m\/s\)²\]/);
+    assert.match(spectrumYAxisLabel("power", "degree", "mT", "ME"), /Raw ½⟨\|B\|²⟩ \[mT²\]/);
+    assert.match(spectrumYAxisLabel("rms", "order", "m/s", "KE"), /RMS amplitude √⟨\|v\|²⟩ \[m\/s\]/);
 
     const degCsv = spectrumToCsv(res, { mode: "pol-tor", label1: "KE" });
     assert.ok(degCsv.startsWith("l,E_l(KE),E_l_pol(KE),E_l_tor(KE),E_l_sym(KE),E_l_asym(KE)\n"));
     const ordCsv = spectrumToCsv(res, { mode: "pol-tor-m", label1: "KE" });
-    assert.ok(ordCsv.startsWith("m,E_m(KE),E_m_pol(KE),E_m_tor(KE),E_m_sym(KE),E_m_asym(KE)\n"));
+    assert.ok(ordCsv.startsWith(
+      `m,E_m_full(KE),E_m_retained_lmax${res.lmax}(KE),E_m_pol_lmax${res.lmax}(KE),E_m_tor_lmax${res.lmax}(KE),E_m_sym_lmax${res.lmax}(KE),E_m_asym_lmax${res.lmax}(KE)\n`
+    ));
   } finally {
     client.cancelAll();
   }
 });
 
 test("review regressions: fraction invariance across axes/cutoffs, lmax quadrature cap, full-field zonal badge, zero-field symmetry, Lowes scope, dual CSV, dual units, and nonuniform phi DC exactness", async () => {
-  const { buildSpectrumSeries, spectrumYAxisLabel, isLowesApplicable } = await import("../src/spectrum-overlay.js");
+  const {
+    buildSpectrumSeries, spectrumYAxisLabel, isLowesApplicable, isComparableScale, formatSpectrumSummary,
+  } = await import("../src/spectrum-overlay.js");
 
   // 1. Power fraction must NOT change between linear and log-log axes or manual lmax truncation
   const thetaCC = Array.from({ length: 17 }, (_, i) => (i * Math.PI) / 16);
@@ -978,13 +983,20 @@ test("review regressions: fraction invariance across axes/cutoffs, lmax quadratu
   const fCut1 = buildSpectrumSeries(cut1, { normalization: "fraction", logX: true });
   assert.ok(Math.abs(fCut1.find(p => p.x === 1).y - 0.5) < 1e-12);
 
-  // 4. Zero field has explicit asymFraction === 0 (never 100% antisymmetric)
+  // 4. Zero field has explicit asymFraction === 0 and summary shows "—" (never 100% antisymmetric / dipole-family)
   const zeroRes = computeSurfaceSpectrum({ theta: thetaGL, phi: phiGL, values: new Float64Array(mixed.length) });
   assert.equal(zeroRes.symFraction, 0);
   assert.equal(zeroRes.asymFraction, 0);
   assert.equal(zeroRes.zonalFraction, 0);
+  const zeroVecME = computeVectorSurfaceSpectrum({
+    vr: new Float64Array(mixed.length), vt: new Float64Array(mixed.length), vp: new Float64Array(mixed.length),
+    theta: thetaGL, phi: phiGL, energyKind: "ME",
+  });
+  const zeroSummary = formatSpectrumSummary({ primary: zeroVecME, unit1: "" });
+  assert.match(zeroSummary, /dipole-family parity \(ℓ≤\d+\): —/);
+  assert.doesNotMatch(zeroSummary, /100\.0%/);
 
-  // 5. Mauersberger-Lowes physical scope guard
+  // 5. Mauersberger-Lowes physical scope guard & purely toroidal magnetic field B_phi = 2 sin(theta) -> R_Lowes === 0
   assert.equal(isLowesApplicable({ scope: "surface", vector: false }, "Br"), true);
   assert.equal(isLowesApplicable({ scope: "surface", vector: false }, "Br_CMB_lmax13"), true);
   assert.equal(isLowesApplicable({ scope: "surface", vector: true, energyKind: "ME" }, "ME"), true);
@@ -994,12 +1006,77 @@ test("review regressions: fraction invariance across axes/cutoffs, lmax quadratu
   assert.equal(isLowesApplicable({ scope: "volume", vector: false }, "Br"), false);
   assert.equal(isLowesApplicable({ scope: "volume", vector: true, energyKind: "ME" }, "ME"), false);
 
-  // 6. Dual-unit Y-axis labels
+  const zeros = new Float64Array(thetaGL.length * phiGL.length);
+  const bPhiTor = Float64Array.from(thetaGL.flatMap(t => phiGL.map(() => 2 * Math.sin(t))));
+  const torME = computeVectorSurfaceSpectrum({ vr: zeros, vt: zeros, vp: bPhiTor, theta: thetaGL, phi: phiGL, energyKind: "ME" });
+  assert.ok(Math.abs(torME.Pl[1] - 4 / 3) < 1e-13, "toroidal B_phi has E(1) = 4/3");
+  assert.ok(torME.RlLowes[1] < 1e-28, `purely toroidal B has B_r = 0 so Lowes R(1) must be 0, got ${torME.RlLowes[1]}`);
+  const torLowesPts = buildSpectrumSeries(torME, { axis: "degree", normalization: "lowes", logX: true });
+  assert.ok(torLowesPts.every(pt => pt.y < 1e-28), "Lowes series for purely toroidal B is identically 0");
+  const torKE = computeVectorSurfaceSpectrum({ vr: zeros, vt: zeros, vp: bPhiTor, theta: thetaGL, phi: phiGL, energyKind: "KE" });
+  assert.equal(torKE.RlLowes, null);
+  assert.equal(buildSpectrumSeries(torKE, { axis: "degree", normalization: "lowes", logX: true }).length, 0);
+
+  // 6. Pure axial octupole ME (l=3, m=0) is labeled "dipole-family parity", NOT "dip:"
+  const octBr = new Float64Array(thetaGL.length * phiGL.length);
+  const octBt = new Float64Array(thetaGL.length * phiGL.length);
+  for (let it = 0; it < thetaGL.length; it++) {
+    const c = Math.cos(thetaGL[it]);
+    const s = Math.sin(thetaGL[it]);
+    // P_3(c) = (5c^3 - 3c)/2, dP_3/dt = -s*(15c^2 - 3)/2; potential Phi ~ r^-4 P_3(c) -> B_r = 4 P_3(c), B_t = -dP_3/dt
+    const p3 = 0.5 * (5 * c * c * c - 3 * c);
+    const dp3dt = -0.5 * s * (15 * c * c - 3);
+    for (let ip = 0; ip < phiGL.length; ip++) {
+      octBr[it * phiGL.length + ip] = 4 * p3;
+      octBt[it * phiGL.length + ip] = -dp3dt;
+    }
+  }
+  const octME = computeVectorSurfaceSpectrum({ vr: octBr, vt: octBt, vp: zeros, theta: thetaGL, phi: phiGL, energyKind: "ME" });
+  assert.ok(octME.Pl[3] > 1 && octME.Pl[1] < 1e-26);
+  const octSummary = formatSpectrumSummary({ primary: octME, unit1: "" });
+  assert.match(octSummary, /dipole-family parity \(ℓ≤\d+\): 100\.0%/);
+  assert.doesNotMatch(octSummary, /\bdip:/);
+
+  // 7. Raw KE vs ME comparison flags incompatible scale even when both are dimensionless, and warns on differing radial support
+  assert.equal(isComparableScale({ primary: torKE, secondary: torME, unit1: "", unit2: "", normalization: "power" }), false);
+  assert.equal(isComparableScale({ primary: torKE, secondary: torME, unit1: "", unit2: "", normalization: "fraction" }), true);
+  assert.equal(isComparableScale({ primary: torKE, secondary: torKE, unit1: "", unit2: "", normalization: "power" }), true);
+  const keVsMeSummary = formatSpectrumSummary({
+    primary: torKE, secondary: torME, unit1: "", unit2: "", normalization: "power",
+    scopeLabel1: "volume mean r/r_o ∈ [0.35, 1.00] (10 shells)",
+    scopeLabel2: "volume mean r/r_o ∈ [0.00, 1.00] (14 shells)",
+  });
+  assert.match(keVsMeSummary, /not solver energy ratio/i);
+  assert.match(keVsMeSummary, /different radial support/i);
+  assert.match(spectrumYAxisLabel("power", "degree", "", "KE", "", "ME"), /Raw ½⟨\|v\|²⟩/);
+
+  // 8. Dual-unit Y-axis labels
   assert.match(spectrumYAxisLabel("power", "degree", "K", null, "mT"), /\[K² vs mT²\]/);
   assert.match(spectrumYAxisLabel("rms", "degree", "K", null, "mT"), /\[K vs mT\]/);
   assert.equal(spectrumYAxisLabel("fraction", "degree", "K", null, "mT"), "Fraction of total power");
 
-  // 7. Nonuniform longitude: constant field has zero leakage into m > 0 AND sets approximate = true
+  // 9. Vector order-1 fraction is invariant across linear vs log-log, and truncated order CSV separates full vs retained energy
+  // u_phi = sin(t) (l=1,m=0 -> E = 1/3) + sqrt(15/2)*cos(t)*sin(t) (l=2,m=0 -> E = 1/2) => E_m_full(0) = 5/6, E_m_retained_lmax1(0) = 1/3
+  const truncUp = Float64Array.from(thetaGL.flatMap(t => phiGL.map(() =>
+    Math.sin(t) + Math.sqrt(7.5) * Math.cos(t) * Math.sin(t))));
+  const truncVec = computeVectorSurfaceSpectrum({ vr: zeros, vt: zeros, vp: truncUp, theta: thetaGL, phi: phiGL, lmax: 1, energyKind: "KE" });
+  const truncCsv = spectrumToCsv(truncVec, { mode: "pol-tor-m", label1: "u" });
+  const truncLines = truncCsv.trim().split("\n");
+  assert.equal(truncLines[0], "m,E_m_full(u),E_m_retained_lmax1(u),E_m_pol_lmax1(u),E_m_tor_lmax1(u),E_m_sym_lmax1(u),E_m_asym_lmax1(u)");
+  const m0Row = truncLines[1].split(",").map(Number);
+  assert.ok(Math.abs(m0Row[1] - 5 / 6) < 1e-7, `E_m_full(0) = ${m0Row[1]} vs 5/6`);
+  assert.ok(Math.abs(m0Row[2] - 1 / 3) < 1e-7, `E_m_retained_lmax1(0) = ${m0Row[2]} vs 1/3`);
+  assert.ok(Math.abs(m0Row[3] + m0Row[4] - m0Row[2]) < 1e-7, "pol + tor === retained");
+
+  // Equal energy in m=0 and m=1: order-1 fraction stays 0.5 on both linear and log-log axes
+  const eqM0M1Ur = Float64Array.from(thetaGL.flatMap(t => phiGL.map(p => Math.sqrt(3) * Math.cos(t) + Math.sqrt(3) * Math.sin(t) * Math.cos(p))));
+  const eqM0M1 = computeVectorSurfaceSpectrum({ vr: eqM0M1Ur, vt: zeros, vp: zeros, theta: thetaGL, phi: phiGL, energyKind: "KE" });
+  for (const logX of [false, true]) {
+    const pts = buildSpectrumSeries(eqM0M1, { axis: "order", normalization: "fraction", logX });
+    assert.ok(Math.abs(pts.find(p => p.x === 1).y - 0.5) < 1e-12, `vector order-1 fraction logX=${logX}`);
+  }
+
+  // 10. Nonuniform longitude: constant field has zero leakage into m > 0 AND sets approximate = true
   const phiIrreg = [0, 0.25, 0.7, 1.3, 2.0, 2.7, 3.6, 4.4, 5.2, 5.9];
   const constIrreg = Float64Array.from({ length: thetaGL.length * phiIrreg.length }, () => 2.5);
   const irregRes = computeSurfaceSpectrum({ theta: thetaGL, phi: phiIrreg, values: constIrreg });
@@ -1010,7 +1087,7 @@ test("review regressions: fraction invariance across axes/cutoffs, lmax quadratu
     assert.ok(irregRes.Pm[m] < 1e-26, `nonuniform constant Pm[${m}]=${irregRes.Pm[m]} should be 0`);
   }
 
-  // 8. CSV export includes BOTH degree & order columns in "both" mode and BOTH fields in depth comparison
+  // 11. CSV export includes BOTH degree & order columns in "both" mode and BOTH fields in depth comparison
   const bothCsv = spectrumToCsv(cut4, { mode: "both", secondary: cut1, label1: "F1", label2: "F2" });
   const bothRows = bothCsv.trim().split("\n");
   assert.ok(bothRows[0].includes("P_l(F1)") && bothRows[0].includes("P_l(F2)")

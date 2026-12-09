@@ -6513,28 +6513,29 @@ function parseVectorEnergyField(fieldName) {
   const prefix = secondary ? secondaryPrefix() : "";
   const rawComponents = kind === "KE" ? ["ur", "ut", "up"] : ["Br", "Bt", "Bp"];
   const components = rawComponents.map(name => `${prefix}${name}`);
+  const formulaLabel = kind === "KE" ? "½|u|²" : "½|B|²";
   return {
     kind,
     secondary,
     magnetic: kind === "ME",
     rawComponents,
     components,
-    label: secondary ? `${prefix}${kind}` : kind,
+    label: secondary ? `${prefix}${formulaLabel}` : formulaLabel,
   };
 }
 
 function getSpectrumFieldOptions() {
   const entries = [];
   const hasAll = (metaObj, names) => Boolean(metaObj?.fields && names.every(n => Boolean(metaObj.fields[n])));
-  if (hasAll(metadata, ["ur", "ut", "up"])) entries.push(["KE (½|u|²)", "VEC:KE"]);
-  if (hasAll(metadata, ["Br", "Bt", "Bp"])) entries.push(["ME (½|B|²)", "VEC:ME"]);
+  if (hasAll(metadata, ["ur", "ut", "up"])) entries.push(["½|u|² (raw KE)", "VEC:KE"]);
+  if (hasAll(metadata, ["Br", "Bt", "Bp"])) entries.push(["½|B|² (raw ME)", "VEC:ME"]);
   if (secondaryDataset?.metadata) {
     const prefix = secondaryPrefix();
     if (hasAll(secondaryDataset.metadata, ["ur", "ut", "up"])) {
-      entries.push([`${prefix}KE (½|u|²)`, `${prefix}VEC:KE`]);
+      entries.push([`${prefix}½|u|² (raw KE)`, `${prefix}VEC:KE`]);
     }
     if (hasAll(secondaryDataset.metadata, ["Br", "Bt", "Bp"])) {
-      entries.push([`${prefix}ME (½|B|²)`, `${prefix}VEC:ME`]);
+      entries.push([`${prefix}½|B|² (raw ME)`, `${prefix}VEC:ME`]);
     }
   }
   for (const [label, value] of Object.entries(getMollweideFieldOptions())) {
@@ -6902,10 +6903,10 @@ function buildSpectrumControls(gui) {
     if (spectrumState.show) refresh();
   });
   folder.add(spectrumState, "normalization", {
-    "Power P / Energy E": "power",
-    "RMS amplitude √P / √(2E)": "rms",
-    "Normalized fraction": "fraction",
-    "Mauersberger–Lowes R(ℓ) (surface B_r / ME)": "lowes",
+    "Raw power P / ½⟨|v|²⟩": "power",
+    "RMS amplitude √P / √⟨|v|²⟩": "rms",
+    "Fraction of total": "fraction",
+    "Mauersberger–Lowes R(ℓ) (surface B_r)": "lowes",
   }).name("Normalization").onChange(() => { if (spectrumState.show) refresh(); });
   folder.add(spectrumState, "scale", {
     "Log–log": "log-log",

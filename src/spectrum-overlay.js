@@ -73,7 +73,7 @@ export function isLowesApplicable(result, rawFieldName = "") {
   return /^Br(?:_|$)/.test(clean);
 }
 
-export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energyKind = null, unitText2 = null) {
+export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energyKind = null, unitText2 = null, energyKind2 = null) {
   const u1 = unitText ? String(unitText).trim() : "";
   const hasSecond = unitText2 !== null && unitText2 !== undefined;
   const u2 = hasSecond ? String(unitText2).trim() : u1;
@@ -86,25 +86,33 @@ export function spectrumYAxisLabel(normalization, plotMode, unitText = "", energ
   const sqTag = mixedUnits
     ? `${sq1 || "dimless"} vs ${sq2 || "dimless"}`
     : sq1;
+  const isVec1 = Boolean(energyKind);
+  const isVec2 = hasSecond ? Boolean(energyKind2) : isVec1;
+  const mixedVecKind = hasSecond && (isVec1 !== isVec2 || (isVec1 && isVec2 && energyKind !== energyKind2));
 
   if (normalization === "fraction") {
-    return energyKind ? "Fraction of total energy" : "Fraction of total power";
+    return isVec1 || isVec2 ? "Fraction of total ½⟨|v|²⟩" : "Fraction of total power";
   }
-  if (normalization === "lowes" && plotMode !== "order" && plotMode !== "pol-tor-m" && plotMode !== "depth-order") {
-    return sqTag ? `Mauersberger–Lowes R(ℓ) [${sqTag}]` : "Mauersberger–Lowes R(ℓ)";
+  if (normalization === "lowes" && (plotMode === "degree" || plotMode === "symmetry")) {
+    const lowesBase = isVec1 ? "Mauersberger–Lowes R(ℓ) (potential from B_r)" : "Mauersberger–Lowes R(ℓ)";
+    return sqTag ? `${lowesBase} [${sqTag}]` : lowesBase;
   }
   if (normalization === "rms") {
-    if (energyKind) return unitTag ? `RMS amplitude √(2E) [${unitTag}]` : "RMS amplitude √(2E)";
+    if (isVec1 || isVec2) return unitTag ? `RMS amplitude √⟨|v|²⟩ [${unitTag}]` : "RMS amplitude √⟨|v|²⟩";
     return unitTag ? `RMS amplitude √P [${unitTag}]` : "RMS amplitude √P";
   }
-  if (energyKind === "KE") return sqTag ? `Kinetic energy E_K [${sqTag}]` : "Kinetic energy E_K";
-  if (energyKind === "ME") return sqTag ? `Magnetic energy E_M [${sqTag}]` : "Magnetic energy E_M";
-  if (energyKind) return sqTag ? `Vector energy E [${sqTag}]` : "Vector energy E";
+  if (mixedVecKind) {
+    return sqTag ? `Raw ½⟨|v|²⟩ / P [${sqTag}]` : "Raw ½⟨|v|²⟩ (native units)";
+  }
+  if (energyKind === "KE") return sqTag ? `Raw ½⟨|u|²⟩ [${sqTag}]` : "Raw ½⟨|u|²⟩ (native units)";
+  if (energyKind === "ME") return sqTag ? `Raw ½⟨|B|²⟩ [${sqTag}]` : "Raw ½⟨|B|²⟩ (native units)";
+  if (energyKind) return sqTag ? `Raw ½⟨|v|²⟩ [${sqTag}]` : "Raw ½⟨|v|²⟩ (native units)";
   return sqTag ? `Mean-square power P [${sqTag}]` : "Mean-square power P";
 }
 
-// Pure series builder: applies normalization, Mauersberger-Lowes conversion,
-// vector RMS/energy conventions, and full-field spatialMeanSq for "fraction"
+// Pure series builder: applies normalization, Mauersberger-Lowes conversion
+// (strictly potential-field R(l) from radial B_r, never 2*E on KE or toroidal B),
+// vector RMS/raw half-mean-square conventions, and full-field spatialMeanSq for "fraction"
 // so fractions never depend on axis scale (log vs linear), excludeZero, or manual lmax.
 export function buildSpectrumSeries(result, {
   axis = "degree",
@@ -116,6 +124,26 @@ export function buildSpectrumSeries(result, {
   if (!result) return [];
   const isDegree = axis === "degree";
   const start = excludeZero || logX ? 1 : 0;
+
+  if (normalization === "lowes") {
+    if (!isDegree) return [];
+    if (result.vector) {
+      if (result.energyKind !== "ME") return [];
+      const lowesArr = component === "sym"
+        ? result.RlLowesSym
+        : component === "asym"
+          ? result.RlLowesAsym
+          : component === "total"
+            ? result.RlLowes
+            : null;
+      if (!lowesArr) return [];
+      const points = [];
+      for (let k = start; k < lowesArr.length; k++) {
+        points.push({ x: k, y: Math.max(0, lowesArr[k]) });
+      }
+      return points;
+    }
+  }
 
   let end;
   let readRaw;
@@ -169,7 +197,7 @@ export function buildSpectrumSeries(result, {
   for (let k = start; k < end; k++) {
     let y = Math.max(0, readRaw(k));
     if (normalization === "lowes" && isDegree) {
-      y = result.vector ? 2 * y : y * ((2 * k + 1) / (k + 1));
+      y = y * ((2 * k + 1) / (k + 1));
     } else if (normalization === "rms") {
       y = Math.sqrt(result.vector ? 2 * y : y);
     } else if (normalization === "fraction") {
@@ -244,13 +272,13 @@ export function paintSpectrumCanvas(canvas, payload) {
   }
 
   if (normalization === "lowes") {
-    if (plotMode === "order" || plotMode === "pol-tor-m" || plotMode === "depth-order") {
+    if (plotMode !== "degree" && plotMode !== "symmetry") {
       ctx.fillStyle = "#475467";
       ctx.font = "12.5px system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(
-        "Mauersberger–Lowes R(ℓ) is a degree-ℓ diagnostic. Switch Plot to Degree or Normalization to Power / Energy.",
+        "Mauersberger–Lowes R(ℓ) is a surface degree-ℓ potential-field diagnostic from B_r. Switch Plot to Degree or Symmetry.",
         width / 2, height / 2, width - 32
       );
       return null;
@@ -263,7 +291,7 @@ export function paintSpectrumCanvas(canvas, payload) {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(
-        "Mauersberger–Lowes R(ℓ) applies only to surface radial B_r or surface ME. Switch Normalization to Power / Energy.",
+        "Mauersberger–Lowes R(ℓ) applies only to surface radial B_r or surface ½|B|² (potential from B_r), not KE or volume averages.",
         width / 2, height / 2, width - 32
       );
       return null;
@@ -372,27 +400,29 @@ function paint1DCurves(ctx, width, height, payload) {
   } else if (plotMode === "pol-tor" || plotMode === "pol-tor-m") {
     const axis = plotMode === "pol-tor-m" ? "order" : "degree";
     const totalComponent = axis === "order" ? "pol-tor-total" : "total";
+    const bandSuffix = axis === "order" ? ` (ℓ≤${primary.lmax})` : "";
     curves.push({
-      name: `${disp1} total`,
+      name: `${disp1} total${bandSuffix}`,
       color: "#111827",
       dash: [],
       points: buildSpectrumSeries(primary, { axis, component: totalComponent, normalization, excludeZero, logX }),
     });
     curves.push({
-      name: "Poloidal",
+      name: `Poloidal${bandSuffix}`,
       color: "#1d4ed8",
       dash: [],
       points: buildSpectrumSeries(primary, { axis, component: "pol", normalization, excludeZero, logX }),
     });
     curves.push({
-      name: "Toroidal",
+      name: `Toroidal${bandSuffix}`,
       color: "#dc2626",
       dash: [5, 3],
       points: buildSpectrumSeries(primary, { axis, component: "tor", normalization, excludeZero, logX }),
     });
     if (secondary) {
+      const secBand = axis === "order" && secondary.vector ? ` (ℓ≤${secondary.lmax})` : "";
       curves.push({
-        name: `${disp2} total`,
+        name: `${disp2} total${secBand}`,
         color: "#059669",
         dash: [2, 2],
         points: buildSpectrumSeries(secondary, {
@@ -406,11 +436,11 @@ function paint1DCurves(ctx, width, height, payload) {
     }
   } else if (plotMode === "symmetry") {
     const symName = primary.vector
-      ? (primary.energyKind === "ME" ? "Quadrupole (B_r sym)" : "Sym (ES flow)")
-      : "Sym (ℓ+m even)";
+      ? (primary.energyKind === "ME" ? "Quadrupole-family parity (B_r sym)" : "ES parity (u_r sym)")
+      : "Sym parity (ℓ+m even)";
     const asymName = primary.vector
-      ? (primary.energyKind === "ME" ? "Dipole (B_r asym)" : "Antisym (EA flow)")
-      : "Antisym (ℓ+m odd)";
+      ? (primary.energyKind === "ME" ? "Dipole-family parity (B_r asym)" : "EA parity (u_r asym)")
+      : "Antisym parity (ℓ+m odd)";
     curves.push({
       name: `${disp1} total`,
       color: "#111827",
@@ -578,6 +608,7 @@ function paint1DCurves(ctx, width, height, payload) {
     unit1,
     primary.vector ? primary.energyKind : null,
     secondary ? (unit2 || "") : null,
+    secondary?.vector ? secondary.energyKind : null,
   );
   ctx.fillText(yLabel, 0, 0);
   ctx.restore();
@@ -722,9 +753,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
 
   const cellValue = (data, arr, cols, s, k) => {
     let v = Math.max(0, arr[s * cols + k]);
-    if (!isOrder && normalization === "lowes") {
-      v = data.vector ? 2 * v : v * ((2 * k + 1) / (k + 1));
-    } else if (normalization === "rms") {
+    if (normalization === "rms") {
       v = Math.sqrt(data.vector ? 2 * v : v);
     } else if (normalization === "fraction") {
       const shellTotal = data.radialMeanSq?.[s] || 0;
@@ -759,7 +788,7 @@ function paintDepthHeatmap(ctx, width, height, payload) {
 
   panels.forEach((panel, pIdx) => {
     const top = pad.top + pIdx * (panelH + gap);
-    const { data, title, unit } = panel;
+    const { data, title, unit, scopeLabel } = panel;
     const arr = isOrder ? data.radialPm : data.radialPl;
     const cols = isOrder ? data.mmax + 1 : data.lmax + 1;
     const rows = data.radii.length;
@@ -779,7 +808,8 @@ function paintDepthHeatmap(ctx, width, height, payload) {
       : unit
         ? (normalization === "rms" ? ` [${unit}]` : ` [${formatSquaredUnit(unit)}]`)
         : "";
-    ctx.fillText(`${title}${unitNote} · ${isOrder ? `${mapSym}(r, m)` : `${mapSym}(r, ℓ)`}`, pad.left, top - 4, plotW);
+    const scopeSuffix = scopeLabel ? ` · ${scopeLabel}` : "";
+    ctx.fillText(`${title}${unitNote} · ${isOrder ? `${mapSym}(r, m)` : `${mapSym}(r, ℓ)`}${scopeSuffix}`, pad.left, top - 4, plotW);
 
     // Render cells
     const xLo = logX ? Math.log10(Math.max(1, startK)) : startK;
@@ -922,6 +952,85 @@ function triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export function isComparableScale(payload) {
+  if (!payload?.primary || !payload?.secondary) return true;
+  if (payload.normalization === "fraction") return true;
+  const u1 = payload.unit1 ? String(payload.unit1).trim() : "";
+  const u2 = payload.unit2 ? String(payload.unit2).trim() : "";
+  if (u1 !== u2) return false;
+  const p = payload.primary;
+  const s = payload.secondary;
+  if (Boolean(p.vector) !== Boolean(s.vector)) return false;
+  if (p.vector && s.vector && p.energyKind !== s.energyKind) return false;
+  return true;
+}
+
+export function formatSpectrumSummary(payload) {
+  const p = payload?.primary;
+  if (!p) return "";
+  const sqUnit = formatSquaredUnit(payload.unit1);
+  const uSq = sqUnit ? ` ${sqUnit}` : "";
+  const hasPower = p.spatialMeanSq > 0 && p.spectralSumL > 0;
+  const hasOrderPower = p.spatialMeanSq > 0 && p.spectralSumM > 0;
+  const fmtPct = (frac, valid) => (valid && Number.isFinite(frac) ? `${(frac * 100).toFixed(1)}%` : "—");
+  const asymFrac = Number.isFinite(p.asymFraction) ? p.asymFraction : (hasPower ? 1 - p.symFraction : 0);
+  const volPrefix = p.scope === "volume" ? "vol mean " : "";
+  const integralNote = p.scope === "volume" && p.shellCount > 1 && Number.isFinite(p.totalVolumeFactor) && p.totalVolumeFactor > 0
+    ? ` (∫dV = ${formatSci(4 * Math.PI * p.totalVolumeFactor * p.spatialMeanSq, 4)})`
+    : "";
+  let parts;
+  if (p.vector) {
+    const rawPrefix = p.energyKind === "KE"
+      ? `${volPrefix}½⟨|u|²⟩`
+      : p.energyKind === "ME"
+        ? `${volPrefix}½⟨|B|²⟩`
+        : `${volPrefix}½⟨|v|²⟩`;
+    const parityText = p.energyKind === "ME"
+      ? `dipole-family parity (ℓ≤${p.lmax}): ${fmtPct(asymFrac, hasPower)}`
+      : `ES parity (ℓ≤${p.lmax}): ${fmtPct(p.symFraction, hasPower)}`;
+    parts = [
+      `${rawPrefix} = ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote}`,
+      `pol: ${fmtPct(p.poloidalFraction, hasPower)}`,
+      `tor: ${fmtPct(p.toroidalFraction, hasPower)}`,
+      `m=0: ${fmtPct(p.zonalFraction, hasOrderPower)}`,
+      parityText,
+    ];
+    if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 1e-12 * Math.max(1e-30, p.spatialMeanSq)) {
+      parts.push(`E(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
+    }
+  } else {
+    parts = [
+      `${volPrefix}⟨f²⟩ = ${formatSci(p.spatialMeanSq, 4)}${uSq}${integralNote}`,
+      `m=0: ${fmtPct(p.zonalFraction, hasOrderPower)}`,
+      `sym (ℓ≤${p.lmax}): ${fmtPct(p.symFraction, hasPower)}`,
+      `asym (ℓ≤${p.lmax}): ${fmtPct(asymFrac, hasPower)}`,
+    ];
+    if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 0) {
+      parts.push(`P(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
+    }
+  }
+  if (payload.secondary) {
+    const s = payload.secondary;
+    const u1 = payload.unit1 ? String(payload.unit1).trim() : "";
+    const u2 = payload.unit2 ? String(payload.unit2).trim() : "";
+    const diffVecKinds = Boolean(p.vector && s.vector && p.energyKind !== s.energyKind);
+    const mixedVecScalar = Boolean(p.vector) !== Boolean(s.vector);
+    if (payload.normalization !== "fraction") {
+      if (diffVecKinds) {
+        parts.push("⚠ raw ½⟨|u|²⟩ vs ½⟨|B|²⟩ (native units, not solver energy ratio — use Fraction for shapes)");
+      } else if (u1 !== u2) {
+        parts.push(`⚠ unlike units (${u1 || "dimless"} vs ${u2 || "dimless"}) — use Fraction to compare shapes`);
+      } else if (mixedVecScalar) {
+        parts.push("⚠ vector ½⟨|v|²⟩ vs scalar ⟨f²⟩ — use Fraction to compare shapes");
+      }
+    }
+    if (payload.scopeLabel1 && payload.scopeLabel2 && payload.scopeLabel1 !== payload.scopeLabel2) {
+      parts.push(`⚠ different radial support (${payload.scopeLabel1} vs ${payload.scopeLabel2})`);
+    }
+  }
+  return parts.join("  ·  ");
+}
+
 // Floating, draggable, resizable Spectrum panel with HiDPI canvas, hover readout,
 // and one-click CSV / PNG export. Self-contained so the feature can be reverted cleanly.
 export function createSpectrumOverlay({ onClose, document: doc = document } = {}) {
@@ -999,7 +1108,7 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
         ? `r/r_o = ${hoverInfo.rOverRo.toFixed(3)}, ${hoverInfo.symbol} = ${hoverInfo.index}`
         : `${hoverInfo.symbol} = ${hoverInfo.index}`;
       const parts = hoverInfo.readings.map(r => `${r.name}: ${formatSci(r.value, 4)}`);
-      if (hoverInfo.readings.length === 2 && hoverInfo.readings[0].value > 0) {
+      if (hoverInfo.readings.length === 2 && hoverInfo.readings[0].value > 0 && isComparableScale(latestPayload)) {
         const ratio = hoverInfo.readings[1].value / hoverInfo.readings[0].value;
         parts.push(`ratio: ${formatSci(ratio, 3)}×`);
       }
@@ -1032,49 +1141,7 @@ export function createSpectrumOverlay({ onClose, document: doc = document } = {}
     const lTag = p.lmaxCapped ? `ℓ≤${p.lmax} (capped)` : `ℓ≤${p.lmax}`;
     const parseval = Number.isFinite(p.parsevalRatioL) ? p.parsevalRatioL.toFixed(4) : "—";
     badgeEl.textContent = `${qFull} · ${lTag} · Parseval ${parseval}`;
-    const sqUnit = formatSquaredUnit(payload.unit1);
-    const uSq = sqUnit ? ` ${sqUnit}` : "";
-    const hasPower = p.spatialMeanSq > 0 && p.spectralSumL > 0;
-    const hasOrderPower = p.spatialMeanSq > 0 && p.spectralSumM > 0;
-    const fmtPct = (frac, valid) => (valid && Number.isFinite(frac) ? `${(frac * 100).toFixed(1)}%` : "—");
-    const asymFrac = Number.isFinite(p.asymFraction) ? p.asymFraction : (hasPower ? 1 - p.symFraction : 0);
-    let parts;
-    if (p.vector) {
-      const energyPrefix = p.energyKind === "KE"
-        ? "E_K = ½⟨|u|²⟩"
-        : p.energyKind === "ME"
-          ? "E_M = ½⟨|B|²⟩"
-          : "E = ½⟨|v|²⟩";
-      const symText = p.energyKind === "ME"
-        ? `dip: ${fmtPct(asymFrac, hasPower)}`
-        : `ES: ${fmtPct(p.symFraction, hasPower)}`;
-      parts = [
-        `${energyPrefix} = ${formatSci(p.spatialMeanSq, 4)}${uSq}`,
-        `pol: ${fmtPct(p.poloidalFraction, hasPower)}`,
-        `tor: ${fmtPct(p.toroidalFraction, hasPower)}`,
-        `m=0: ${fmtPct(p.zonalFraction, hasOrderPower)}`,
-        symText,
-      ];
-      if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 1e-12 * Math.max(1e-30, p.spatialMeanSq)) {
-        parts.push(`E(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
-      }
-    } else {
-      parts = [
-        `⟨f²⟩ = ${formatSci(p.spatialMeanSq, 4)}${uSq}`,
-        `m=0: ${fmtPct(p.zonalFraction, hasOrderPower)}`,
-        `sym: ${fmtPct(p.symFraction, hasPower)}`,
-        `asym: ${fmtPct(asymFrac, hasPower)}`,
-      ];
-      if (p.lmax >= 0 && payload.scale === "log-log" && p.Pl[0] > 0) {
-        parts.push(`P(ℓ=0) = ${formatSci(p.Pl[0], 3)}`);
-      }
-    }
-    const u1 = payload.unit1 ? String(payload.unit1).trim() : "";
-    const u2 = payload.unit2 ? String(payload.unit2).trim() : "";
-    if (payload.secondary && payload.normalization !== "fraction" && u1 !== u2) {
-      parts.push(`⚠ unlike units (${u1 || "dimless"} vs ${u2 || "dimless"}) — use Fraction to compare shapes`);
-    }
-    metaEl.textContent = parts.join("  ·  ");
+    metaEl.textContent = formatSpectrumSummary(payload);
   }
 
   // Hover tracking

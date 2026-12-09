@@ -864,6 +864,10 @@ function computeVectorShellsSpectrum({
   const PlTor = new Float64Array(lCount);
   const PlSym = new Float64Array(lCount);
   const PlAsym = new Float64Array(lCount);
+  const computeLowesFromBr = energyKind === "ME";
+  const RlLowes = computeLowesFromBr ? new Float64Array(lCount) : null;
+  const RlLowesSym = computeLowesFromBr ? new Float64Array(lCount) : null;
+  const RlLowesAsym = computeLowesFromBr ? new Float64Array(lCount) : null;
   const Pm = new Float64Array(pmCount);
   const PmPol = new Float64Array(pmCount);
   const PmTor = new Float64Array(pmCount);
@@ -1196,6 +1200,16 @@ function computeVectorShellsSpectrum({
             PmSym[m] += wTor;
           }
 
+          if (RlLowes) {
+            // Exterior potential-field Mauersberger-Lowes spectrum inferred from radial B_r:
+            // R(l) = ((2l + 1) / (l + 1)) * P_l(B_r). Zero for purely toroidal B, and matches
+            // full-vector 2*E_M(l) identically when B = -grad(Phi) is an exterior potential field.
+            const wLowes = rw * mu * (qr * qr + qi * qi) * ((2 * l + 1) / (l + 1));
+            RlLowes[l] += wLowes;
+            if ((k & 1) === 0) RlLowesSym[l] += wLowes;
+            else RlLowesAsym[l] += wLowes;
+          }
+
           if (m === 0) zonalPower += wTot;
           if (includeRadialMaps) radialPl[rPlOffset + l] += eTot;
         }
@@ -1208,8 +1222,6 @@ function computeVectorShellsSpectrum({
     }
   }
 
-  // For full 3-component vectors, 2 * E(l) = <|v_l|^2> matches Mauersberger-Lowes R(l) directly.
-  const RlLowes = new Float64Array(lCount);
   let spectralSumL = 0;
   let polTotal = 0;
   let torTotal = 0;
@@ -1221,7 +1233,6 @@ function computeVectorShellsSpectrum({
     torTotal += PlTor[l];
     symTotal += PlSym[l];
     asymTotal += PlAsym[l];
-    RlLowes[l] = 2 * Pl[l];
   }
   let spectralSumM = 0;
   for (let m = 0; m < pmCount; m++) spectralSumM += Pm[m];
@@ -1255,6 +1266,8 @@ function computeVectorShellsSpectrum({
     PlSym,
     PlAsym,
     RlLowes,
+    RlLowesSym,
+    RlLowesAsym,
     Pm,
     PmPol,
     PmTor,
@@ -1512,15 +1525,24 @@ export function spectrumToCsv(primary, options = {}) {
   }
 
   const orderColsFor = (spec, lbl) => (spec.vector
-    ? [`E_m(${lbl})`, `E_m_pol(${lbl})`, `E_m_tor(${lbl})`, `E_m_sym(${lbl})`, `E_m_asym(${lbl})`]
+    ? [
+        `E_m_full(${lbl})`,
+        `E_m_retained_lmax${spec.lmax}(${lbl})`,
+        `E_m_pol_lmax${spec.lmax}(${lbl})`,
+        `E_m_tor_lmax${spec.lmax}(${lbl})`,
+        `E_m_sym_lmax${spec.lmax}(${lbl})`,
+        `E_m_asym_lmax${spec.lmax}(${lbl})`,
+      ]
     : [`P_m(${lbl})`]);
   const orderValsFor = (spec, m) => {
     if (spec.vector) {
       const shtLimit = spec.shtMmax ?? spec.lmax;
+      const inBand = m <= shtLimit && Boolean(spec.PmPol) && Boolean(spec.PmTor);
       return [
         m <= spec.mmax ? spec.Pm[m].toExponential(8) : "",
-        m <= shtLimit && spec.PmPol ? spec.PmPol[m].toExponential(8) : "",
-        m <= shtLimit && spec.PmTor ? spec.PmTor[m].toExponential(8) : "",
+        inBand ? (spec.PmPol[m] + spec.PmTor[m]).toExponential(8) : "",
+        inBand ? spec.PmPol[m].toExponential(8) : "",
+        inBand ? spec.PmTor[m].toExponential(8) : "",
         m <= shtLimit && spec.PmSym ? spec.PmSym[m].toExponential(8) : "",
         m <= shtLimit && spec.PmAsym ? spec.PmAsym[m].toExponential(8) : "",
       ];
@@ -1541,18 +1563,28 @@ export function spectrumToCsv(primary, options = {}) {
     return lines.join("\n") + "\n";
   }
 
-  const degreeColsFor = (spec, lbl) => (spec.vector
-    ? [`E_l(${lbl})`, `E_l_pol(${lbl})`, `E_l_tor(${lbl})`, `E_l_sym(${lbl})`, `E_l_asym(${lbl})`]
-    : [`P_l(${lbl})`, `P_l_sym(${lbl})`, `P_l_asym(${lbl})`, `R_l_lowes(${lbl})`]);
+  const includeVectorLowes = spec => Boolean(spec.vector && spec.energyKind === "ME" && spec.scope === "surface" && spec.RlLowes);
+  const degreeColsFor = (spec, lbl) => {
+    if (spec.vector) {
+      const cols = [`E_l(${lbl})`, `E_l_pol(${lbl})`, `E_l_tor(${lbl})`, `E_l_sym(${lbl})`, `E_l_asym(${lbl})`];
+      if (includeVectorLowes(spec)) cols.push(`R_l_lowes_Br(${lbl})`);
+      return cols;
+    }
+    return [`P_l(${lbl})`, `P_l_sym(${lbl})`, `P_l_asym(${lbl})`, `R_l_lowes(${lbl})`];
+  };
   const degreeValsFor = (spec, l) => {
     if (spec.vector) {
-      return [
+      const vals = [
         l <= spec.lmax ? spec.Pl[l].toExponential(8) : "",
         l <= spec.lmax && spec.PlPol ? spec.PlPol[l].toExponential(8) : "",
         l <= spec.lmax && spec.PlTor ? spec.PlTor[l].toExponential(8) : "",
         l <= spec.lmax ? spec.PlSym[l].toExponential(8) : "",
         l <= spec.lmax ? spec.PlAsym[l].toExponential(8) : "",
       ];
+      if (includeVectorLowes(spec)) {
+        vals.push(l <= spec.lmax ? spec.RlLowes[l].toExponential(8) : "");
+      }
+      return vals;
     }
     return [
       l <= spec.lmax ? spec.Pl[l].toExponential(8) : "",
