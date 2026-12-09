@@ -1,0 +1,950 @@
+import { formatProfileDescriptor, radialProfilesToCsv } from "./radial-profile.js";
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+export const PROFILE_COLORS = ["#2563eb", "#dc2626", "#059669"];
+export const PROFILE_SLOT_NAMES = ["Blue", "Red", "Green"];
+
+export function createRadialState() {
+  return {
+    show: false,
+    showRays: true,
+    syncField: true,
+    rMinRo: 0.0,
+    rMaxRo: 1.0,
+    orientation: "r-x",      // "r-x" | "r-y"
+    scale: "linear",         // "linear" | "log-abs"
+    normalize: "none",       // "none" | "max-abs"
+    p1Enabled: true,
+    p1Field: "Br",
+    p1Mode: "point",         // "point" | "phi-mean" | "spherical-mean" | "spherical-rms"
+    p1Theta: 90,
+    p1Phi: 0,
+    p2Enabled: true,
+    p2Field: "Br",
+    p2Mode: "point",
+    p2Theta: 45,
+    p2Phi: 0,
+    p3Enabled: true,
+    p3Field: "Br",
+    p3Mode: "point",
+    p3Theta: 15,
+    p3Phi: 0,
+  };
+}
+
+function formatSci(v, digits = 3) {
+  if (!Number.isFinite(v)) return "—";
+  if (v === 0) return "0";
+  const av = Math.abs(v);
+  if (av >= 1e4 || av < 1e-3) return v.toExponential(digits - 1);
+  return Number(v.toPrecision(digits)).toString();
+}
+
+function formatPowerTick(exp) {
+  const sup = String(exp).replace(/-/g, "−").replace(/[0-9]/g, d => "⁰¹²³⁴⁵⁶⁷⁸⁹"[Number(d)]);
+  return `10${sup}`;
+}
+
+function niceLinearTicks(min, max, count = 5) {
+  if (!(max > min)) return [min];
+  const rawStep = (max - min) / Math.max(1, count);
+  const mag = 10 ** Math.floor(Math.log10(rawStep));
+  const norm = rawStep / mag;
+  const mult = norm <= 1.5 ? 1 : norm <= 3 ? 2 : norm <= 7 ? 5 : 10;
+  const step = mult * mag;
+  const start = Math.ceil(min / step - 1e-9) * step;
+  const ticks = [];
+  for (let v = start; v <= max + step * 1e-6; v += step) {
+    ticks.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+  }
+  return ticks.length ? ticks : [min, max];
+}
+
+function niceLogTicks(minExp, maxExp) {
+  const lo = Math.ceil(minExp - 1e-9);
+  const hi = Math.floor(maxExp + 1e-9);
+  if (hi < lo) return [];
+  const span = hi - lo;
+  const step = span <= 6 ? 1 : span <= 12 ? 2 : Math.ceil(span / 5);
+  const ticks = [];
+  for (let e = lo; e <= hi; e += step) ticks.push(e);
+  return ticks;
+}
+
+function entryQuantityKind(entry) {
+  const r = entry?.result;
+  if (!r?.vector) return "scalar";
+  if (r.mode === "spherical-rms") return `rms-${r.energyKind || "vec"}`;
+  return `energy-${r.energyKind || "vec"}`;
+}
+
+export function checkRadialComparability(entries = [], normalize = "none") {
+  const valid = entries.filter(e => e?.result?.rNorm?.length > 0);
+  if (valid.length <= 1 || normalize === "max-abs") {
+    return { comparable: true, reason: null, warning: "" };
+  }
+  const units = [...new Set(valid.map(e => (e.displayUnit ? String(e.displayUnit).trim() : "")))];
+  if (units.length > 1) {
+    const unitDesc = units.map(u => u || "dimless").join(" vs ");
+    return {
+      comparable: false,
+      reason: "unlike-units",
+      warning: `⚠ unlike units (${unitDesc}) — use Normalize by max |f| to compare shapes`,
+    };
+  }
+  const kinds = new Set(valid.map(entryQuantityKind));
+  if (kinds.has("energy-KE") && kinds.has("energy-ME")) {
+    return {
+      comparable: false,
+      reason: "ke-vs-me",
+      warning: "⚠ raw ½|u|² vs ½|B|² (native units, not solver energy ratio — use Normalize for shapes)",
+    };
+  }
+  const hasEnergy = [...kinds].some(k => k.startsWith("energy-"));
+  const hasLinear = [...kinds].some(k => !k.startsWith("energy-"));
+  if (hasEnergy && hasLinear) {
+    return {
+      comparable: false,
+      reason: "mixed-quantity",
+      warning: "⚠ mixed energy (½|v|²) and linear field amplitudes — use Normalize for shapes",
+    };
+  }
+  return { comparable: true, reason: null, warning: "" };
+}
+
+export function radialValueAxisLabel(entries = [], { scale = "linear", normalize = "none" } = {}) {
+  const valid = entries.filter(e => e?.result?.rNorm?.length > 0);
+  if (normalize === "max-abs") {
+    return scale === "log-abs" ? "Normalized |f| / max |f| (log₁₀)" : "Normalized f / max |f|";
+  }
+  const units = [...new Set(valid.map(e => (e.displayUnit ? String(e.displayUnit).trim() : "")))];
+  const mixedUnits = units.length > 1;
+  const unitTag = mixedUnits
+    ? units.map(u => u || "dimless").join(" vs ")
+    : (units[0] || "");
+  const kinds = new Set(valid.map(entryQuantityKind));
+  let base = "Field value";
+  let nonNegative = false;
+  if (valid.length === 1 && kinds.has("scalar")) {
+    base = valid[0].label || "Field value";
+  } else if (kinds.size === 1) {
+    const only = [...kinds][0];
+    if (only === "energy-KE") { base = "Raw ½|u|²"; nonNegative = true; }
+    else if (only === "energy-ME") { base = "Raw ½|B|²"; nonNegative = true; }
+    else if (only.startsWith("energy-")) { base = "Raw ½|v|²"; nonNegative = true; }
+    else if (only === "rms-KE") { base = "RMS √⟨|u|²⟩"; nonNegative = true; }
+    else if (only === "rms-ME") { base = "RMS √⟨|B|²⟩"; nonNegative = true; }
+    else if (only.startsWith("rms-")) { base = "RMS √⟨|v|²⟩"; nonNegative = true; }
+  } else if (valid.length > 0 && valid.every(e => e.label === valid[0].label)) {
+    base = valid[0].label || "Field value";
+  }
+  const scaledBase = scale === "log-abs"
+    ? (nonNegative ? `${base} (log₁₀)` : `|${base}| (log₁₀)`)
+    : base;
+  return unitTag ? `${scaledBase} [${unitTag}]` : scaledBase;
+}
+
+export function formatRadialBadge(entries = [], { scale = "linear", normalize = "none" } = {}) {
+  const valid = entries.filter(e => e?.result?.rNorm?.length > 0);
+  if (!valid.length) return "";
+  let rMin = Infinity;
+  let rMax = -Infinity;
+  for (const e of valid) {
+    const rn = e.result.rNorm;
+    if (rn[0] < rMin) rMin = rn[0];
+    if (rn[rn.length - 1] > rMax) rMax = rn[rn.length - 1];
+  }
+  const countTag = valid.length === 1
+    ? `1 profile · ${valid[0].result.shellCount} ${valid[0].result.shellCount === 1 ? "shell" : "shells"}`
+    : `${valid.length} profiles`;
+  const rangeTag = Math.abs(rMax - rMin) <= 1e-6
+    ? `r/r_o = ${rMin.toFixed(3)}`
+    : `r/r_o ∈ [${rMin.toFixed(2)}, ${rMax.toFixed(2)}]`;
+  const extras = [];
+  if (normalize === "max-abs") extras.push("norm max|f|");
+  if (scale === "log-abs") extras.push("log₁₀|f|");
+  return [countTag, rangeTag, ...extras].join(" · ");
+}
+
+export function formatRadialSummary(payload) {
+  const valid = (payload?.entries || []).filter(e => e?.result?.rNorm?.length > 0);
+  if (!valid.length) return "";
+  const parts = valid.map(e => {
+    const r = e.result;
+    const slotTag = `P${(e.slotIndex ?? 0) + 1}`;
+    const u = e.displayUnit ? ` ${e.displayUnit}` : "";
+    if (r.shellCount === 1) {
+      return `${slotTag}: ${formatSci(r.values[0], 4)}${u}`;
+    }
+    return `${slotTag}: [${formatSci(r.min, 3)}, ${formatSci(r.max, 3)}]${u} (vol mean ${formatSci(r.volumeMean, 3)})`;
+  });
+  const comp = checkRadialComparability(valid, payload?.normalize || "none");
+  if (comp.warning) parts.push(comp.warning);
+  if (valid.length > 1) {
+    const ranges = valid.map(e => {
+      const rn = e.result.rNorm;
+      return `[${rn[0].toFixed(2)}, ${rn[rn.length - 1].toFixed(2)}]`;
+    });
+    if (new Set(ranges).size > 1) {
+      parts.push(`⚠ different radial support (${ranges.join(" vs ")})`);
+    }
+  }
+  if (payload?.scale === "log-abs") {
+    const hasZeros = valid.some(e => {
+      const vals = e.result.values;
+      for (let i = 0; i < vals.length; i++) if (vals[i] === 0) return true;
+      return false;
+    });
+    if (hasZeros) parts.push("exact zero shells omitted on log₁₀|f| scale");
+  }
+  return parts.join("  ·  ");
+}
+
+function drawMessageCanvas(ctx, width, height, message, isError = false) {
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = isError ? "#b91c1c" : "#475569";
+  ctx.font = "13px system-ui, -apple-system, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const words = String(message || "").split(/\s+/);
+  const lines = [];
+  let cur = "";
+  const maxW = Math.max(120, width - 40);
+  for (const w of words) {
+    const next = cur ? `${cur} ${w}` : w;
+    if (ctx.measureText(next).width > maxW && cur) {
+      lines.push(cur);
+      cur = w;
+    } else {
+      cur = next;
+    }
+  }
+  if (cur) lines.push(cur);
+  const lineH = 18;
+  const startY = height / 2 - ((lines.length - 1) * lineH) / 2;
+  lines.forEach((line, i) => ctx.fillText(line, width / 2, startY + i * lineH));
+}
+
+export function paintRadialCanvas(canvas, payload) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const dpr = payload?.dpr || 1;
+  const width = payload?.width || 540;
+  const height = payload?.height || 320;
+  canvas.width = Math.max(1, Math.round(width * dpr));
+  canvas.height = Math.max(1, Math.round(height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  if (payload?.errorMessage) {
+    drawMessageCanvas(ctx, width, height, payload.errorMessage, true);
+    return null;
+  }
+  if (payload?.loadingMessage) {
+    drawMessageCanvas(ctx, width, height, payload.loadingMessage, false);
+    return null;
+  }
+  const entries = (payload?.entries || []).filter(e => e?.result?.rNorm?.length > 0);
+  if (entries.length === 0) {
+    drawMessageCanvas(ctx, width, height, "Enable at least one profile slot to plot radial profiles.", false);
+    return null;
+  }
+
+  const orientation = payload?.orientation === "r-y" ? "r-y" : "r-x";
+  const scale = payload?.scale === "log-abs" ? "log-abs" : "linear";
+  const normalize = payload?.normalize === "max-abs" ? "max-abs" : "none";
+  const hoverPx = payload?.hoverPx || null;
+
+  // Build transformed curves & axis bounds
+  let rMin = Infinity;
+  let rMax = -Infinity;
+  const icbNormValues = [];
+  const distinctRanges = new Set();
+
+  const prepared = entries.map((entry, idx) => {
+    const res = entry.result;
+    const rn = res.rNorm;
+    const vals = res.values;
+    const color = entry.color || PROFILE_COLORS[(entry.slotIndex ?? idx) % PROFILE_COLORS.length];
+    const normFactor = normalize === "max-abs" ? (res.maxAbs > 0 ? res.maxAbs : 1) : 1;
+    const r0 = rn[0];
+    const r1 = rn[rn.length - 1];
+    if (r0 < rMin) rMin = r0;
+    if (r1 > rMax) rMax = r1;
+    if (Number.isFinite(res.rIcbNorm)) {
+      icbNormValues.push(res.rIcbNorm);
+    }
+    distinctRanges.add(`${r0.toFixed(3)}:${r1.toFixed(3)}`);
+
+    const plotted = new Array(vals.length);
+    for (let i = 0; i < vals.length; i++) {
+      const scaled = vals[i] / normFactor;
+      if (scale === "log-abs") {
+        const av = Math.abs(scaled);
+        plotted[i] = av > 0 ? Math.log10(av) : null;
+      } else {
+        plotted[i] = scaled;
+      }
+    }
+    const baseDesc = formatProfileDescriptor(res, entry.label || `P${(entry.slotIndex ?? idx) + 1}`);
+    return {
+      entry,
+      slotNumber: (entry.slotIndex ?? idx) + 1,
+      color,
+      normFactor,
+      rMin: r0,
+      rMax: r1,
+      plotted,
+      baseDesc,
+    };
+  });
+
+  const rIcbNorm = icbNormValues.length > 0
+    && icbNormValues.every(v => Math.abs(v - icbNormValues[0]) <= 1e-3)
+    ? icbNormValues[0]
+    : null;
+
+  const singleGlobalShell = Math.abs(rMax - rMin) <= 1e-9;
+  const rLo = singleGlobalShell ? Math.max(0, rMin - 0.05) : rMin;
+  const rHi = singleGlobalShell ? rMax + 0.05 : rMax;
+
+  let vLo, vHi;
+  if (scale === "log-abs") {
+    let eMin = Infinity;
+    let eMax = -Infinity;
+    for (const c of prepared) {
+      for (let i = 0; i < c.plotted.length; i++) {
+        const p = c.plotted[i];
+        if (p !== null && Number.isFinite(p)) {
+          if (p < eMin) eMin = p;
+          if (p > eMax) eMax = p;
+        }
+      }
+    }
+    if (!Number.isFinite(eMax)) {
+      drawMessageCanvas(ctx, width, height, "All sampled values are zero — switch Value scale to Linear.", false);
+      return null;
+    }
+    const clampedMin = Math.max(eMin, eMax - 12);
+    if (eMax - clampedMin < 0.25) {
+      vLo = clampedMin - 0.5;
+      vHi = eMax + 0.5;
+    } else {
+      const margin = 0.06 * (eMax - clampedMin);
+      vLo = clampedMin - margin;
+      vHi = eMax + margin;
+    }
+  } else {
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const c of prepared) {
+      for (let i = 0; i < c.plotted.length; i++) {
+        const p = c.plotted[i];
+        if (Number.isFinite(p)) {
+          if (p < minV) minV = p;
+          if (p > maxV) maxV = p;
+        }
+      }
+    }
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+      drawMessageCanvas(ctx, width, height, "No finite profile values to plot.", true);
+      return null;
+    }
+    if (Math.abs(maxV - minV) <= 1e-15 * Math.max(1, Math.abs(maxV))) {
+      const span = Math.abs(maxV) > 0 ? 0.15 * Math.abs(maxV) : 1;
+      vLo = minV - span;
+      vHi = maxV + span;
+    } else {
+      const span = maxV - minV;
+      vLo = minV >= 0 && minV <= 0.12 * maxV ? 0 : minV - 0.06 * span;
+      vHi = maxV + 0.06 * span;
+    }
+  }
+
+  // Layout with dedicated top legend strip so curves are never obscured
+  const legendRows = prepared.length;
+  const legendLineH = 14;
+  const pad = {
+    top: 10 + legendRows * legendLineH + 6,
+    right: 18,
+    bottom: 40,
+    left: 64,
+  };
+  const plotW = Math.max(80, width - pad.left - pad.right);
+  const plotH = Math.max(80, height - pad.top - pad.bottom);
+
+  const mapR = r => {
+    const f = (r - rLo) / Math.max(1e-12, rHi - rLo);
+    return orientation === "r-x"
+      ? pad.left + f * plotW
+      : pad.top + (1 - f) * plotH;
+  };
+  const mapV = v => {
+    const f = (v - vLo) / Math.max(1e-12, vHi - vLo);
+    return orientation === "r-x"
+      ? pad.top + (1 - f) * plotH
+      : pad.left + f * plotW;
+  };
+  const pointXY = (r, v) => (orientation === "r-x" ? [mapR(r), mapV(v)] : [mapV(v), mapR(r)]);
+
+  // White publication background
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+
+  // Legend rows above plot box
+  const showRangeInLegend = distinctRanges.size > 1;
+  ctx.font = "11px system-ui, -apple-system, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  prepared.forEach((c, i) => {
+    const ly = 8 + i * legendLineH + legendLineH / 2;
+    ctx.strokeStyle = c.color;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, ly);
+    ctx.lineTo(pad.left + 14, ly);
+    ctx.stroke();
+    let text = `P${c.slotNumber}: ${c.baseDesc}`;
+    if (showRangeInLegend) {
+      text += ` [${c.rMin.toFixed(2)}, ${c.rMax.toFixed(2)}]`;
+    }
+    if (normalize === "max-abs") {
+      text += ` (max |f| = ${formatSci(c.entry.result.maxAbs, 3)})`;
+    } else if (c.entry.displayUnit && entries.length > 1) {
+      text += ` [${c.entry.displayUnit}]`;
+    }
+    ctx.fillStyle = "#0f172a";
+    ctx.fillText(text, pad.left + 19, ly, Math.max(40, width - pad.left - pad.right - 22));
+  });
+
+  // Grid & ticks
+  const rTicks = singleGlobalShell ? [rMin] : niceLinearTicks(rLo, rHi, orientation === "r-x" ? 6 : 5);
+  let vTicks;
+  if (scale === "log-abs") {
+    vTicks = niceLogTicks(vLo, vHi);
+    if (vTicks.length < 2) {
+      vTicks = niceLinearTicks(vLo, vHi, 4);
+    }
+  } else {
+    vTicks = niceLinearTicks(vLo, vHi, orientation === "r-x" ? 5 : 5);
+  }
+  const formatVTick = t => {
+    if (scale === "log-abs") {
+      return Math.abs(t - Math.round(t)) < 1e-6 ? formatPowerTick(Math.round(t)) : formatSci(10 ** t, 2);
+    }
+    return formatSci(t, 3);
+  };
+
+  ctx.strokeStyle = "#e2e8f0";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const rt of rTicks) {
+    const p = mapR(rt);
+    if (orientation === "r-x") {
+      ctx.moveTo(p, pad.top);
+      ctx.lineTo(p, pad.top + plotH);
+    } else {
+      ctx.moveTo(pad.left, p);
+      ctx.lineTo(pad.left + plotW, p);
+    }
+  }
+  for (const vt of vTicks) {
+    const p = mapV(vt);
+    if (orientation === "r-x") {
+      ctx.moveTo(pad.left, p);
+      ctx.lineTo(pad.left + plotW, p);
+    } else {
+      ctx.moveTo(p, pad.top);
+      ctx.lineTo(p, pad.top + plotH);
+    }
+  }
+  ctx.stroke();
+
+  // Zero reference line in linear mode
+  if (scale === "linear" && vLo < 0 && vHi > 0) {
+    const p0 = mapV(0);
+    ctx.save();
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    if (orientation === "r-x") {
+      ctx.moveTo(pad.left, p0);
+      ctx.lineTo(pad.left + plotW, p0);
+    } else {
+      ctx.moveTo(p0, pad.top);
+      ctx.lineTo(p0, pad.top + plotH);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ICB guide line when inside radial span
+  if (rIcbNorm !== null && rIcbNorm > rLo + 1e-4 && rIcbNorm < rHi - 1e-4) {
+    const pIcb = mapR(rIcbNorm);
+    ctx.save();
+    ctx.strokeStyle = "#d97706";
+    ctx.lineWidth = 1.1;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    if (orientation === "r-x") {
+      ctx.moveTo(pIcb, pad.top);
+      ctx.lineTo(pIcb, pad.top + plotH);
+    } else {
+      ctx.moveTo(pad.left, pIcb);
+      ctx.lineTo(pad.left + plotW, pIcb);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#b45309";
+    ctx.font = "10px system-ui, sans-serif";
+    if (orientation === "r-x") {
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText("ICB", Math.min(pad.left + plotW - 22, pIcb + 3), pad.top + 3);
+    } else {
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText("ICB", pad.left + plotW - 4, Math.max(pad.top + 12, pIcb - 2));
+    }
+    ctx.restore();
+  }
+
+  // Clip & draw profile curves
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(pad.left, pad.top, plotW, plotH);
+  ctx.clip();
+  for (const c of prepared) {
+    const rn = c.entry.result.rNorm;
+    const pts = c.plotted;
+    const n = rn.length;
+    ctx.strokeStyle = c.color;
+    ctx.fillStyle = c.color;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    if (n > 1) {
+      let inPath = false;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const v = pts[i];
+        if (v === null || !Number.isFinite(v)) {
+          if (inPath) { ctx.stroke(); ctx.beginPath(); inPath = false; }
+          continue;
+        }
+        const [px, py] = pointXY(rn[i], v);
+        if (!inPath) {
+          ctx.moveTo(px, py);
+          inPath = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      if (inPath) ctx.stroke();
+    }
+
+    const drawAllDots = n <= 32;
+    for (let i = 0; i < n; i++) {
+      const v = pts[i];
+      if (v === null || !Number.isFinite(v)) continue;
+      const prevNull = i === 0 || pts[i - 1] === null || !Number.isFinite(pts[i - 1]);
+      const nextNull = i === n - 1 || pts[i + 1] === null || !Number.isFinite(pts[i + 1]);
+      if (drawAllDots || (prevNull && nextNull)) {
+        const [px, py] = pointXY(rn[i], v);
+        ctx.beginPath();
+        ctx.arc(px, py, n === 1 ? 4 : 2.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  ctx.restore();
+
+  // Plot frame
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1.1;
+  ctx.strokeRect(pad.left, pad.top, plotW, plotH);
+
+  // Axis tick labels
+  ctx.fillStyle = "#334155";
+  ctx.font = "10.5px system-ui, sans-serif";
+  if (orientation === "r-x") {
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (const rt of rTicks) {
+      const px = mapR(rt);
+      ctx.fillText(singleGlobalShell ? rt.toFixed(3) : rt.toFixed(2), px, pad.top + plotH + 6);
+    }
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const vt of vTicks) {
+      const py = mapV(vt);
+      ctx.fillText(formatVTick(vt), pad.left - 6, py);
+    }
+  } else {
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const rt of rTicks) {
+      const py = mapR(rt);
+      ctx.fillText(singleGlobalShell ? rt.toFixed(3) : rt.toFixed(2), pad.left - 6, py);
+    }
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    let lastLabelRight = -Infinity;
+    for (const vt of vTicks) {
+      const px = mapV(vt);
+      const label = formatVTick(vt);
+      const halfW = ctx.measureText(label).width / 2;
+      if (px - halfW < lastLabelRight + 6) continue;
+      ctx.fillText(label, px, pad.top + plotH + 6);
+      lastLabelRight = px + halfW;
+    }
+  }
+
+  // Axis titles
+  const valAxisTitle = radialValueAxisLabel(entries, { scale, normalize });
+  const xTitle = orientation === "r-x" ? "Radius r / r_o" : valAxisTitle;
+  const yTitle = orientation === "r-x" ? valAxisTitle : "Radius r / r_o";
+
+  ctx.fillStyle = "#1e293b";
+  ctx.font = "500 11.5px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(xTitle, pad.left + plotW / 2, height - 6, plotW + 30);
+
+  ctx.save();
+  ctx.translate(13, pad.top + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText(yTitle, 0, 0, plotH + 20);
+  ctx.restore();
+
+  // Hover crosshair and readings (strictly within each curve's actual radial domain)
+  let hoverInfo = null;
+  if (
+    hoverPx
+    && hoverPx.x >= pad.left && hoverPx.x <= pad.left + plotW
+    && hoverPx.y >= pad.top && hoverPx.y <= pad.top + plotH
+  ) {
+    const rf = orientation === "r-x"
+      ? (hoverPx.x - pad.left) / plotW
+      : 1 - (hoverPx.y - pad.top) / plotH;
+    const targetR = rLo + rf * (rHi - rLo);
+    const singleShellTolR = Math.max(1e-4, ((rHi - rLo) / Math.max(1, orientation === "r-x" ? plotW : plotH)) * 14);
+
+    const readings = [];
+    let snapR = targetR;
+    let bestSnapDist = Infinity;
+
+    for (const c of prepared) {
+      const rn = c.entry.result.rNorm;
+      const vals = c.entry.result.values;
+      const n = rn.length;
+      const domainTol = n === 1 ? singleShellTolR : 1e-6;
+      if (targetR < c.rMin - domainTol || targetR > c.rMax + domainTol) continue;
+
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < n; i++) {
+        const d = Math.abs(rn[i] - targetR);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestDist < bestSnapDist) {
+        bestSnapDist = bestDist;
+        snapR = rn[bestIdx];
+      }
+      const pVal = c.plotted[bestIdx];
+      if (pVal !== null && Number.isFinite(pVal)) {
+        const [px, py] = pointXY(rn[bestIdx], pVal);
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = c.color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      readings.push({
+        slot: c.slotNumber,
+        name: `P${c.slotNumber} (${c.entry.label || "field"})`,
+        color: c.color,
+        rOverRo: rn[bestIdx],
+        value: vals[bestIdx],
+        normalizedValue: vals[bestIdx] / c.normFactor,
+        unit: c.entry.displayUnit || "",
+      });
+    }
+
+    if (readings.length > 0) {
+      const pGuide = mapR(snapR);
+      ctx.save();
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.32)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      if (orientation === "r-x") {
+        ctx.moveTo(pGuide, pad.top);
+        ctx.lineTo(pGuide, pad.top + plotH);
+      } else {
+        ctx.moveTo(pad.left, pGuide);
+        ctx.lineTo(pad.left + plotW, pGuide);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      hoverInfo = {
+        rOverRo: snapR,
+        readings,
+      };
+    }
+  }
+
+  return hoverInfo;
+}
+
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Floating, draggable, resizable Radial Profile panel with HiDPI canvas, hover readout,
+// and one-click CSV / PNG export. Self-contained so the feature can be reverted cleanly.
+export function createRadialOverlay({ onClose, document: doc = document } = {}) {
+  const panel = doc.createElement("div");
+  panel.className = "radial-panel";
+  panel.hidden = true;
+  panel.style.right = "24px";
+  panel.style.bottom = "24px";
+  panel.style.width = "540px";
+
+  const header = doc.createElement("div");
+  header.className = "radial-panel-header";
+
+  const titleWrap = doc.createElement("div");
+  titleWrap.className = "radial-panel-title-wrap";
+  const titleEl = doc.createElement("span");
+  titleEl.className = "radial-panel-title";
+  titleEl.textContent = "Radial profiles";
+  const badgeEl = doc.createElement("span");
+  badgeEl.className = "radial-panel-badge";
+  titleWrap.append(titleEl, badgeEl);
+
+  const actions = doc.createElement("div");
+  actions.className = "radial-panel-actions";
+  const csvBtn = doc.createElement("button");
+  csvBtn.type = "button"; csvBtn.textContent = "CSV"; csvBtn.title = "Download radial profiles as CSV";
+  const pngBtn = doc.createElement("button");
+  pngBtn.type = "button"; pngBtn.textContent = "PNG"; pngBtn.title = "Download high-resolution radial plot PNG";
+  const collapseBtn = doc.createElement("button");
+  collapseBtn.type = "button"; collapseBtn.textContent = "−"; collapseBtn.title = "Collapse / expand";
+  const closeBtn = doc.createElement("button");
+  closeBtn.type = "button"; closeBtn.textContent = "×"; closeBtn.title = "Hide radial profile panel";
+  actions.append(csvBtn, pngBtn, collapseBtn, closeBtn);
+  header.append(titleWrap, actions);
+
+  const body = doc.createElement("div");
+  body.className = "radial-panel-body";
+  const canvas = doc.createElement("canvas");
+  canvas.className = "radial-panel-canvas";
+  const readoutEl = doc.createElement("div");
+  readoutEl.className = "radial-panel-readout";
+  readoutEl.textContent = "Hover over the plot to inspect radial shell values.";
+  const metaEl = doc.createElement("div");
+  metaEl.className = "radial-panel-meta";
+  body.append(canvas, readoutEl, metaEl);
+
+  const resizeHandle = doc.createElement("div");
+  resizeHandle.className = "radial-panel-resize";
+  resizeHandle.title = "Drag to resize";
+
+  panel.append(header, body, resizeHandle);
+  doc.body.appendChild(panel);
+
+  let latestPayload = null;
+  let hoverPx = null;
+  let plotHeight = 320;
+  let collapsed = false;
+
+  function render() {
+    if (panel.hidden || collapsed || !latestPayload) return;
+    const width = Math.max(320, Math.round(panel.clientWidth - 16));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const hoverInfo = paintRadialCanvas(canvas, {
+      ...latestPayload,
+      width,
+      height: plotHeight,
+      dpr,
+      hoverPx,
+    });
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${plotHeight}px`;
+
+    if (hoverInfo && hoverInfo.readings.length > 0) {
+      const normalized = latestPayload.normalize === "max-abs";
+      const parts = hoverInfo.readings.map(r => {
+        const u = r.unit ? ` ${r.unit}` : "";
+        const rTag = Math.abs(r.rOverRo - hoverInfo.rOverRo) > 5e-4 ? ` @r=${r.rOverRo.toFixed(3)}` : "";
+        return normalized
+          ? `${r.name}${rTag}: ${formatSci(r.value, 4)}${u} (norm ${formatSci(r.normalizedValue, 3)})`
+          : `${r.name}${rTag}: ${formatSci(r.value, 4)}${u}`;
+      });
+      readoutEl.textContent = `r/r_o = ${hoverInfo.rOverRo.toFixed(4)}  ·  ${parts.join("  |  ")}`;
+    } else if (latestPayload.entries?.length > 0) {
+      readoutEl.textContent = "Hover over the plot to inspect radial shell values.";
+    } else {
+      readoutEl.textContent = "";
+    }
+  }
+
+  function updateMetadata(payload) {
+    const entries = payload?.entries || [];
+    if (!entries.length) {
+      badgeEl.textContent = payload?.loadingMessage ? "computing…" : "";
+      metaEl.textContent = "";
+      return;
+    }
+    badgeEl.textContent = formatRadialBadge(entries, payload);
+    metaEl.textContent = formatRadialSummary(payload);
+  }
+
+  canvas.addEventListener("pointermove", event => {
+    const rect = canvas.getBoundingClientRect();
+    hoverPx = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    render();
+  });
+  canvas.addEventListener("pointerleave", () => {
+    hoverPx = null;
+    render();
+  });
+
+  // Drag panel by header
+  let drag = null;
+  header.addEventListener("pointerdown", event => {
+    if (event.target.closest("button") || event.button !== 0) return;
+    event.preventDefault();
+    const rect = panel.getBoundingClientRect();
+    panel.style.left = `${rect.left}px`;
+    panel.style.top = `${rect.top}px`;
+    panel.style.bottom = "";
+    panel.style.right = "";
+    drag = { id: event.pointerId, x0: event.clientX, y0: event.clientY, left: rect.left, top: rect.top };
+    header.setPointerCapture?.(event.pointerId);
+  });
+  header.addEventListener("pointermove", event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const left = clamp(drag.left + (event.clientX - drag.x0), 4, Math.max(4, window.innerWidth - panel.offsetWidth - 4));
+    const top = clamp(drag.top + (event.clientY - drag.y0), 4, Math.max(4, window.innerHeight - 40));
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+  });
+  const endDrag = event => {
+    if (drag && event.pointerId === drag.id) {
+      header.releasePointerCapture?.(drag.id);
+      drag = null;
+    }
+  };
+  header.addEventListener("pointerup", endDrag);
+  header.addEventListener("pointercancel", endDrag);
+
+  // Resize panel by bottom-right corner
+  let resize = null;
+  resizeHandle.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = panel.getBoundingClientRect();
+    panel.style.left = `${rect.left}px`;
+    panel.style.top = `${rect.top}px`;
+    panel.style.bottom = "";
+    panel.style.right = "";
+    resize = { id: event.pointerId, x0: event.clientX, y0: event.clientY, w0: rect.width, h0: plotHeight };
+    resizeHandle.setPointerCapture?.(event.pointerId);
+  });
+  resizeHandle.addEventListener("pointermove", event => {
+    if (!resize || event.pointerId !== resize.id) return;
+    const nextW = clamp(resize.w0 + (event.clientX - resize.x0), 360, Math.min(960, window.innerWidth - 16));
+    plotHeight = Math.round(clamp(resize.h0 + (event.clientY - resize.y0), 220, Math.min(680, window.innerHeight - 110)));
+    panel.style.width = `${Math.round(nextW)}px`;
+    render();
+  });
+  const endResize = event => {
+    if (resize && event.pointerId === resize.id) {
+      resizeHandle.releasePointerCapture?.(resize.id);
+      resize = null;
+    }
+  };
+  resizeHandle.addEventListener("pointerup", endResize);
+  resizeHandle.addEventListener("pointercancel", endResize);
+
+  csvBtn.addEventListener("click", () => {
+    if (!latestPayload?.entries?.length) return;
+    const csv = radialProfilesToCsv(latestPayload.entries);
+    if (!csv) return;
+    const safe = String(latestPayload.entries[0]?.label || "radial").replace(/[^a-z0-9._-]+/gi, "_");
+    triggerDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), `deepscope_radial_${safe}.csv`);
+  });
+
+  pngBtn.addEventListener("click", () => {
+    if (!latestPayload?.entries?.length) return;
+    const exportCanvas = doc.createElement("canvas");
+    paintRadialCanvas(exportCanvas, {
+      ...latestPayload,
+      width: 1100,
+      height: 680,
+      dpr: 2,
+      hoverPx: null,
+    });
+    exportCanvas.toBlob(blob => {
+      if (!blob) return;
+      const safe = String(latestPayload.entries[0]?.label || "radial").replace(/[^a-z0-9._-]+/gi, "_");
+      triggerDownload(blob, `deepscope_radial_${safe}.png`);
+    }, "image/png");
+  });
+
+  collapseBtn.addEventListener("click", () => {
+    collapsed = !collapsed;
+    body.hidden = collapsed;
+    resizeHandle.hidden = collapsed;
+    collapseBtn.textContent = collapsed ? "+" : "−";
+    if (!collapsed) render();
+  });
+
+  closeBtn.addEventListener("click", () => {
+    panel.hidden = true;
+    onClose?.();
+  });
+
+  return {
+    setVisible(visible) {
+      panel.hidden = !visible;
+      if (visible && !collapsed) render();
+    },
+    update(payload) {
+      latestPayload = payload;
+      updateMetadata(payload);
+      if (!panel.hidden && !collapsed) render();
+    },
+    clear() {
+      latestPayload = null;
+      hoverPx = null;
+      badgeEl.textContent = "";
+      readoutEl.textContent = "";
+      metaEl.textContent = "";
+    },
+    dispose() {
+      panel.remove();
+    },
+  };
+}

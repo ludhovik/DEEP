@@ -4969,3 +4969,189 @@ test("spectrum analyzer rejects invalid radial bounds (incl. rMax=0), prevents d
   assert.ok(Math.abs(tightVec.result.spatialMeanSq - 0.5) < 1e-12,
     `expected exact boundary raw KE 0.5, got ${tightVec.result.spatialMeanSq}`);
 });
+
+test("radial analyzer enforces radial domains, prevents delayed-read cache poisoning, preserves fields across sequence frames, and manages 3-D guide rays", async () => {
+  const THREE = await import("three");
+  const { computeRadialProfile, computeVectorRadialProfile } = await import("../src/radial-profile.js");
+  const { createRadialState, PROFILE_COLORS } = await import("../src/radial-overlay.js");
+  const { gaussLegendreNodesWeights } = await import("../src/spherical-spectrum.js");
+
+  const r = Float32Array.from([0.35, 0.55, 0.75, 0.90, 1.00]);
+  const { nodes } = gaussLegendreNodesWeights(8);
+  const theta = Float32Array.from(nodes, mu => Math.acos(mu));
+  const phi = Float32Array.from({ length: 12 }, (_, j) => (2 * Math.PI * j) / 12);
+  const volSize = r.length * theta.length * phi.length;
+
+  // T(r, theta, phi) = r * cos(theta); up = r * sin(theta)
+  const tVol = new Float32Array(volSize);
+  const upVol = new Float32Array(volSize);
+  const zeroVol = new Float32Array(volSize);
+  for (let ir = 0; ir < r.length; ir++) {
+    for (let it = 0; it < theta.length; it++) {
+      const ct = Math.cos(theta[it]);
+      const st = Math.sin(theta[it]);
+      for (let ip = 0; ip < phi.length; ip++) {
+        const idx = (ir * theta.length + it) * phi.length + ip;
+        tVol[idx] = r[ir] * ct;
+        upVol[idx] = r[ir] * st;
+      }
+    }
+  }
+
+  const ctx = viewer();
+  let latestOverlay = null;
+  let visible = false;
+  let renderRequested = 0;
+  const datasetGroup = new THREE.Group();
+  const baseMeta = {
+    nr: r.length, ntheta: theta.length, nphi: phi.length, r_inner: 0.35, r_outer: 1.0, r_icb: 0.35,
+    fields: { Br: "Br.f32", T: "T.f32", C: "C.f32", ur: "ur.f32", ut: "ut.f32", up: "up.f32" },
+    field_domains: { T: { r_min: 0.35, r_max: 1.0 }, C: { r_min: 0.35, r_max: 1.0 } },
+  };
+  ctx.THREE = THREE;
+  ctx.computeRadialProfile = computeRadialProfile;
+  ctx.computeVectorRadialProfile = computeVectorRadialProfile;
+  ctx.PROFILE_COLORS = PROFILE_COLORS;
+  ctx.metadata = baseMeta;
+  ctx.coords = { r, theta, phi };
+  ctx.datasetGroup = datasetGroup;
+  ctx.radialRaysGroup = null;
+  ctx.radialState = createRadialState();
+  ctx.radialCache = new Map();
+  ctx.radialRequestVersion = 0;
+  ctx.radialOverlay = {
+    setVisible(v) { visible = v; },
+    update(p) { latestOverlay = p; },
+    clear() { latestOverlay = null; },
+  };
+  ctx.requestRender = () => { renderRequested++; };
+  ctx.resolveFieldUnit = (label, name) => (name === "T" ? "K" : name === "ur" ? "m/s" : "");
+  ctx.params.showCMB = false;
+  ctx.params.showICB = false;
+  ctx.params.showRadialSurface = false;
+  ctx.params.showEquator = false;
+  ctx.params.showEquator2 = false;
+  ctx.params.showMeridian = false;
+  ctx.params.showMeridian2 = false;
+  ctx.params.showIsosurfaces = false;
+  ctx.params.showMollweide = false;
+  ctx.params.showEarthSurface = false;
+  for (const name of [
+    "parseVectorEnergyField", "getRadialFieldOptions", "snapshotRadialRequest",
+    "computeSingleRadialProfile", "disposeRadialGuideRays", "updateRadialGuideRays",
+    "rebuildRadialProfiles", "datasetLengthScale",
+  ]) {
+    vm.runInContext(definition(name), ctx);
+  }
+  ctx.loadField = async (name) => {
+    if (name === "T" || name === "C") return tVol;
+    if (name === "up") return upVol;
+    return zeroVol;
+  };
+
+  // 1. Empty radial intervals (including rMax = 0) are rejected cleanly
+  ctx.radialState.show = true;
+  ctx.radialState.syncField = true;
+  ctx.radialState.p1Field = "T";
+  ctx.radialState.rMinRo = 0.10;
+  ctx.radialState.rMaxRo = 0.20;
+  let req = ctx.snapshotRadialRequest();
+  await assert.rejects(
+    () => ctx.computeSingleRadialProfile(req.slots[0], ctx.captureRenderContext(), req.rLoFrac, req.rHiFrac),
+    /No radial shells/,
+  );
+  ctx.radialState.rMinRo = 0;
+  ctx.radialState.rMaxRo = 0;
+  req = ctx.snapshotRadialRequest();
+  await assert.rejects(
+    () => ctx.computeSingleRadialProfile(req.slots[0], ctx.captureRenderContext(), req.rLoFrac, req.rHiFrac),
+    /No radial shells/,
+  );
+
+  // 2. Disjoint vector component domains are rejected cleanly
+  ctx.metadata = {
+    ...baseMeta,
+    field_domains: { ur: { r_min: 0.35, r_max: 0.55 }, ut: { r_min: 0.75, r_max: 1.0 }, up: { r_min: 0.75, r_max: 1.0 } },
+  };
+  ctx.radialState.rMinRo = 0;
+  ctx.radialState.rMaxRo = 1;
+  ctx.radialState.p1Field = "VEC:KE";
+  req = ctx.snapshotRadialRequest();
+  await assert.rejects(
+    () => ctx.computeSingleRadialProfile(req.slots[0], ctx.captureRenderContext(), req.rLoFrac, req.rHiFrac),
+    /no overlapping radial domain/i,
+  );
+  ctx.metadata = baseMeta;
+
+  // 3. Delayed read with mid-flight angle mutation does NOT poison radialCache
+  let releaseFirst;
+  const firstReadGate = new Promise(resolve => { releaseFirst = resolve; });
+  let reads = 0;
+  ctx.loadField = async () => {
+    reads++;
+    if (reads === 1) await firstReadGate;
+    return tVol;
+  };
+  ctx.radialCache.clear();
+  ctx.radialState.p1Field = "T";
+  ctx.radialState.p1Mode = "point";
+  ctx.radialState.p1Theta = 90;
+  ctx.radialState.p1Phi = 0;
+  const req90 = ctx.snapshotRadialRequest();
+  const pending90 = ctx.computeSingleRadialProfile(req90.slots[0], ctx.captureRenderContext(), req90.rLoFrac, req90.rHiFrac);
+  // Mutate live state before first read resolves
+  ctx.radialState.p1Theta = 0;
+  const req0 = ctx.snapshotRadialRequest();
+  const res0 = await ctx.computeSingleRadialProfile(req0.slots[0], ctx.captureRenderContext(), req0.rLoFrac, req0.rHiFrac);
+  releaseFirst();
+  const res90 = await pending90;
+  // Query (90, 0) again from cache
+  ctx.radialState.p1Theta = 90;
+  const req90Again = ctx.snapshotRadialRequest();
+  const cached90 = await ctx.computeSingleRadialProfile(req90Again.slots[0], ctx.captureRenderContext(), req90Again.rLoFrac, req90Again.rHiFrac);
+  assert.ok(Math.abs(res0.result.values[4] - 1.0) < 1e-6, "theta=0 at r=1 gives T = +1");
+  assert.ok(Math.abs(res90.result.values[4]) < 1e-6, "theta=90 at r=1 gives T = 0");
+  assert.ok(Math.abs(cached90.result.values[4]) < 1e-6, "cached theta=90 must not be poisoned by theta=0");
+
+  // 4. Rebuild plots 3 profiles (syncField off: T, VEC:KE, T phi-mean) and adds 3-D guide rays without probeInfo
+  ctx.loadField = async (name) => (name === "up" ? upVol : name === "T" || name === "C" ? tVol : zeroVol);
+  ctx.radialCache.clear();
+  ctx.radialState.show = true;
+  ctx.radialState.showRays = true;
+  ctx.radialState.syncField = false;
+  ctx.radialState.p1Enabled = true; ctx.radialState.p1Field = "T"; ctx.radialState.p1Mode = "point"; ctx.radialState.p1Theta = 0; ctx.radialState.p1Phi = 0;
+  ctx.radialState.p2Enabled = true; ctx.radialState.p2Field = "VEC:KE"; ctx.radialState.p2Mode = "spherical-mean";
+  ctx.radialState.p3Enabled = true; ctx.radialState.p3Field = "T"; ctx.radialState.p3Mode = "phi-mean"; ctx.radialState.p3Theta = 45;
+  await ctx.rebuildRadialProfiles();
+  assert.equal(visible, true);
+  assert.equal(latestOverlay?.entries?.length, 3);
+  assert.equal(latestOverlay.entries[0].displayUnit, "K");
+  assert.equal(latestOverlay.entries[1].displayUnit, "(m/s)²");
+  assert.equal(datasetGroup.children.length, 1, "3-D guide rays group attached to datasetGroup");
+  assert.equal(datasetGroup.children[0].userData.isRadialProfileRaysGroup, true);
+  let hasProbeInfo = false;
+  datasetGroup.children[0].traverse(o => { if (o.userData?.probeInfo) hasProbeInfo = true; });
+  assert.equal(hasProbeInfo, false, "guide rays must not carry probeInfo");
+  assert.ok(renderRequested > 0);
+
+  // Turning showRays off disposes guide rays cleanly
+  ctx.radialState.showRays = false;
+  await ctx.rebuildRadialProfiles();
+  assert.equal(datasetGroup.children.length, 0, "disabling showRays removes 3-D guide rays group");
+
+  // 5. Sequence frame preflight rejects frames missing enabled radial fields, and rebuildRadialProfiles preserves selections
+  ctx.radialState.syncField = false;
+  ctx.radialState.p1Field = "C";
+  ctx.radialState.p2Field = "T";
+  ctx.radialState.p3Field = "VEC:KE";
+  ctx.metadata = { ...baseMeta, fields: { Br: "Br.f32" } };
+  assert.throws(
+    () => ctx.assertVisibleFrameFields(2),
+    /Radial profile 1: C.*Radial profile 2: T.*Radial profile 3: VEC:KE/,
+  );
+  await ctx.rebuildRadialProfiles();
+  assert.equal(ctx.radialState.p1Field, "C", "rebuildRadialProfiles must not overwrite p1Field");
+  assert.equal(ctx.radialState.p2Field, "T", "rebuildRadialProfiles must not overwrite p2Field");
+  assert.equal(ctx.radialState.p3Field, "VEC:KE", "rebuildRadialProfiles must not overwrite p3Field");
+  assert.match(latestOverlay?.errorMessage || "", /unavailable/i);
+});

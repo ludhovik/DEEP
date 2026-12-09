@@ -871,8 +871,9 @@ body.command-applying .lil-gui { pointer-events: none; }
 .mobile-layout .lil-gui .layer-picker summary, .mobile-layout .lil-gui .layer-picker-options button { min-height: 44px; }
 .mobile-layout .lil-gui .layer-picker input[type="search"] { height: 40px; }
 .mobile-layout .lil-gui .lil-controller .layer-edit { min-height: 44px; }
-/* Experimental local spherical-spectrum analyzer overlay */
-.spectrum-panel {
+/* Experimental local spherical-spectrum & radial-profile analyzer overlays */
+.spectrum-panel,
+.radial-panel {
   position: fixed;
   z-index: 26;
   display: flex;
@@ -888,10 +889,12 @@ body.command-applying .lil-gui { pointer-events: none; }
   min-width: 360px;
   max-width: calc(100vw - 16px);
 }
-.spectrum-panel[hidden] {
+.spectrum-panel[hidden],
+.radial-panel[hidden] {
   display: none;
 }
-.spectrum-panel-header {
+.spectrum-panel-header,
+.radial-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -901,20 +904,23 @@ body.command-applying .lil-gui { pointer-events: none; }
   border-bottom: 1px solid rgba(148, 163, 184, 0.22);
   cursor: move;
 }
-.spectrum-panel-title-wrap {
+.spectrum-panel-title-wrap,
+.radial-panel-title-wrap {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
   overflow: hidden;
 }
-.spectrum-panel-title {
+.spectrum-panel-title,
+.radial-panel-title {
   font-size: 12.5px;
   font-weight: 600;
   color: #f8fafc;
   white-space: nowrap;
 }
-.spectrum-panel-badge {
+.spectrum-panel-badge,
+.radial-panel-badge {
   font-size: 10.5px;
   color: #93c5fd;
   background: rgba(30, 58, 138, 0.35);
@@ -925,16 +931,19 @@ body.command-applying .lil-gui { pointer-events: none; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.spectrum-panel-badge:empty {
+.spectrum-panel-badge:empty,
+.radial-panel-badge:empty {
   display: none;
 }
-.spectrum-panel-actions {
+.spectrum-panel-actions,
+.radial-panel-actions {
   display: flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
 }
-.spectrum-panel-actions button {
+.spectrum-panel-actions button,
+.radial-panel-actions button {
   background: rgba(51, 65, 85, 0.8);
   border: 1px solid rgba(148, 163, 184, 0.3);
   border-radius: 5px;
@@ -945,25 +954,30 @@ body.command-applying .lil-gui { pointer-events: none; }
   cursor: pointer;
   line-height: 1.4;
 }
-.spectrum-panel-actions button:hover {
+.spectrum-panel-actions button:hover,
+.radial-panel-actions button:hover {
   background: rgba(71, 85, 105, 0.95);
   border-color: rgba(148, 163, 184, 0.6);
 }
-.spectrum-panel-body {
+.spectrum-panel-body,
+.radial-panel-body {
   padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 5px;
 }
-.spectrum-panel-body[hidden] {
+.spectrum-panel-body[hidden],
+.radial-panel-body[hidden] {
   display: none;
 }
-.spectrum-panel-canvas {
+.spectrum-panel-canvas,
+.radial-panel-canvas {
   display: block;
   border-radius: 6px;
   cursor: crosshair;
 }
-.spectrum-panel-readout {
+.spectrum-panel-readout,
+.radial-panel-readout {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: #e2e8f0;
@@ -972,7 +986,8 @@ body.command-applying .lil-gui { pointer-events: none; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.spectrum-panel-meta {
+.spectrum-panel-meta,
+.radial-panel-meta {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   color: #94a3b8;
@@ -980,7 +995,8 @@ body.command-applying .lil-gui { pointer-events: none; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.spectrum-panel-resize {
+.spectrum-panel-resize,
+.radial-panel-resize {
   position: absolute;
   right: 2px;
   bottom: 2px;

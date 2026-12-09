@@ -13,6 +13,8 @@ import * as THREE from "three";
 import { createSimulationTimeOverlay, simulationTimeLabel, TIME_BOX_POSITIONS } from "./simulation-time.js";
 import { createMollweideOverlay, sampleRadialSurface, surfaceRange as mollweideRange } from "./mollweide.js";
 import { createSpectrumOverlay, createSpectrumState, isLowesApplicable } from "./spectrum-overlay.js";
+import { computeRadialProfile, computeVectorRadialProfile } from "./radial-profile.js";
+import { createRadialOverlay, createRadialState, PROFILE_COLORS, PROFILE_SLOT_NAMES } from "./radial-overlay.js";
 import { createOverlayFloater, OVERLAY_POSITION_OPTIONS } from "./overlay-floater.js";
 import { LongitudeAverageCache, longitudeDisplayField,
   volumeDisplayValue, longitudeFieldLabel } from "./longitude-average.js";
@@ -285,6 +287,23 @@ const spectrumOverlay = createSpectrumOverlay({
 function clearSpectrumCache() {
   spectrumCache.clear();
   spectrumOverlay.clear();
+}
+const radialState = createRadialState();
+const radialCache = new Map();
+let radialRequestVersion = 0;
+let radialShowController = null;
+let radialRaysGroup = null;
+const radialOverlay = createRadialOverlay({
+  onClose: () => {
+    radialState.show = false;
+    radialShowController?.updateDisplay();
+    if (typeof disposeRadialGuideRays === "function") disposeRadialGuideRays();
+  },
+});
+function clearRadialCache() {
+  radialCache.clear();
+  radialOverlay.clear();
+  if (typeof disposeRadialGuideRays === "function") disposeRadialGuideRays();
 }
 const timeFloater = createOverlayFloater({ label: "Simulation time", getSize: () => params.simulationTimeSize,
   minimum: 6, maximum: 96, zIndex: 11, onChange: ({ position, x, y, size }) => {
@@ -3127,6 +3146,7 @@ function disposeHeavyPlaybackCaches() {
   mollweideBuildPromises.clear(); mollweideImageCache.clear();
   activeMollweideEntry = null; mollweideRequest = null; mollweideOverlay.clear();
   if (typeof clearSpectrumCache === "function") clearSpectrumCache();
+  if (typeof clearRadialCache === "function") clearRadialCache();
   isosurfaceBuildPromises.clear();
   fieldLineBuildPromises.clear();
   detachActiveIsosurfaces();
@@ -3767,6 +3787,17 @@ function assertVisibleFrameFields(frameNumber) {
       const calculator = /^PHI:([1-4])$/.exec(value);
       const source = calculator ? ` (${params[`phiAvg${calculator[1]}Field`]})` : "";
       missing.push(`${label}: ${value}${source}`);
+    }
+  }
+  if (typeof radialState !== "undefined" && radialState.show) {
+    const radAvailable = Object.values(getRadialFieldOptions());
+    for (const num of [1, 2, 3]) {
+      if (!radialState[`p${num}Enabled`]) continue;
+      const value = radialState.syncField ? radialState.p1Field : radialState[`p${num}Field`];
+      if (!value || radAvailable.includes(value)) continue;
+      const calculator = /^PHI:([1-4])$/.exec(value);
+      const source = calculator ? ` (${params[`phiAvg${calculator[1]}Field`]})` : "";
+      missing.push(`Radial profile ${num}: ${value}${source}`);
     }
   }
   if (missing.length) throw new Error(`Frame ${frameNumber} is missing selected fields: ${missing.join("; ")}. `
@@ -7017,6 +7048,564 @@ function buildSpectrumControls(gui) {
   return folder;
 }
 
+// Experimental local radial-profile analyzer (self-contained for easy removal).
+function getRadialFieldOptions() {
+  const entries = [];
+  const hasAll = (metaObj, names) => Boolean(metaObj?.fields && names.every(n => Boolean(metaObj.fields[n])));
+  if (hasAll(metadata, ["ur", "ut", "up"])) entries.push(["½|u|² (raw KE)", "VEC:KE"]);
+  if (hasAll(metadata, ["Br", "Bt", "Bp"])) entries.push(["½|B|² (raw ME)", "VEC:ME"]);
+  if (secondaryDataset?.metadata) {
+    const prefix = secondaryPrefix();
+    if (hasAll(secondaryDataset.metadata, ["ur", "ut", "up"])) {
+      entries.push([`${prefix}½|u|² (raw KE)`, `${prefix}VEC:KE`]);
+    }
+    if (hasAll(secondaryDataset.metadata, ["Br", "Bt", "Bp"])) {
+      entries.push([`${prefix}½|B|² (raw ME)`, `${prefix}VEC:ME`]);
+    }
+  }
+  for (const [label, value] of Object.entries(getVolumeFieldOptions())) {
+    entries.push([label, value]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function snapshotRadialRequest() {
+  const rawLo = Number(radialState.rMinRo);
+  const rawHi = Number(radialState.rMaxRo);
+  const lo = Number.isFinite(rawLo) ? rawLo : 0;
+  const hi = Number.isFinite(rawHi) ? rawHi : 1;
+  const clampTheta = v => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(0, Math.min(180, n)) : 90;
+  };
+  const wrapPhi = v => {
+    const n = Number(v);
+    return Number.isFinite(n) ? (((n % 360) + 360) % 360) : 0;
+  };
+  const slots = [1, 2, 3].map((num, idx) => ({
+    slotIndex: idx,
+    slotNumber: num,
+    enabled: Boolean(radialState[`p${num}Enabled`]),
+    field: radialState.syncField ? radialState.p1Field : radialState[`p${num}Field`],
+    mode: radialState[`p${num}Mode`] || "point",
+    thetaDeg: clampTheta(radialState[`p${num}Theta`]),
+    phiDeg: wrapPhi(radialState[`p${num}Phi`]),
+    color: PROFILE_COLORS[idx],
+  }));
+  return {
+    showRays: Boolean(radialState.showRays),
+    syncField: Boolean(radialState.syncField),
+    rLoFrac: Math.min(lo, hi),
+    rHiFrac: Math.max(lo, hi),
+    orientation: radialState.orientation === "r-y" ? "r-y" : "r-x",
+    scale: radialState.scale === "log-abs" ? "log-abs" : "linear",
+    normalize: radialState.normalize === "max-abs" ? "max-abs" : "none",
+    slots,
+  };
+}
+
+async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
+  const settings = context.params;
+  const formatSquaredUnit = (unitText) => {
+    const u = unitText ? String(unitText).trim() : "";
+    if (!u) return "";
+    return /[\/\s]/.test(u) ? `(${u})²` : `${u}²`;
+  };
+  const intersectShellIndices = (rAxis, domStart, domEnd, reqLo, reqHi, rOuter) => {
+    const rScale = Math.max(1, Math.abs(rOuter));
+    const tol = 1e-6 * rScale;
+    const loIdx = Math.max(0, domStart);
+    const hiIdx = Math.min(rAxis.length - 1, domEnd);
+    if (loIdx > hiIdx) return null;
+    if (Math.abs(reqHi - reqLo) <= 1e-12 * rScale) {
+      const target = 0.5 * (reqLo + reqHi);
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = loIdx; i <= hiIdx; i++) {
+        const dist = Math.abs(rAxis[i] - target);
+        if (dist <= tol && dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      return bestIdx >= 0 ? { start: bestIdx, end: bestIdx } : null;
+    }
+    let start = -1;
+    let end = -1;
+    for (let i = loIdx; i <= hiIdx; i++) {
+      const rv = rAxis[i];
+      if (rv >= reqLo - tol && rv <= reqHi + tol) {
+        if (start < 0) start = i;
+        end = i;
+      }
+    }
+    return start >= 0 && end >= start ? { start, end } : null;
+  };
+
+  const angleKey = slotReq.mode === "point"
+    ? [roundedCacheNumber(slotReq.thetaDeg), roundedCacheNumber(slotReq.phiDeg)]
+    : slotReq.mode === "phi-mean"
+      ? [roundedCacheNumber(slotReq.thetaDeg)]
+      : null;
+
+  const vecSpec = parseVectorEnergyField(slotReq.field);
+  if (vecSpec) {
+    const ref = resolveFieldSource(vecSpec.components[0], settings);
+    const rOuter = Number(ref.meta.r_outer) || 1;
+    const cacheKey = JSON.stringify([
+      "RAD-VEC", ref.basePath, vecSpec.kind, vecSpec.rawComponents,
+      vecSpec.rawComponents.map(n => ref.meta.field_domains?.[n] || null),
+      ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
+      ref.meta.r_icb ?? ref.meta.r_fluid_inner ?? null,
+      slotReq.mode, angleKey,
+      roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac),
+      settings.magneticVolumeDomain,
+    ]);
+    const cached = radialCache.get(cacheKey);
+    if (cached) return { ...cached, slotIndex: slotReq.slotIndex, color: slotReq.color };
+
+    const [vrVol, vtVol, vpVol] = await Promise.all(
+      vecSpec.components.map(comp => loadDisplayField(comp, context, { requireCurrentContext: false })),
+    );
+    const domains = [vrVol, vtVol, vpVol].map((vol, i) => fieldRadialDomain(
+      ref.meta,
+      ref.coords,
+      vol?.viewerDomain || {
+        ...ref.meta.field_domains?.[vecSpec.rawComponents[i]],
+        magnetic: vecSpec.magnetic,
+      },
+      settings.magneticVolumeDomain,
+    ));
+    if (domains.some(d => d.hasShells === false || !Number.isFinite(d.rMin) || !Number.isFinite(d.rMax))) {
+      throw new Error(`Vector components for ${vecSpec.label} have no valid radial shells in the dataset.`);
+    }
+    const domStart = Math.max(...domains.map(d => d.start));
+    const domEnd = Math.min(...domains.map(d => d.end));
+    if (domStart > domEnd) {
+      throw new Error(`Vector components for ${vecSpec.label} have no overlapping radial domain.`);
+    }
+    const selected = intersectShellIndices(
+      ref.coords.r, domStart, domEnd, rLoFrac * rOuter, rHiFrac * rOuter, rOuter,
+    );
+    if (!selected) {
+      throw new Error(
+        `No radial shells for ${vecSpec.label} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
+        + `(field domain is [${(ref.coords.r[domStart] / rOuter).toFixed(2)}, ${(ref.coords.r[domEnd] / rOuter).toFixed(2)}]).`,
+      );
+    }
+
+    const result = computeVectorRadialProfile({
+      vr: vrVol,
+      vt: vtVol,
+      vp: vpVol,
+      metadata: {
+        nr: ref.meta.nr, ntheta: ref.meta.ntheta, nphi: ref.meta.nphi,
+        r_inner: ref.meta.r_inner, r_outer: ref.meta.r_outer,
+        r_icb: ref.meta.r_icb, r_fluid_inner: ref.meta.r_fluid_inner,
+      },
+      coords: ref.coords,
+      mode: slotReq.mode,
+      thetaDeg: slotReq.thetaDeg,
+      phiDeg: slotReq.phiDeg,
+      energyKind: vecSpec.kind,
+      indexStart: selected.start,
+      indexEnd: selected.end,
+    });
+    let rawUnit = "";
+    if (typeof resolveFieldUnit === "function") {
+      rawUnit = withCapturedRenderContext(context, () => {
+        for (const comp of vecSpec.components) {
+          const found = resolveFieldUnit(comp, comp);
+          if (found) return found;
+        }
+        return "";
+      });
+    }
+    const displayUnit = slotReq.mode === "spherical-rms" ? rawUnit : formatSquaredUnit(rawUnit);
+    const baseEntry = {
+      result,
+      label: vecSpec.label,
+      unit: rawUnit,
+      displayUnit,
+    };
+    if (radialCache.size >= 24) {
+      const oldest = radialCache.keys().next().value;
+      radialCache.delete(oldest);
+    }
+    radialCache.set(cacheKey, baseEntry);
+    return { ...baseEntry, slotIndex: slotReq.slotIndex, color: slotReq.color };
+  }
+
+  const ref = resolveFieldSource(slotReq.field, settings);
+  const phiCalc = phiCalculation(slotReq.field, settings);
+  const rOuter = Number(ref.meta.r_outer) || 1;
+  const cacheKey = JSON.stringify([
+    "RAD-SCALAR", ref.basePath, ref.rawName, phiCalc,
+    ref.meta.field_domains?.[ref.rawName] || null,
+    ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
+    ref.meta.r_icb ?? ref.meta.r_fluid_inner ?? null,
+    slotReq.mode, angleKey,
+    roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac),
+    settings.magneticVolumeDomain,
+  ]);
+  const cached = radialCache.get(cacheKey);
+  if (cached) return { ...cached, slotIndex: slotReq.slotIndex, color: slotReq.color };
+
+  const fieldLabel = getDisplayFieldLabel(slotReq.field, settings);
+  const volume = await loadDisplayField(slotReq.field, context, { requireCurrentContext: false });
+  const domain = fieldRadialDomain(
+    ref.meta,
+    ref.coords,
+    volume?.viewerDomain || {
+      ...ref.meta.field_domains?.[ref.rawName],
+      magnetic: /^(Br|Bt|Bp|Babs)(_|$)/.test(ref.rawName),
+    },
+    settings.magneticVolumeDomain,
+  );
+  if (domain.hasShells === false || !Number.isFinite(domain.rMin) || !Number.isFinite(domain.rMax)) {
+    throw new Error(`Field ${fieldLabel} has no valid radial shells in the dataset.`);
+  }
+  const selected = intersectShellIndices(
+    ref.coords.r, domain.start, domain.end, rLoFrac * rOuter, rHiFrac * rOuter, rOuter,
+  );
+  if (!selected) {
+    throw new Error(
+      `No radial shells for ${fieldLabel} in r/r_o ∈ [${rLoFrac.toFixed(2)}, ${rHiFrac.toFixed(2)}] `
+      + `(field domain is [${(domain.rMin / rOuter).toFixed(2)}, ${(domain.rMax / rOuter).toFixed(2)}]).`,
+    );
+  }
+  const result = computeRadialProfile({
+    field: volume,
+    metadata: {
+      nr: ref.meta.nr, ntheta: ref.meta.ntheta, nphi: ref.meta.nphi,
+      r_inner: ref.meta.r_inner, r_outer: ref.meta.r_outer,
+      r_icb: ref.meta.r_icb, r_fluid_inner: ref.meta.r_fluid_inner,
+    },
+    coords: ref.coords,
+    mode: slotReq.mode,
+    thetaDeg: slotReq.thetaDeg,
+    phiDeg: slotReq.phiDeg,
+    rawFieldName: ref.rawName,
+    indexStart: selected.start,
+    indexEnd: selected.end,
+  });
+  const unitText = typeof resolveFieldUnit === "function"
+    ? withCapturedRenderContext(context, () => resolveFieldUnit(fieldLabel, slotReq.field))
+    : "";
+  const baseEntry = {
+    result,
+    label: fieldLabel,
+    unit: unitText,
+    displayUnit: unitText,
+  };
+  if (radialCache.size >= 24) {
+    const oldest = radialCache.keys().next().value;
+    radialCache.delete(oldest);
+  }
+  radialCache.set(cacheKey, baseEntry);
+  return { ...baseEntry, slotIndex: slotReq.slotIndex, color: slotReq.color };
+}
+
+function disposeRadialGuideRays() {
+  const groups = [];
+  if (radialRaysGroup) {
+    groups.push(radialRaysGroup);
+    radialRaysGroup = null;
+  }
+  if (typeof datasetGroup !== "undefined" && datasetGroup) {
+    datasetGroup.traverse?.(obj => {
+      if (obj?.userData?.isRadialProfileRaysGroup && !groups.includes(obj)) groups.push(obj);
+    });
+  }
+  if (!groups.length) return;
+  for (const group of groups) {
+    const materials = new Set();
+    group.traverse?.(obj => {
+      obj.geometry?.dispose?.();
+      if (Array.isArray(obj.material)) obj.material.forEach(m => materials.add(m));
+      else if (obj.material) materials.add(obj.material);
+    });
+    for (const mat of materials) mat.dispose?.();
+    datasetGroup?.remove?.(group);
+  }
+  if (typeof requestRender === "function") requestRender();
+}
+
+function updateRadialGuideRays(entries = [], showRays = true) {
+  disposeRadialGuideRays();
+  if (!showRays || !radialState.show || !entries.length || typeof datasetGroup === "undefined" || !datasetGroup) {
+    return;
+  }
+  const scaleR = typeof datasetLengthScale === "function" ? datasetLengthScale() : (Number(metadata?.r_outer) || 1);
+  const group = new THREE.Group();
+  group.name = "RadialProfileGuideRays";
+  group.userData.isRadialProfileRaysGroup = true;
+  let added = 0;
+
+  for (const entry of entries) {
+    const res = entry?.result;
+    if (!res?.rNorm?.length) continue;
+    const r0 = res.rNorm[0] * scaleR;
+    const r1 = res.rNorm[res.rNorm.length - 1] * scaleR;
+    const thetaRad = (res.thetaDeg * Math.PI) / 180;
+    const phiRad = (res.phiDeg * Math.PI) / 180;
+    const color = new THREE.Color(entry.color || PROFILE_COLORS[(entry.slotIndex ?? 0) % PROFILE_COLORS.length]);
+
+    if (res.mode === "point") {
+      const sinT = Math.sin(thetaRad);
+      const cosT = Math.cos(thetaRad);
+      const dx = sinT * Math.cos(phiRad);
+      const dy = sinT * Math.sin(phiRad);
+      const dz = cosT;
+
+      if (Math.abs(r1 - r0) > 1e-9 * scaleR) {
+        const rayGeom = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(r0 * dx, r0 * dy, r0 * dz),
+          new THREE.Vector3(r1 * dx, r1 * dy, r1 * dz),
+        ]);
+        const rayMat = new THREE.LineBasicMaterial({ color });
+        group.add(new THREE.Line(rayGeom, rayMat));
+      }
+      const outerTip = new THREE.Mesh(
+        new THREE.SphereGeometry(0.02 * scaleR, 14, 10),
+        new THREE.MeshBasicMaterial({ color }),
+      );
+      outerTip.position.set(r1 * dx, r1 * dy, r1 * dz);
+      group.add(outerTip);
+      if (Math.abs(r1 - r0) > 1e-9 * scaleR) {
+        const innerTip = new THREE.Mesh(
+          new THREE.SphereGeometry(0.012 * scaleR, 12, 8),
+          new THREE.MeshBasicMaterial({ color }),
+        );
+        innerTip.position.set(r0 * dx, r0 * dy, r0 * dz);
+        group.add(innerTip);
+      }
+      added++;
+    } else if (res.mode === "phi-mean") {
+      const sinT = Math.sin(thetaRad);
+      const cosT = Math.cos(thetaRad);
+      const ringRadii = Math.abs(r1 - r0) > 1e-9 * scaleR ? [r0, r1] : [r1];
+      const segs = 64;
+      for (const rr of ringRadii) {
+        const ringRad = rr * sinT;
+        const zPos = rr * cosT;
+        if (ringRad <= 1e-6 * scaleR) {
+          const poleDot = new THREE.Mesh(
+            new THREE.SphereGeometry(0.018 * scaleR, 12, 8),
+            new THREE.MeshBasicMaterial({ color }),
+          );
+          poleDot.position.set(0, 0, zPos);
+          group.add(poleDot);
+        } else {
+          const pts = [];
+          for (let i = 0; i < segs; i++) {
+            const ang = (2 * Math.PI * i) / segs;
+            pts.push(new THREE.Vector3(ringRad * Math.cos(ang), ringRad * Math.sin(ang), zPos));
+          }
+          const ringGeom = new THREE.BufferGeometry().setFromPoints(pts);
+          const ringMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: rr === r1 ? 0.9 : 0.55 });
+          group.add(new THREE.LineLoop(ringGeom, ringMat));
+        }
+      }
+      added++;
+    }
+  }
+
+  if (added > 0) {
+    radialRaysGroup = group;
+    datasetGroup.add(group);
+    if (typeof requestRender === "function") requestRender();
+  }
+}
+
+async function rebuildRadialProfiles() {
+  const myVersion = ++radialRequestVersion;
+  if (!radialState.show || !metadata) {
+    radialOverlay.setVisible(false);
+    disposeRadialGuideRays();
+    return;
+  }
+  radialOverlay.setVisible(true);
+  const available = Object.values(getRadialFieldOptions());
+  if (!available.length) {
+    disposeRadialGuideRays();
+    radialOverlay.update({ errorMessage: "No 3-D volume fields available for radial profiles in this dataset." });
+    return;
+  }
+  const req = snapshotRadialRequest();
+  const activeSlots = req.slots.filter(s => s.enabled);
+  if (!activeSlots.length) {
+    disposeRadialGuideRays();
+    radialOverlay.update({ errorMessage: "Enable at least one profile slot (Profile 1–3) to plot." });
+    return;
+  }
+  for (const slot of activeSlots) {
+    if (!available.includes(slot.field)) {
+      disposeRadialGuideRays();
+      radialOverlay.update({
+        errorMessage: `Profile ${slot.slotNumber} field "${slot.field}" is unavailable in this frame or dataset.`,
+      });
+      return;
+    }
+  }
+
+  const context = captureRenderContext();
+  radialOverlay.update({ loadingMessage: "Computing radial profiles…" });
+  try {
+    const entries = await Promise.all(
+      activeSlots.map(slot => computeSingleRadialProfile(slot, context, req.rLoFrac, req.rHiFrac)),
+    );
+    if (myVersion !== radialRequestVersion || !radialState.show) return;
+    radialOverlay.update({
+      entries,
+      orientation: req.orientation,
+      scale: req.scale,
+      normalize: req.normalize,
+    });
+    updateRadialGuideRays(entries, req.showRays);
+  } catch (err) {
+    if (err?.name === "AbortError" || myVersion !== radialRequestVersion) return;
+    console.error("Radial profile computation failed", err);
+    disposeRadialGuideRays();
+    radialOverlay.update({ errorMessage: err?.message || String(err) });
+  }
+}
+
+function buildRadialControls(gui) {
+  const available = Object.values(getRadialFieldOptions());
+  if (available.length > 0) {
+    const fallback = chooseField(["Br", "T", "C", "ur", "VEC:ME", "VEC:KE"], available);
+    for (const num of [1, 2, 3]) {
+      const key = `p${num}Field`;
+      if (!available.includes(radialState[key])) radialState[key] = fallback;
+    }
+    if (radialState.syncField) {
+      radialState.p2Field = radialState.p1Field;
+      radialState.p3Field = radialState.p1Field;
+    }
+  }
+
+  const folder = gui.addFolder("Radial analyzer");
+  const refresh = debouncedViewerTask("Radial profile update", rebuildRadialProfiles);
+  radialShowController = folder.add(radialState, "show").name("Show radial profiles").onChange(() => {
+    radialOverlay.setVisible(radialState.show);
+    if (radialState.show) refresh();
+    else disposeRadialGuideRays();
+  });
+  folder.add(radialState, "showRays").name("Show 3-D rays").onChange(() => {
+    if (radialState.show) refresh();
+    else disposeRadialGuideRays();
+  });
+  const syncFieldCtrl = folder.add(radialState, "syncField").name("Same field for all 3").onChange(() => {
+    if (radialState.syncField) {
+      radialState.p2Field = radialState.p1Field;
+      radialState.p3Field = radialState.p1Field;
+    }
+    syncControls();
+    if (radialState.show) refresh();
+  });
+  folder.add(radialState, "rMinRo", 0, 1, 0.01).name("r min / r_o").onFinishChange(() => {
+    if (radialState.show) refresh();
+  });
+  folder.add(radialState, "rMaxRo", 0, 1, 0.01).name("r max / r_o").onFinishChange(() => {
+    if (radialState.show) refresh();
+  });
+  folder.add(radialState, "orientation", {
+    "Radius on X": "r-x",
+    "Depth profile (r on Y)": "r-y",
+  }).name("Orientation").onChange(() => { if (radialState.show) refresh(); });
+  folder.add(radialState, "scale", {
+    "Linear": "linear",
+    "Log₁₀ |f|": "log-abs",
+  }).name("Value scale").onChange(() => { if (radialState.show) refresh(); });
+  folder.add(radialState, "normalize", {
+    "Native values": "none",
+    "Normalize by max |f|": "max-abs",
+  }).name("Normalize").onChange(() => { if (radialState.show) refresh(); });
+
+  const radialFieldOpts = () => {
+    const opts = getRadialFieldOptions();
+    return Object.keys(opts).length ? opts : { "(no volume fields)": "" };
+  };
+  const slotControls = [];
+  for (let i = 0; i < 3; i++) {
+    const num = i + 1;
+    const slotFolder = folder.addFolder(`Profile ${num} (${PROFILE_SLOT_NAMES[i]})`);
+    const enabledKey = `p${num}Enabled`;
+    const fieldKey = `p${num}Field`;
+    const modeKey = `p${num}Mode`;
+    const thetaKey = `p${num}Theta`;
+    const phiKey = `p${num}Phi`;
+
+    slotFolder.add(radialState, enabledKey).name("Enable").onChange(() => {
+      syncControls();
+      if (radialState.show) refresh();
+    });
+    const fieldCtrl = slotFolder.add(radialState, fieldKey, radialFieldOpts()).name("Field").onChange(() => {
+      if (num === 1 && radialState.syncField) {
+        radialState.p2Field = radialState.p1Field;
+        radialState.p3Field = radialState.p1Field;
+      }
+      syncControls();
+      if (radialState.show) refresh();
+    });
+    const modeCtrl = slotFolder.add(radialState, modeKey, {
+      "Point (θ, φ)": "point",
+      "φ-mean at θ": "phi-mean",
+      "Spherical mean ⟨f⟩": "spherical-mean",
+      "Spherical RMS": "spherical-rms",
+    }).name("Mode").onChange(() => {
+      syncControls();
+      if (radialState.show) refresh();
+    });
+    const thetaCtrl = slotFolder.add(radialState, thetaKey, 0, 180, 0.5).name("Colatitude θ (°)").onChange(() => {
+      if (radialState.show) refresh();
+    });
+    const phiCtrl = slotFolder.add(radialState, phiKey, 0, 360, 0.5).name("Longitude φ (°)").onChange(() => {
+      if (radialState.show) refresh();
+    });
+    enhanceChoice(fieldCtrl);
+    phiAwareFieldControllers.push({
+      controller: fieldCtrl,
+      getOptions: radialFieldOpts,
+      onRefresh: syncControls,
+    });
+    slotControls.push({ num, enabledKey, fieldKey, modeKey, fieldCtrl, modeCtrl, thetaCtrl, phiCtrl });
+    if (num > 1) closeGuiFolder(slotFolder);
+  }
+
+  function syncControls() {
+    const valid = Object.values(getRadialFieldOptions());
+    for (const s of slotControls) {
+      if (valid.length && !valid.includes(radialState[s.fieldKey])) {
+        const m = /^PHI:([1-4])$/.exec(String(radialState[s.fieldKey] || ""));
+        if (m) {
+          const src = params[`phiAvg${m[1]}Field`];
+          radialState[s.fieldKey] = src && valid.includes(src) ? src : valid[0];
+        }
+      }
+    }
+    if (radialState.syncField) {
+      radialState.p2Field = radialState.p1Field;
+      radialState.p3Field = radialState.p1Field;
+    }
+    for (const s of slotControls) {
+      s.fieldCtrl.updateDisplay();
+      const enabled = Boolean(radialState[s.enabledKey]);
+      const mode = radialState[s.modeKey];
+      s.fieldCtrl.disable(!enabled || (s.num > 1 && radialState.syncField));
+      s.modeCtrl.disable(!enabled);
+      s.thetaCtrl.disable(!enabled || (mode !== "point" && mode !== "phi-mean"));
+      s.phiCtrl.disable(!enabled || mode !== "point");
+    }
+    syncFieldCtrl.updateDisplay();
+  }
+
+  syncControls();
+  closeGuiFolder(folder);
+  return folder;
+}
+
 async function rebuildAllMeshes(options = {}) {
   if (metadata.surface_only && getVolumeFieldNames().length === 0) {
     // A saved volume-view preset must not revive meshes from the previous data.
@@ -7057,6 +7646,9 @@ async function rebuildAllMeshes(options = {}) {
   if (!renderContextIsCurrent(context)) return;
   if (typeof rebuildSpectrum === "function" && typeof spectrumState !== "undefined" && spectrumState.show) {
     void rebuildSpectrum();
+  }
+  if (typeof rebuildRadialProfiles === "function" && typeof radialState !== "undefined" && radialState.show) {
+    void rebuildRadialProfiles();
   }
 
   updateVisibility();
@@ -7554,6 +8146,13 @@ function addPhiAverageCalculator(gui, fields) {
     ["spectrum", () => typeof spectrumState !== "undefined" && spectrumState.show,
       () => typeof spectrumState !== "undefined" && (isPhiField(spectrumState.field) || isPhiField(spectrumState.compareField)),
       () => rebuildSpectrum()],
+    ["radial-profile", () => typeof radialState !== "undefined" && radialState.show,
+      () => typeof radialState !== "undefined" && [1, 2, 3].some(n => {
+        if (!radialState[`p${n}Enabled`]) return false;
+        const f = radialState.syncField ? radialState.p1Field : radialState[`p${n}Field`];
+        return isPhiField(f);
+      }),
+      () => rebuildRadialProfiles()],
   ];
   const rebuild = debouncedViewerTask("φ calculator update", async () => {
     const slots = [...pendingSlots];
@@ -8772,6 +9371,7 @@ function buildGui() {
   mapFolder.add(params, "mollweideWidth", .1, .9, .01).name("Width / viewport").listen();
   closeGuiFolder(mapFolder);
   buildSpectrumControls(gui);
+  buildRadialControls(gui);
   const timeFolder = sequenceFolder.addFolder("Simulation time box");
   timeFolder.add(params, "showSimulationTime").name("Show in view and exports");
   timeFolder.add(params, "simulationTimePosition", OVERLAY_POSITION_OPTIONS).name("Position").listen();
