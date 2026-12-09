@@ -10,11 +10,18 @@ export function createRadialState() {
     show: false,
     showRays: true,
     syncField: true,
+    sphericalEstimator: "auto", // "auto" | "sampled"
     rMinRo: 0.0,
     rMaxRo: 1.0,
     orientation: "r-x",      // "r-x" | "r-y"
     scale: "linear",         // "linear" | "log-abs"
     normalize: "none",       // "none" | "max-abs"
+    autoX: true,
+    xMin: 0.0,
+    xMax: 1.0,
+    autoY: true,
+    yMin: -1.0,
+    yMax: 1.0,
     p1Enabled: true,
     p1Field: "Br",
     p1Mode: "point",         // "point" | "phi-mean" | "spherical-mean" | "spherical-rms"
@@ -162,6 +169,13 @@ export function formatRadialBadge(entries = [], { scale = "linear", normalize = 
     ? `r/r_o = ${rMin.toFixed(3)}`
     : `r/r_o ∈ [${rMin.toFixed(2)}, ${rMax.toFixed(2)}]`;
   const extras = [];
+  const nonuniformEst = new Set(
+    valid
+      .filter(e => e.result.phiUniform === false && (e.result.mode === "spherical-mean" || e.result.mode === "spherical-rms"))
+      .map(e => e.result.estimator)
+      .filter(Boolean),
+  );
+  if (nonuniformEst.size > 0) extras.push([...nonuniformEst].join("/"));
   if (normalize === "max-abs") extras.push("norm max|f|");
   if (scale === "log-abs") extras.push("log₁₀|f|");
   return [countTag, rangeTag, ...extras].join(" · ");
@@ -174,10 +188,23 @@ export function formatRadialSummary(payload) {
     const r = e.result;
     const slotTag = `P${(e.slotIndex ?? 0) + 1}`;
     const u = e.displayUnit ? ` ${e.displayUnit}` : "";
+    const estNote = r.phiUniform === false && (r.mode === "spherical-mean" || r.mode === "spherical-rms") && r.estimator
+      ? `, ${r.estimator}`
+      : "";
     if (r.shellCount === 1) {
-      return `${slotTag}: ${formatSci(r.values[0], 4)}${u}`;
+      return `${slotTag}: ${formatSci(r.values[0], 4)}${u}${estNote ? ` (${r.estimator})` : ""}`;
     }
-    return `${slotTag}: [${formatSci(r.min, 3)}, ${formatSci(r.max, 3)}]${u} (vol mean ${formatSci(r.volumeMean, 3)})`;
+    let avgTag;
+    if (r.mode === "spherical-mean") {
+      avgTag = `vol mean ${formatSci(r.volumeMean, 3)}`;
+    } else if (r.mode === "spherical-rms") {
+      avgTag = `vol RMS ${formatSci(r.volumeRms, 3)}`;
+    } else if (r.mode === "phi-mean") {
+      avgTag = `r²-mean at θ ${formatSci(r.volumeMean, 3)}`;
+    } else {
+      avgTag = `r²-mean along ray ${formatSci(r.volumeMean, 3)}`;
+    }
+    return `${slotTag}: [${formatSci(r.min, 3)}, ${formatSci(r.max, 3)}]${u} (${avgTag}${estNote})`;
   });
   const comp = checkRadialComparability(valid, payload?.normalize || "none");
   if (comp.warning) parts.push(comp.warning);
@@ -306,10 +333,10 @@ export function paintRadialCanvas(canvas, payload) {
     : null;
 
   const singleGlobalShell = Math.abs(rMax - rMin) <= 1e-9;
-  const rLo = singleGlobalShell ? Math.max(0, rMin - 0.05) : rMin;
-  const rHi = singleGlobalShell ? rMax + 0.05 : rMax;
+  const autoRLo = singleGlobalShell ? Math.max(0, rMin - 0.05) : rMin;
+  const autoRHi = singleGlobalShell ? rMax + 0.05 : rMax;
 
-  let vLo, vHi;
+  let autoVLo, autoVHi;
   if (scale === "log-abs") {
     let eMin = Infinity;
     let eMax = -Infinity;
@@ -328,12 +355,12 @@ export function paintRadialCanvas(canvas, payload) {
     }
     const clampedMin = Math.max(eMin, eMax - 12);
     if (eMax - clampedMin < 0.25) {
-      vLo = clampedMin - 0.5;
-      vHi = eMax + 0.5;
+      autoVLo = clampedMin - 0.5;
+      autoVHi = eMax + 0.5;
     } else {
       const margin = 0.06 * (eMax - clampedMin);
-      vLo = clampedMin - margin;
-      vHi = eMax + margin;
+      autoVLo = clampedMin - margin;
+      autoVHi = eMax + margin;
     }
   } else {
     let minV = Infinity;
@@ -353,12 +380,59 @@ export function paintRadialCanvas(canvas, payload) {
     }
     if (Math.abs(maxV - minV) <= 1e-15 * Math.max(1, Math.abs(maxV))) {
       const span = Math.abs(maxV) > 0 ? 0.15 * Math.abs(maxV) : 1;
-      vLo = minV - span;
-      vHi = maxV + span;
+      autoVLo = minV - span;
+      autoVHi = maxV + span;
     } else {
       const span = maxV - minV;
-      vLo = minV >= 0 && minV <= 0.12 * maxV ? 0 : minV - 0.06 * span;
-      vHi = maxV + 0.06 * span;
+      autoVLo = minV >= 0 && minV <= 0.12 * maxV ? 0 : minV - 0.06 * span;
+      autoVHi = maxV + 0.06 * span;
+    }
+  }
+
+  const autoValPhysLo = scale === "log-abs" ? 10 ** autoVLo : autoVLo;
+  const autoValPhysHi = scale === "log-abs" ? 10 ** autoVHi : autoVHi;
+  const autoBounds = orientation === "r-x"
+    ? { xMin: autoRLo, xMax: autoRHi, yMin: autoValPhysLo, yMax: autoValPhysHi }
+    : { xMin: autoValPhysLo, xMax: autoValPhysHi, yMin: autoRLo, yMax: autoRHi };
+  if (typeof payload?.onAutoBounds === "function") payload.onAutoBounds(autoBounds);
+
+  const manualR = orientation === "r-x"
+    ? (payload?.autoX === false ? [Number(payload.xMin), Number(payload.xMax), "X"] : null)
+    : (payload?.autoY === false ? [Number(payload.yMin), Number(payload.yMax), "Y"] : null);
+  const manualV = orientation === "r-x"
+    ? (payload?.autoY === false ? [Number(payload.yMin), Number(payload.yMax), "Y"] : null)
+    : (payload?.autoX === false ? [Number(payload.xMin), Number(payload.xMax), "X"] : null);
+
+  let rLo = autoRLo;
+  let rHi = autoRHi;
+  if (manualR) {
+    const [mLo, mHi, axisName] = manualR;
+    if (!Number.isFinite(mLo) || !Number.isFinite(mHi) || !(mHi > mLo)) {
+      drawMessageCanvas(ctx, width, height, `Manual ${axisName} axis bounds require finite min < max.`, true);
+      return null;
+    }
+    rLo = mLo;
+    rHi = mHi;
+  }
+
+  let vLo = autoVLo;
+  let vHi = autoVHi;
+  if (manualV) {
+    const [mLo, mHi, axisName] = manualV;
+    if (scale === "log-abs") {
+      if (!Number.isFinite(mLo) || !Number.isFinite(mHi) || !(mLo > 0) || !(mHi > mLo)) {
+        drawMessageCanvas(ctx, width, height, `Manual ${axisName} axis on Log₁₀|f| scale requires 0 < min < max.`, true);
+        return null;
+      }
+      vLo = Math.log10(mLo);
+      vHi = Math.log10(mHi);
+    } else {
+      if (!Number.isFinite(mLo) || !Number.isFinite(mHi) || !(mHi > mLo)) {
+        drawMessageCanvas(ctx, width, height, `Manual ${axisName} axis bounds require finite min < max.`, true);
+        return null;
+      }
+      vLo = mLo;
+      vHi = mHi;
     }
   }
 
@@ -568,6 +642,7 @@ export function paintRadialCanvas(canvas, payload) {
   ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
   // Axis tick labels
+  const rDecimals = singleGlobalShell || (rHi - rLo) < 0.08 ? 3 : 2;
   ctx.fillStyle = "#334155";
   ctx.font = "10.5px system-ui, sans-serif";
   if (orientation === "r-x") {
@@ -575,12 +650,14 @@ export function paintRadialCanvas(canvas, payload) {
     ctx.textBaseline = "top";
     for (const rt of rTicks) {
       const px = mapR(rt);
-      ctx.fillText(singleGlobalShell ? rt.toFixed(3) : rt.toFixed(2), px, pad.top + plotH + 6);
+      if (px < pad.left - 2 || px > pad.left + plotW + 2) continue;
+      ctx.fillText(rt.toFixed(rDecimals), px, pad.top + plotH + 6);
     }
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (const vt of vTicks) {
       const py = mapV(vt);
+      if (py < pad.top - 2 || py > pad.top + plotH + 2) continue;
       ctx.fillText(formatVTick(vt), pad.left - 6, py);
     }
   } else {
@@ -588,13 +665,15 @@ export function paintRadialCanvas(canvas, payload) {
     ctx.textBaseline = "middle";
     for (const rt of rTicks) {
       const py = mapR(rt);
-      ctx.fillText(singleGlobalShell ? rt.toFixed(3) : rt.toFixed(2), pad.left - 6, py);
+      if (py < pad.top - 2 || py > pad.top + plotH + 2) continue;
+      ctx.fillText(rt.toFixed(rDecimals), pad.left - 6, py);
     }
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     let lastLabelRight = -Infinity;
     for (const vt of vTicks) {
       const px = mapV(vt);
+      if (px < pad.left - 2 || px > pad.left + plotW + 2) continue;
       const label = formatVTick(vt);
       const halfW = ctx.measureText(label).width / 2;
       if (px - halfW < lastLabelRight + 6) continue;
@@ -662,13 +741,15 @@ export function paintRadialCanvas(canvas, payload) {
       const pVal = c.plotted[bestIdx];
       if (pVal !== null && Number.isFinite(pVal)) {
         const [px, py] = pointXY(rn[bestIdx], pVal);
-        ctx.fillStyle = "#ffffff";
-        ctx.strokeStyle = c.color;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(px, py, 4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+        if (px >= pad.left && px <= pad.left + plotW && py >= pad.top && py <= pad.top + plotH) {
+          ctx.fillStyle = "#ffffff";
+          ctx.strokeStyle = c.color;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(px, py, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
       }
       readings.push({
         slot: c.slotNumber,
@@ -773,6 +854,7 @@ export function createRadialOverlay({ onClose, document: doc = document } = {}) 
   doc.body.appendChild(panel);
 
   let latestPayload = null;
+  let lastAutoBounds = null;
   let hoverPx = null;
   let plotHeight = 320;
   let collapsed = false;
@@ -787,6 +869,7 @@ export function createRadialOverlay({ onClose, document: doc = document } = {}) 
       height: plotHeight,
       dpr,
       hoverPx,
+      onAutoBounds: b => { lastAutoBounds = b; },
     });
     canvas.style.width = `${width}px`;
     canvas.style.height = `${plotHeight}px`;
@@ -938,10 +1021,14 @@ export function createRadialOverlay({ onClose, document: doc = document } = {}) 
     },
     clear() {
       latestPayload = null;
+      lastAutoBounds = null;
       hoverPx = null;
       badgeEl.textContent = "";
       readoutEl.textContent = "";
       metaEl.textContent = "";
+    },
+    getLastAutoBounds() {
+      return lastAutoBounds ? { ...lastAutoBounds } : null;
     },
     dispose() {
       panel.remove();

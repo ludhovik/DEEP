@@ -1285,6 +1285,17 @@ export function formatSpectrumSummary(payload) {
     if (payload.scopeLabel1 && payload.scopeLabel2 && payload.scopeLabel1 !== payload.scopeLabel2) {
       parts.push(`⚠ different radial support (${payload.scopeLabel1} vs ${payload.scopeLabel2})`);
     }
+    const pHasNyq = p.nphi % 2 === 0 && p.mmax === p.gridMmax && p.nyquistConvention;
+    const sHasNyq = s.nphi % 2 === 0 && s.mmax === s.gridMmax && s.nyquistConvention;
+    const isOrderView = ["order", "both", "pol-tor-m", "depth-order"].includes(payload.plotMode);
+    if (isOrderView && pHasNyq && sHasNyq && p.nyquistConvention !== s.nyquistConvention) {
+      parts.push(`⚠ Nyquist m=N/2 convention differs (${p.nyquistConvention} vs ${s.nyquistConvention})`);
+    }
+  }
+  const pHasNyqSingle = p.nphi % 2 === 0 && p.mmax === p.gridMmax && p.nyquistConvention;
+  if (pHasNyqSingle && p.Pm && p.Pm[p.gridMmax] > 1e-6 * Math.max(1e-30, p.spatialMeanSq)) {
+    const nyqText = p.nyquistConvention === "discrete-uniform" ? "discrete A²" : "continuous A²/2";
+    parts.push(`Nyquist m=${p.gridMmax}: ${nyqText}`);
   }
   return parts.join("  ·  ");
 }

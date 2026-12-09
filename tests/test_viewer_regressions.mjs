@@ -5155,3 +5155,272 @@ test("radial analyzer enforces radial domains, prevents delayed-read cache poiso
   assert.equal(ctx.radialState.p3Field, "VEC:KE", "rebuildRadialProfiles must not overwrite p3Field");
   assert.match(latestOverlay?.errorMessage || "", /unavailable/i);
 });
+
+test("radial guide rays apply secondary dataset placement, attach drag handles without probeInfo, and project Shift+drag rays cleanly", async () => {
+  const THREE = await import("three");
+  const { createRadialState, PROFILE_COLORS } = await import("../src/radial-overlay.js");
+  const { computeRadialProfile } = await import("../src/radial-profile.js");
+  const coreMeta = { nr: 3, ntheta: 5, nphi: 8, r_inner: 0.5, r_outer: 1.53, fields: { Br: "Br.f32" } };
+  const mantleMeta = { nr: 3, ntheta: 5, nphi: 8, r_inner: 1.2, r_outer: 2.2, fields: { T: "T.f32" } };
+  const coreCoords = {
+    r: [0.5, 1.0, 1.53],
+    theta: [0, Math.PI / 4, Math.PI / 2, 3 * Math.PI / 4, Math.PI],
+    phi: Array.from({ length: 8 }, (_, j) => (2 * Math.PI * j) / 8),
+  };
+  const mantleCoords = {
+    r: [1.2, 1.7, 2.2],
+    theta: coreCoords.theta,
+    phi: coreCoords.phi,
+  };
+  const datasetGroup = new THREE.Group();
+  const ctx = viewer();
+  Object.assign(ctx, {
+    THREE,
+    metadata: coreMeta,
+    coords: coreCoords,
+    datasetGroup,
+    radialState: createRadialState(),
+    radialRaysGroup: null,
+    PROFILE_COLORS,
+    secondaryDataset: { metadata: mantleMeta, coords: mantleCoords, basePath: "/mantle" },
+    requestRender: () => {},
+  });
+  // Core native 1.53 = 3480 km; mantle native 1.2 = 3480 km (so native 2.2 = 6380 km).
+  // secondaryScale = (3480/1.2) / (3480/1.53) = 1.53 / 1.2 = 1.275.
+  ctx.params.primaryNativeRadius = 1.53;
+  ctx.params.primaryPhysicalRadius = 3480;
+  ctx.params.secondaryNativeRadius = 1.2;
+  ctx.params.secondaryPhysicalRadius = 3480;
+  for (const name of ["datasetLengthScale", "disposeRadialGuideRays", "projectRayToSphericalAngles", "updateRadialGuideRays"]) {
+    vm.runInContext(definition(name), ctx);
+  }
+
+  const ones = new Float32Array(3 * 5 * 8).fill(1);
+  const mantlePoint = computeRadialProfile({ field: ones, metadata: mantleMeta, coords: mantleCoords, mode: "point", thetaDeg: 90, phiDeg: 0 });
+  const mantleRing = computeRadialProfile({ field: ones, metadata: mantleMeta, coords: mantleCoords, mode: "phi-mean", thetaDeg: 90 });
+
+  ctx.radialState.show = true;
+  ctx.updateRadialGuideRays([
+    { slotIndex: 0, color: "#2563eb", source: "secondary", meta: mantleMeta, primaryMeta: coreMeta, result: mantlePoint },
+    { slotIndex: 1, color: "#dc2626", source: "secondary", meta: mantleMeta, primaryMeta: coreMeta, result: mantleRing },
+  ], true);
+
+  datasetGroup.updateMatrixWorld(true);
+  const raysGroup = datasetGroup.children[0];
+  assert.equal(raysGroup.userData.isRadialProfileRaysGroup, true);
+
+  const kmPerDatasetUnit = 3480 / 1.53;
+  const line = raysGroup.children[0].children.find(o => o.isLine);
+  const posAttr = line.geometry.getAttribute("position");
+  const p0 = new THREE.Vector3(posAttr.getX(0), posAttr.getY(0), posAttr.getZ(0)).applyMatrix4(line.matrixWorld);
+  const p1 = new THREE.Vector3(posAttr.getX(1), posAttr.getY(1), posAttr.getZ(1)).applyMatrix4(line.matrixWorld);
+  assert.ok(Math.abs(p0.length() * kmPerDatasetUnit - 3480) < 1e-3, `mantle ray inner endpoint = ${p0.length() * kmPerDatasetUnit} km, expected 3480`);
+  assert.ok(Math.abs(p1.length() * kmPerDatasetUnit - 6380) < 1e-3, `mantle ray outer endpoint = ${p1.length() * kmPerDatasetUnit} km, expected 6380`);
+
+  // phi-mean rings also land at 3480 km and 6380 km
+  const rings = raysGroup.children[1].children.filter(o => o.isLineLoop);
+  assert.equal(rings.length, 2);
+  const ringKm = rings.map(ring => {
+    const a = ring.geometry.getAttribute("position");
+    return new THREE.Vector3(a.getX(0), a.getY(0), a.getZ(0)).applyMatrix4(ring.matrixWorld).length() * kmPerDatasetUnit;
+  }).sort((a, b) => a - b);
+  assert.ok(Math.abs(ringKm[0] - 3480) < 1e-3, `inner ring = ${ringKm[0]} km`);
+  assert.ok(Math.abs(ringKm[1] - 6380) < 1e-3, `outer ring = ${ringKm[1]} km`);
+
+  // Outer tip + hit sphere carry radialDragHandle without probeInfo
+  const handles = [];
+  let hasProbeInfo = false;
+  raysGroup.traverse(o => {
+    if (o.userData?.radialDragHandle) handles.push(o.userData.radialDragHandle);
+    if (o.userData?.probeInfo) hasProbeInfo = true;
+  });
+  assert.equal(handles.length, 2, "outerTip and invisible hit sphere both carry radialDragHandle");
+  assert.equal(handles[0].slotNumber, 1);
+  assert.ok(Math.abs(handles[0].rNative * handles[0].placementScale * kmPerDatasetUnit - 6380) < 1e-3);
+  assert.equal(hasProbeInfo, false);
+
+  // projectRayToSphericalAngles: front hemisphere, far hemisphere, poles, and limb projection
+  const front = ctx.projectRayToSphericalAngles({ x: 3, y: 0, z: 0 }, { x: -1, y: 0, z: 0 }, 1.0, 42, false);
+  assert.deepEqual({ ...front }, { thetaDeg: 90, phiDeg: 0 });
+  const far = ctx.projectRayToSphericalAngles({ x: 3, y: 0, z: 0 }, { x: -1, y: 0, z: 0 }, 1.0, 42, true);
+  assert.deepEqual({ ...far }, { thetaDeg: 90, phiDeg: 180 });
+  const north = ctx.projectRayToSphericalAngles({ x: 0, y: 0, z: 3 }, { x: 0, y: 0, z: -1 }, 1.0, 77, false);
+  assert.deepEqual({ ...north }, { thetaDeg: 0, phiDeg: 77 });
+  const limb = ctx.projectRayToSphericalAngles({ x: 3, y: 2, z: 0 }, { x: -1, y: 0, z: 0 }, 1.0, 0, false);
+  assert.deepEqual({ ...limb }, { thetaDeg: 90, phiDeg: 90 });
+});
+
+test("comparison view codes transfer Mollweide, spectrum, and radial profiles cleanly, enforce preflight/failed-phi guards, and link radial profiles independently of fields", async () => {
+  const { createSpectrumState } = await import("../src/spectrum-overlay.js");
+  const { createRadialState } = await import("../src/radial-overlay.js");
+  const { portableView, mergeNamedView, validateView } = await import("../src/view-workspace.js");
+  const metaFull = {
+    nr: 4, ntheta: 5, nphi: 8, r_inner: 0.35, r_outer: 1.0,
+    fields: { Br: "Br.f32", Bt: "Bt.f32", Bp: "Bp.f32", ur: "ur.f32", ut: "ut.f32", up: "up.f32", T: "T.f32", C: "C.f32" },
+    surface_fields: { Br_CMB_lmax13: { file: "Br_cmb.f32", surface: "CMB" } },
+  };
+  const coords = {
+    r: [0.35, 0.55, 0.78, 1.0],
+    theta: [0, Math.PI / 4, Math.PI / 2, 3 * Math.PI / 4, Math.PI],
+    phi: Array.from({ length: 8 }, (_, j) => (2 * Math.PI * j) / 8),
+  };
+
+  function makePane(meta) {
+    let specVisible = false, radVisible = false, specRebuilds = 0, radRebuilds = 0, mollRebuilds = 0, raysDisposed = 0, guiSynced = 0;
+    const c = viewer();
+    Object.assign(c.params, {
+      showCMB: false, showICB: false, showRadialSurface: false, showEquator: false, showEquator2: false,
+      showMeridian: false, showMeridian2: false, showIsosurfaces: false, showEarthSurface: false, showMollweide: false,
+    });
+    Object.assign(c, {
+      metadata: meta,
+      coords,
+      spectrumState: createSpectrumState(),
+      radialState: createRadialState(),
+      createSpectrumState,
+      createRadialState,
+      spectrumOverlay: { setVisible(v) { specVisible = Boolean(v); } },
+      radialOverlay: { setVisible(v) { radVisible = Boolean(v); } },
+      syncRadialGuiControllers: () => { guiSynced++; },
+      endRadialTipDrag: () => {},
+      disposeRadialGuideRays: () => { raysDisposed++; },
+      rebuildSpectrum: () => { specRebuilds++; specVisible = true; },
+      rebuildRadialProfiles: () => { radRebuilds++; radVisible = true; },
+      rebuildMollweide: async () => { mollRebuilds++; },
+      rebuildCMB: async () => {}, rebuildICB: async () => {}, rebuildRadialSurface: async () => {},
+      rebuildEquator: async () => {}, rebuildEquator2: async () => {},
+      rebuildMeridian: async () => {}, rebuildMeridian2: async () => {},
+      updateEarthSurface: async () => {}, rebuildGapFillers: async () => {}, rebuildIsosurfaces: async () => {},
+      updateVisibility: () => {}, setStatusSummary: () => {},
+      applyDefaultFields: () => {}, syncCameraParamsFromCamera: () => {},
+      syncLinkedMeridianSide: () => {}, refreshPhiAverageSelections: () => {},
+      getEarthFieldNames: () => ["Br_Earth_lmax13"], getAvailableFieldLineModes: () => ["both"],
+      SURFACE_TEXTURES: { earth: {} }, PANEL_POSITIONS: new Set(["top-left", "bottom-left"]),
+      TIME_BOX_POSITIONS: ["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right", "custom"],
+    });
+    for (const name of [
+      "parseVectorEnergyField", "getSpectrumFieldOptions", "getRadialFieldOptions",
+      "getCmbFieldOptions", "getMollweideFieldOptions", "validFieldForState",
+      "applySnapshotParam", "applySnapshotSpectrum", "applySnapshotRadial",
+      "captureLinkedRadialState", "applyLinkedRadialState",
+      "applyDefaultDatasetView", "collectViewState", "encodeViewState", "decodeViewState",
+      "applyViewStateParams", "assertVisibleFrameFields", "rebuildAllMeshes",
+    ]) {
+      vm.runInContext(definition(name), c);
+    }
+    vm.runInContext(`const LINKED_RADIAL_KEYS = ["show","showRays","sphericalEstimator","rMinRo","rMaxRo","orientation","scale","normalize","autoX","xMin","xMax","autoY","yMin","yMax","p1Enabled","p1Mode","p1Theta","p1Phi","p2Enabled","p2Mode","p2Theta","p2Phi","p3Enabled","p3Mode","p3Theta","p3Phi"];`, c);
+    return {
+      ctx: c,
+      state: () => ({ specVisible, radVisible, specRebuilds, radRebuilds, mollRebuilds, raysDisposed, guiSynced }),
+    };
+  }
+
+  // Pane A configures Mollweide, Spectrum, and Radial Profile -> View code A -> B
+  const paneA = makePane(metaFull);
+  const paneB = makePane(metaFull);
+  Object.assign(paneA.ctx.params, {
+    showMollweide: true, mollweideField: "Br_CMB_lmax13", mollweideRadius: 0.72,
+    mollweideLongitude: 45, mollweideScale: "manual", mollweideMin: -2.5, mollweideMax: 2.5,
+    mollweideColormap: "viridis", mollweideGraticule: false, mollweidePosition: "custom",
+    mollweideX: 0.25, mollweideY: 0.7, mollweideWidth: 0.44,
+  });
+  Object.assign(paneA.ctx.spectrumState, {
+    show: true, field: "VEC:ME", compareField: "T", scope: "volume",
+    rMinRo: 0.35, rMaxRo: 0.95, plotMode: "both", normalization: "fraction", scale: "semilog-y", maxDegree: 12,
+  });
+  Object.assign(paneA.ctx.radialState, {
+    show: true, showRays: true, syncField: false, sphericalEstimator: "sampled",
+    rMinRo: 0.4, rMaxRo: 0.9, orientation: "r-y", scale: "log-abs", normalize: "max-abs",
+    autoX: false, xMin: 0.01, xMax: 1.0, autoY: false, yMin: 0.4, yMax: 0.9,
+    p1Enabled: true, p1Field: "VEC:ME", p1Mode: "point", p1Theta: 37.5, p1Phi: 142.3,
+    p2Enabled: true, p2Field: "T", p2Mode: "phi-mean", p2Theta: 120,
+    p3Enabled: false, p3Field: "C",
+  });
+
+  const codeAtoB = paneA.ctx.encodeViewState(portableView(paneA.ctx.collectViewState(false), true));
+  const decodedA = validateView(paneB.ctx.decodeViewState(codeAtoB));
+  const mergedB = mergeNamedView(paneB.ctx.collectViewState(false), decodedA, true);
+  // Preflight passes on compatible Pane B
+  paneB.ctx.assertVisibleFrameFields(1, { spectrum: mergedB.spectrum, radial: mergedB.radial });
+  const skipped = paneB.ctx.applyViewStateParams(mergedB);
+  assert.deepEqual(Array.from(skipped), []);
+  await paneB.ctx.rebuildAllMeshes();
+
+  assert.equal(paneB.ctx.params.showMollweide, true);
+  assert.equal(paneB.ctx.params.mollweideField, "Br_CMB_lmax13");
+  assert.equal(paneB.ctx.params.mollweideLongitude, 45);
+  assert.equal(paneB.ctx.params.mollweidePosition, "custom");
+  assert.equal(paneB.ctx.spectrumState.show, true);
+  assert.equal(paneB.ctx.spectrumState.field, "VEC:ME");
+  assert.equal(paneB.ctx.spectrumState.compareField, "T");
+  assert.equal(paneB.ctx.spectrumState.plotMode, "both");
+  assert.equal(paneB.ctx.radialState.show, true);
+  assert.equal(paneB.ctx.radialState.p1Field, "VEC:ME");
+  assert.equal(paneB.ctx.radialState.p2Field, "T");
+  assert.equal(paneB.ctx.radialState.p1Theta, 37.5);
+  assert.equal(paneB.ctx.radialState.p1Phi, 142.3);
+  assert.equal(paneB.ctx.radialState.autoX, false);
+  assert.equal(paneB.ctx.radialState.xMin, 0.01);
+  assert.equal(paneB.state().mollRebuilds, 1);
+  assert.equal(paneB.state().specRebuilds, 1);
+  assert.equal(paneB.state().radRebuilds, 1);
+
+  // Reverse transfer (B turns all 3 OFF -> View code B -> A hides Mollweide, Spectrum, and Radial + disposes rays)
+  paneB.ctx.params.showMollweide = false;
+  paneB.ctx.spectrumState.show = false;
+  paneB.ctx.radialState.show = false;
+  const codeBtoA = paneB.ctx.encodeViewState(portableView(paneB.ctx.collectViewState(false), true));
+  const mergedA = mergeNamedView(paneA.ctx.collectViewState(false), validateView(paneA.ctx.decodeViewState(codeBtoA)), true);
+  paneA.ctx.applyViewStateParams(mergedA);
+  await paneA.ctx.rebuildAllMeshes();
+  assert.equal(paneA.ctx.params.showMollweide, false);
+  assert.equal(paneA.ctx.spectrumState.show, false);
+  assert.equal(paneA.ctx.radialState.show, false);
+  assert.equal(paneA.state().mollRebuilds, 1, "rebuildAllMeshes always calls rebuildMollweide to clear when hidden");
+  assert.equal(paneA.state().specVisible, false);
+  assert.equal(paneA.state().radVisible, false);
+  assert.equal(paneA.state().raysDisposed, 1);
+
+  // Preflight rejects transfer when destination is missing visible spectrum or radial field
+  const paneLimited = makePane({ nr: 4, ntheta: 5, nphi: 8, r_inner: 0.35, r_outer: 1.0, fields: { Br: "Br.f32" } });
+  assert.throws(
+    () => paneLimited.ctx.assertVisibleFrameFields(1, { spectrum: decodedA.spectrum, radial: decodedA.radial }),
+    /Spectrum: VEC:ME.*Spectrum compare: T.*Radial profile 1: VEC:ME.*Radial profile 2: T/,
+  );
+
+  // Failed PHI:1 slot in view code never substitutes previous PHI:1 source onto spectrum or radial slots
+  paneLimited.ctx.params.phiAvgCount = 1;
+  paneLimited.ctx.params.phiAvg1Field = "Br";
+  paneLimited.ctx.spectrumState.field = "Br";
+  paneLimited.ctx.radialState.p1Field = "Br";
+  const failedSkipped = paneLimited.ctx.applyViewStateParams({
+    version: 2,
+    params: { phiAvgCount: 1, phiAvg1Field: "T", phiAvg1Mode: "mean" },
+    spectrum: { show: true, field: "PHI:1" },
+    radial: { show: true, p1Enabled: true, p1Field: "PHI:1" },
+  });
+  assert.ok(failedSkipped.includes("PHI:1"));
+  assert.equal(paneLimited.ctx.spectrumState.field, "Br", "spectrum must not adopt stale PHI:1");
+  assert.equal(paneLimited.ctx.radialState.p1Field, "Br", "radial profile must not adopt stale PHI:1");
+
+  // Linked radial profile sync moves (theta, phi), mode, range, and axes while preserving each pane's fields
+  paneA.ctx.radialState.show = true;
+  paneA.ctx.radialState.p1Field = "Br";
+  paneA.ctx.radialState.p1Theta = 52.4;
+  paneA.ctx.radialState.p1Phi = 211.7;
+  paneA.ctx.radialState.autoY = false;
+  paneA.ctx.radialState.yMin = -3;
+  paneA.ctx.radialState.yMax = 3;
+  paneB.ctx.radialState.p1Field = "T";
+  const linkedPayload = paneA.ctx.captureLinkedRadialState();
+  assert.equal(Object.hasOwn(linkedPayload, "p1Field"), false, "linked radial payload must not carry field names");
+  paneB.ctx.applyLinkedRadialState(linkedPayload);
+  assert.equal(paneB.ctx.radialState.show, true);
+  assert.equal(paneB.ctx.radialState.p1Theta, 52.4);
+  assert.equal(paneB.ctx.radialState.p1Phi, 211.7);
+  assert.equal(paneB.ctx.radialState.autoY, false);
+  assert.equal(paneB.ctx.radialState.yMin, -3);
+  assert.equal(paneB.ctx.radialState.yMax, 3);
+  assert.equal(paneB.ctx.radialState.p1Field, "T", "linked radial sync must preserve destination field");
+  assert.equal(paneB.state().guiSynced, 1);
+});

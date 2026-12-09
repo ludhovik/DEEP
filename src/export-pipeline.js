@@ -292,6 +292,7 @@ export function buildShareableComparisonUrl(baseHref, {
   linkCameras = true,
   linkFrames = false,
   linkColours = false,
+  linkRadial = false,
 } = {}) {
   const url = new URL("compare.html", baseHref);
   url.search = "";
@@ -304,5 +305,6 @@ export function buildShareableComparisonUrl(baseHref, {
   if (linkCameras === false) url.searchParams.set("link", "0");
   if (linkFrames) url.searchParams.set("frames", "1");
   if (linkColours) url.searchParams.set("colours", "1");
+  if (linkRadial) url.searchParams.set("radial", "1");
   return url.toString();
 }

@@ -7,16 +7,49 @@
 //   - "spherical-mean" : quadrature-weighted spherical surface mean <f>(r) or (1/2)<|v|^2>(r)
 //   - "spherical-rms"  : quadrature-weighted spherical surface RMS sqrt(<f^2>)(r) or sqrt(<|v|^2>)(r)
 import { longitudeWeights, volumeDisplayValue } from "./longitude-average.js";
-import { detectLatitudeQuadrature, radialVolumeWeights } from "./spherical-spectrum.js";
+import { createAzimuthalPlan, detectLatitudeQuadrature, radialVolumeWeights } from "./spherical-spectrum.js";
 import { regularPoleField } from "./slice-sampling.js";
 
 const TAU = 2 * Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
+const POLE_NODE_TOL = 1e-6;
 
 export const RADIAL_PROFILE_MODES = ["point", "phi-mean", "spherical-mean", "spherical-rms"];
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
+}
+
+function resolvePolarBracket(thetaAxis, thetaRad) {
+  const ntheta = thetaAxis.length;
+  const [it0, it1, wt] = bracketAxis(thetaAxis, thetaRad);
+  const northNode = Math.abs(thetaAxis[0]) <= POLE_NODE_TOL;
+  const southNode = Math.abs(Math.PI - thetaAxis[ntheta - 1]) <= POLE_NODE_TOL;
+  const atNorthPole = thetaRad <= 1e-12;
+  const atSouthPole = Math.PI - thetaRad <= 1e-12;
+  // Determine hemisphere from the requested colatitude so float32-rounded pi
+  // (3.1415927410125732 > Math.PI) at the last node never flips 180 deg to the north pole.
+  const south = thetaRad >= 0.5 * Math.PI;
+  const outsidePole = south
+    ? (thetaRad >= thetaAxis[ntheta - 1] || atSouthPole)
+    : (thetaRad <= thetaAxis[0] || atNorthPole);
+  const exactPoleNode = (atNorthPole && northNode) || (atSouthPole && southNode);
+  const poleFirst = south ? ntheta - 1 : 0;
+  const poleSecond = ntheta < 2 ? poleFirst : (south ? ntheta - 2 : 1);
+  const poleMu0 = Math.cos(thetaAxis[poleFirst]);
+  const poleMu1 = Math.cos(thetaAxis[poleSecond]);
+  const poleTarget = south ? -1 : 1;
+  const poleMuGap = poleMu1 - poleMu0;
+  const poleGap = Math.max(0, south ? Math.PI - thetaAxis[ntheta - 1] : thetaAxis[0]);
+  const poleDist = Math.max(0, south ? Math.PI - thetaRad : thetaRad);
+  const poleBlendT = (exactPoleNode || poleGap <= POLE_NODE_TOL) ? 0 : clamp(poleDist / poleGap, 0, 1);
+  return {
+    it0, it1, wt,
+    south, outsidePole, exactPoleNode,
+    poleFirst, poleSecond,
+    poleMu0, poleMu1, poleTarget, poleMuGap,
+    poleGap, poleBlendT,
+  };
 }
 
 function bracketAxis(axis, value) {
@@ -204,6 +237,7 @@ export function computeRadialProfile({
   phiDeg = 0,
   rawFieldName = "",
   regularPole = null,
+  estimator = "auto",
   rMin = -Infinity,
   rMax = Infinity,
   indexStart = null,
@@ -226,43 +260,67 @@ export function computeRadialProfile({
   const phiW = longitudeWeights(phiAxis, nphi);
 
   let quadrature = null;
+  let phiUniform = null;
+  let resolvedEstimator = mode === "point" ? "point-interpolation" : "phi-quadrature";
+  let sampledValues = null;
 
   if (mode === "spherical-mean" || mode === "spherical-rms") {
     const quad = detectLatitudeQuadrature(thetaAxis, ntheta);
     quadrature = quad.kind;
     const isRms = mode === "spherical-rms";
+    const azPlan = createAzimuthalPlan(coords?.phi ? phiAxis : null, nphi);
+    phiUniform = azPlan.uniform;
+    const gridMmax = Math.floor(nphi / 2);
+    const fitMmax = Number.isInteger(azPlan.fitMmax) ? Math.min(gridMmax, Math.max(0, azPlan.fitMmax)) : gridMmax;
+    const ordersTruncated = fitMmax < gridMmax;
+    const useHarmonicFit = !azPlan.uniform && estimator !== "sampled" && !ordersTruncated;
+    resolvedEstimator = azPlan.uniform ? "uniform-grid" : (useHarmonicFit ? "harmonic-fit" : "sampled-estimate");
+
+    const rowBuf = useHarmonicFit ? new Float64Array(nphi) : null;
+    const pmCount = useHarmonicFit ? (isRms ? fitMmax + 1 : 1) : 0;
+    const fftRe = useHarmonicFit ? new Float64Array(pmCount) : null;
+    const fftIm = useHarmonicFit ? new Float64Array(pmCount) : null;
+    sampledValues = useHarmonicFit ? new Float64Array(shellIndices.length) : null;
+
     for (let s = 0; s < shellIndices.length; s++) {
       const shellBase = shellIndices[s] * stride;
-      let acc = 0;
+      let accSampled = 0;
+      let accFitted = 0;
       for (let it = 0; it < ntheta; it++) {
         const wLatHalf = 0.5 * quad.weights[it];
         const rowOff = shellBase + it * nphi;
         let rowSum = 0;
         for (let ip = 0; ip < nphi; ip++) {
           const v = readFinite(field, rowOff + ip);
+          if (useHarmonicFit) rowBuf[ip] = v;
           rowSum += phiW[ip] * (isRms ? v * v : v);
         }
-        acc += wLatHalf * rowSum;
+        accSampled += wLatHalf * rowSum;
+        if (useHarmonicFit) {
+          azPlan.transform(rowBuf, fftRe, fftIm, pmCount);
+          if (isRms) {
+            let rowSq = 0;
+            for (let m = 0; m < pmCount; m++) {
+              const mu = m === 0 ? 1 : (nphi % 2 === 0 && m === gridMmax ? 0.5 : 2);
+              rowSq += mu * (fftRe[m] * fftRe[m] + fftIm[m] * fftIm[m]);
+            }
+            accFitted += wLatHalf * rowSq;
+          } else {
+            accFitted += wLatHalf * fftRe[0];
+          }
+        }
       }
-      values[s] = isRms ? Math.sqrt(Math.max(0, acc)) : acc;
+      const sVal = isRms ? Math.sqrt(Math.max(0, accSampled)) : accSampled;
+      if (useHarmonicFit) {
+        sampledValues[s] = sVal;
+        values[s] = isRms ? Math.sqrt(Math.max(0, accFitted)) : accFitted;
+      } else {
+        values[s] = sVal;
+      }
     }
   } else {
-    const [it0, it1, wt] = bracketAxis(thetaAxis, angles.thetaRad);
+    const polar = resolvePolarBracket(thetaAxis, angles.thetaRad);
     const [ip0, ip1, wp] = bracketPeriodicPhi(phiAxis, angles.phiRad);
-    const south = angles.thetaRad >= thetaAxis[ntheta - 1];
-    const outsidePole = angles.thetaRad <= thetaAxis[0] || south;
-    const exactPoleNode = (angles.thetaRad < 1e-14 && thetaAxis[0] < 1e-14)
-      || (Math.PI - angles.thetaRad < 1e-14 && Math.PI - thetaAxis[ntheta - 1] < 1e-14);
-    const poleFirst = south ? ntheta - 1 : 0;
-    const poleSecond = ntheta < 2 ? poleFirst : south ? ntheta - 2 : 1;
-    const poleMu0 = Math.cos(thetaAxis[poleFirst]);
-    const poleMu1 = Math.cos(thetaAxis[poleSecond]);
-    const poleTarget = south ? -1 : 1;
-    const poleMuGap = poleMu1 - poleMu0;
-    const poleBoundary = south ? thetaAxis[ntheta - 1] : thetaAxis[0];
-    const poleDist = south ? Math.PI - angles.thetaRad : angles.thetaRad;
-    const poleGap = south ? Math.PI - poleBoundary : poleBoundary;
-    const poleBlendT = poleGap < 1e-14 ? 0 : clamp(poleDist / poleGap, 0, 1);
 
     const ringMean = (shellBase, it) => {
       const rowOff = shellBase + it * nphi;
@@ -272,25 +330,37 @@ export function computeRadialProfile({
     };
 
     const poleValue = (shellBase) => {
-      const a = ringMean(shellBase, poleFirst);
-      if (Math.abs(poleTarget - poleMu0) < 1e-14 || Math.abs(poleMuGap) < 1e-14) return a;
-      const b = ringMean(shellBase, poleSecond);
-      return a + ((b - a) * (poleTarget - poleMu0)) / poleMuGap;
+      const a = ringMean(shellBase, polar.poleFirst);
+      if (
+        polar.exactPoleNode
+        || polar.poleGap <= POLE_NODE_TOL
+        || Math.abs(polar.poleTarget - polar.poleMu0) < 1e-14
+        || Math.abs(polar.poleMuGap) < 1e-14
+      ) {
+        return a;
+      }
+      const b = ringMean(shellBase, polar.poleSecond);
+      return a + ((b - a) * (polar.poleTarget - polar.poleMu0)) / polar.poleMuGap;
     };
 
     if (mode === "phi-mean") {
       for (let s = 0; s < shellIndices.length; s++) {
         const shellBase = shellIndices[s] * stride;
-        if (isRegularPole && (outsidePole || exactPoleNode)) {
+        if (isRegularPole && (polar.outsidePole || polar.exactPoleNode)) {
           const pVal = poleValue(shellBase);
-          const ringVal = ringMean(shellBase, poleFirst);
-          values[s] = exactPoleNode ? pVal : (1 - poleBlendT) * pVal + poleBlendT * ringVal;
-        } else if (it0 === it1 || wt === 0) {
-          values[s] = ringMean(shellBase, it0);
-        } else if (wt === 1) {
-          values[s] = ringMean(shellBase, it1);
+          if (polar.exactPoleNode || polar.poleBlendT === 0) {
+            values[s] = pVal;
+          } else {
+            values[s] = (1 - polar.poleBlendT) * pVal + polar.poleBlendT * ringMean(shellBase, polar.poleFirst);
+          }
+        } else if (polar.exactPoleNode) {
+          values[s] = ringMean(shellBase, polar.poleFirst);
+        } else if (polar.it0 === polar.it1 || polar.wt === 0) {
+          values[s] = ringMean(shellBase, polar.it0);
+        } else if (polar.wt === 1) {
+          values[s] = ringMean(shellBase, polar.it1);
         } else {
-          values[s] = (1 - wt) * ringMean(shellBase, it0) + wt * ringMean(shellBase, it1);
+          values[s] = (1 - polar.wt) * ringMean(shellBase, polar.it0) + polar.wt * ringMean(shellBase, polar.it1);
         }
       }
     } else {
@@ -304,16 +374,21 @@ export function computeRadialProfile({
       };
       for (let s = 0; s < shellIndices.length; s++) {
         const shellBase = shellIndices[s] * stride;
-        if (isRegularPole && (outsidePole || exactPoleNode)) {
+        if (isRegularPole && (polar.outsidePole || polar.exactPoleNode)) {
           const pVal = poleValue(shellBase);
-          const ringVal = interpPhi(shellBase, poleFirst);
-          values[s] = exactPoleNode ? pVal : (1 - poleBlendT) * pVal + poleBlendT * ringVal;
-        } else if (it0 === it1 || wt === 0) {
-          values[s] = interpPhi(shellBase, it0);
-        } else if (wt === 1) {
-          values[s] = interpPhi(shellBase, it1);
+          if (polar.exactPoleNode || polar.poleBlendT === 0) {
+            values[s] = pVal;
+          } else {
+            values[s] = (1 - polar.poleBlendT) * pVal + polar.poleBlendT * interpPhi(shellBase, polar.poleFirst);
+          }
+        } else if (polar.exactPoleNode) {
+          values[s] = interpPhi(shellBase, polar.poleFirst);
+        } else if (polar.it0 === polar.it1 || polar.wt === 0) {
+          values[s] = interpPhi(shellBase, polar.it0);
+        } else if (polar.wt === 1) {
+          values[s] = interpPhi(shellBase, polar.it1);
         } else {
-          values[s] = (1 - wt) * interpPhi(shellBase, it0) + wt * interpPhi(shellBase, it1);
+          values[s] = (1 - polar.wt) * interpPhi(shellBase, polar.it0) + polar.wt * interpPhi(shellBase, polar.it1);
         }
       }
     }
@@ -325,6 +400,8 @@ export function computeRadialProfile({
     vector: false,
     energyKind: null,
     mode,
+    estimator: resolvedEstimator,
+    phiUniform,
     thetaDeg: angles.thetaDeg,
     phiDeg: angles.phiDeg,
     quadrature,
@@ -332,6 +409,7 @@ export function computeRadialProfile({
     rOuter,
     radii,
     values,
+    ...(sampledValues ? { sampledValues } : {}),
     ...stats,
   };
 }
@@ -348,6 +426,7 @@ export function computeVectorRadialProfile({
   thetaDeg = 90,
   phiDeg = 0,
   energyKind = "vector",
+  estimator = "auto",
   rMin = -Infinity,
   rMax = Infinity,
   indexStart = null,
@@ -372,14 +451,38 @@ export function computeVectorRadialProfile({
   const phiW = longitudeWeights(phiAxis, nphi);
 
   let quadrature = null;
+  let phiUniform = null;
+  let resolvedEstimator = mode === "point" ? "point-interpolation" : "phi-quadrature";
+  let sampledValues = null;
 
   if (mode === "spherical-mean" || mode === "spherical-rms") {
     const quad = detectLatitudeQuadrature(thetaAxis, ntheta);
     quadrature = quad.kind;
     const isRms = mode === "spherical-rms";
+    const azPlan = createAzimuthalPlan(coords?.phi ? phiAxis : null, nphi);
+    phiUniform = azPlan.uniform;
+    const gridMmax = Math.floor(nphi / 2);
+    const fitMmax = Number.isInteger(azPlan.fitMmax) ? Math.min(gridMmax, Math.max(0, azPlan.fitMmax)) : gridMmax;
+    const ordersTruncated = fitMmax < gridMmax;
+    const useHarmonicFit = !azPlan.uniform && estimator !== "sampled" && !ordersTruncated;
+    resolvedEstimator = azPlan.uniform ? "uniform-grid" : (useHarmonicFit ? "harmonic-fit" : "sampled-estimate");
+
+    const pmCount = useHarmonicFit ? fitMmax + 1 : 0;
+    const rowR = useHarmonicFit ? new Float64Array(nphi) : null;
+    const rowT = useHarmonicFit ? new Float64Array(nphi) : null;
+    const rowP = useHarmonicFit ? new Float64Array(nphi) : null;
+    const fftRRe = useHarmonicFit ? new Float64Array(pmCount) : null;
+    const fftRIm = useHarmonicFit ? new Float64Array(pmCount) : null;
+    const fftTRe = useHarmonicFit ? new Float64Array(pmCount) : null;
+    const fftTIm = useHarmonicFit ? new Float64Array(pmCount) : null;
+    const fftPRe = useHarmonicFit ? new Float64Array(pmCount) : null;
+    const fftPIm = useHarmonicFit ? new Float64Array(pmCount) : null;
+    sampledValues = useHarmonicFit ? new Float64Array(shellIndices.length) : null;
+
     for (let s = 0; s < shellIndices.length; s++) {
       const shellBase = shellIndices[s] * stride;
-      let acc = 0;
+      let accSampled = 0;
+      let accFitted = 0;
       for (let it = 0; it < ntheta; it++) {
         const wLatHalf = 0.5 * quad.weights[it];
         const rowOff = shellBase + it * nphi;
@@ -389,29 +492,41 @@ export function computeVectorRadialProfile({
           const rVal = readFinite(vr, idx);
           const tVal = readFinite(vt, idx);
           const pVal = readFinite(vp, idx);
+          if (useHarmonicFit) {
+            rowR[ip] = rVal;
+            rowT[ip] = tVal;
+            rowP[ip] = pVal;
+          }
           rowSum += phiW[ip] * (rVal * rVal + tVal * tVal + pVal * pVal);
         }
-        acc += wLatHalf * rowSum;
+        accSampled += wLatHalf * rowSum;
+        if (useHarmonicFit) {
+          azPlan.transform(rowR, fftRRe, fftRIm, pmCount);
+          azPlan.transform(rowT, fftTRe, fftTIm, pmCount);
+          azPlan.transform(rowP, fftPRe, fftPIm, pmCount);
+          let rowFitNorm2 = 0;
+          for (let m = 0; m < pmCount; m++) {
+            const mu = m === 0 ? 1 : (nphi % 2 === 0 && m === gridMmax ? 0.5 : 2);
+            rowFitNorm2 += mu * (
+              fftRRe[m] * fftRRe[m] + fftRIm[m] * fftRIm[m]
+              + fftTRe[m] * fftTRe[m] + fftTIm[m] * fftTIm[m]
+              + fftPRe[m] * fftPRe[m] + fftPIm[m] * fftPIm[m]
+            );
+          }
+          accFitted += wLatHalf * rowFitNorm2;
+        }
       }
-      values[s] = isRms ? Math.sqrt(Math.max(0, acc)) : 0.5 * acc;
+      const sVal = isRms ? Math.sqrt(Math.max(0, accSampled)) : 0.5 * accSampled;
+      if (useHarmonicFit) {
+        sampledValues[s] = sVal;
+        values[s] = isRms ? Math.sqrt(Math.max(0, accFitted)) : 0.5 * accFitted;
+      } else {
+        values[s] = sVal;
+      }
     }
   } else {
-    const [it0, it1, wt] = bracketAxis(thetaAxis, angles.thetaRad);
+    const polar = resolvePolarBracket(thetaAxis, angles.thetaRad);
     const [ip0, ip1, wp] = bracketPeriodicPhi(phiAxis, angles.phiRad);
-    const south = angles.thetaRad >= thetaAxis[ntheta - 1];
-    const outsidePole = angles.thetaRad <= thetaAxis[0] || south;
-    const exactPoleNode = (angles.thetaRad < 1e-14 && thetaAxis[0] < 1e-14)
-      || (Math.PI - angles.thetaRad < 1e-14 && Math.PI - thetaAxis[ntheta - 1] < 1e-14);
-    const poleFirst = south ? ntheta - 1 : 0;
-    const poleSecond = ntheta < 2 ? poleFirst : south ? ntheta - 2 : 1;
-    const poleMu0 = Math.cos(thetaAxis[poleFirst]);
-    const poleMu1 = Math.cos(thetaAxis[poleSecond]);
-    const poleTarget = south ? -1 : 1;
-    const poleMuGap = poleMu1 - poleMu0;
-    const poleBoundary = south ? thetaAxis[ntheta - 1] : thetaAxis[0];
-    const poleDist = south ? Math.PI - angles.thetaRad : angles.thetaRad;
-    const poleGap = south ? Math.PI - poleBoundary : poleBoundary;
-    const poleBlendT = poleGap < 1e-14 ? 0 : clamp(poleDist / poleGap, 0, 1);
 
     const cosPhi = Float64Array.from(phiAxis, Math.cos);
     const sinPhi = Float64Array.from(phiAxis, Math.sin);
@@ -439,10 +554,17 @@ export function computeVectorRadialProfile({
     };
 
     const poleCartVec = (shellBase) => {
-      const a = ringCartMean(shellBase, poleFirst);
-      if (Math.abs(poleTarget - poleMu0) < 1e-14 || Math.abs(poleMuGap) < 1e-14) return a;
-      const b = ringCartMean(shellBase, poleSecond);
-      const scale = (poleTarget - poleMu0) / poleMuGap;
+      const a = ringCartMean(shellBase, polar.poleFirst);
+      if (
+        polar.exactPoleNode
+        || polar.poleGap <= POLE_NODE_TOL
+        || Math.abs(polar.poleTarget - polar.poleMu0) < 1e-14
+        || Math.abs(polar.poleMuGap) < 1e-14
+      ) {
+        return a;
+      }
+      const b = ringCartMean(shellBase, polar.poleSecond);
+      const scale = (polar.poleTarget - polar.poleMu0) / polar.poleMuGap;
       return [
         a[0] + (b[0] - a[0]) * scale,
         a[1] + (b[1] - a[1]) * scale,
@@ -465,17 +587,20 @@ export function computeVectorRadialProfile({
       };
       for (let s = 0; s < shellIndices.length; s++) {
         const shellBase = shellIndices[s] * stride;
-        if (outsidePole || exactPoleNode) {
+        if (polar.outsidePole || polar.exactPoleNode) {
           const pv = poleCartVec(shellBase);
           const poleE = 0.5 * (pv[0] * pv[0] + pv[1] * pv[1] + pv[2] * pv[2]);
-          const ringE = ringEnergyMean(shellBase, poleFirst);
-          values[s] = exactPoleNode ? poleE : (1 - poleBlendT) * poleE + poleBlendT * ringE;
-        } else if (it0 === it1 || wt === 0) {
-          values[s] = ringEnergyMean(shellBase, it0);
-        } else if (wt === 1) {
-          values[s] = ringEnergyMean(shellBase, it1);
+          if (polar.exactPoleNode || polar.poleBlendT === 0) {
+            values[s] = poleE;
+          } else {
+            values[s] = (1 - polar.poleBlendT) * poleE + polar.poleBlendT * ringEnergyMean(shellBase, polar.poleFirst);
+          }
+        } else if (polar.it0 === polar.it1 || polar.wt === 0) {
+          values[s] = ringEnergyMean(shellBase, polar.it0);
+        } else if (polar.wt === 1) {
+          values[s] = ringEnergyMean(shellBase, polar.it1);
         } else {
-          values[s] = (1 - wt) * ringEnergyMean(shellBase, it0) + wt * ringEnergyMean(shellBase, it1);
+          values[s] = (1 - polar.wt) * ringEnergyMean(shellBase, polar.it0) + polar.wt * ringEnergyMean(shellBase, polar.it1);
         }
       }
     } else {
@@ -488,9 +613,9 @@ export function computeVectorRadialProfile({
         return (1 - wp) * v0 + wp * v1;
       };
       const interpComp = (comp, shellBase) => {
-        if (it0 === it1 || wt === 0) return interpCompPhi(comp, shellBase, it0);
-        if (wt === 1) return interpCompPhi(comp, shellBase, it1);
-        return (1 - wt) * interpCompPhi(comp, shellBase, it0) + wt * interpCompPhi(comp, shellBase, it1);
+        if (polar.it0 === polar.it1 || polar.wt === 0) return interpCompPhi(comp, shellBase, polar.it0);
+        if (polar.wt === 1) return interpCompPhi(comp, shellBase, polar.it1);
+        return (1 - polar.wt) * interpCompPhi(comp, shellBase, polar.it0) + polar.wt * interpCompPhi(comp, shellBase, polar.it1);
       };
       const ringCartAtPhi = (shellBase, it) => {
         const sinT = Math.sin(thetaAxis[it]);
@@ -508,15 +633,15 @@ export function computeVectorRadialProfile({
       };
       for (let s = 0; s < shellIndices.length; s++) {
         const shellBase = shellIndices[s] * stride;
-        if (outsidePole || exactPoleNode) {
+        if (polar.outsidePole || polar.exactPoleNode) {
           const pv = poleCartVec(shellBase);
-          if (exactPoleNode) {
+          if (polar.exactPoleNode || polar.poleBlendT === 0) {
             values[s] = 0.5 * (pv[0] * pv[0] + pv[1] * pv[1] + pv[2] * pv[2]);
           } else {
-            const rv = ringCartAtPhi(shellBase, poleFirst);
-            const vx = (1 - poleBlendT) * pv[0] + poleBlendT * rv[0];
-            const vy = (1 - poleBlendT) * pv[1] + poleBlendT * rv[1];
-            const vz = (1 - poleBlendT) * pv[2] + poleBlendT * rv[2];
+            const rv = ringCartAtPhi(shellBase, polar.poleFirst);
+            const vx = (1 - polar.poleBlendT) * pv[0] + polar.poleBlendT * rv[0];
+            const vy = (1 - polar.poleBlendT) * pv[1] + polar.poleBlendT * rv[1];
+            const vz = (1 - polar.poleBlendT) * pv[2] + polar.poleBlendT * rv[2];
             values[s] = 0.5 * (vx * vx + vy * vy + vz * vz);
           }
         } else {
@@ -535,6 +660,8 @@ export function computeVectorRadialProfile({
     vector: true,
     energyKind,
     mode,
+    estimator: resolvedEstimator,
+    phiUniform,
     thetaDeg: angles.thetaDeg,
     phiDeg: angles.phiDeg,
     quadrature,
@@ -542,6 +669,7 @@ export function computeVectorRadialProfile({
     rOuter,
     radii,
     values,
+    ...(sampledValues ? { sampledValues } : {}),
     ...stats,
   };
 }
@@ -572,8 +700,11 @@ export function radialProfilesToCsv(entries = []) {
     const clean = formatProfileDescriptor(e.result, e.label || `profile${i + 1}`)
       .replace(/[\r\n]+/g, " ")
       .replace(/,/g, ";");
+    const estTag = e.result.phiUniform === false && (e.result.mode === "spherical-mean" || e.result.mode === "spherical-rms") && e.result.estimator
+      ? ` (${e.result.estimator})`
+      : "";
     const u = e.displayUnit ? ` [${String(e.displayUnit).replace(/[\r\n]+/g, " ").replace(/,/g, ";")}]` : "";
-    return `${clean}${u}`;
+    return `${clean}${estTag}${u}`;
   });
 
   const ref = valid[0].result;

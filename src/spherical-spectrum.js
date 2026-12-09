@@ -808,7 +808,7 @@ function isFloat32RoundedRegularGrid(phiArr, step, phiMean, phiMid, maxDelta) {
   return false;
 }
 
-function createAzimuthalPlan(phi, nphi) {
+export function createAzimuthalPlan(phi, nphi) {
   const weights = longitudeWeights(phi, nphi);
   const maxM = Math.floor(nphi / 2);
   if (phi == null) {
@@ -2226,17 +2226,25 @@ export function spectrumToCsv(primary, options = {}) {
     return lines.join("\n") + "\n";
   }
 
+  const hasEvenNyquist = spec => Boolean(
+    spec && spec.nphi % 2 === 0 && spec.mmax === spec.gridMmax && spec.nyquistConvention
+  );
+
   if (mode === "depth-order" && primary.radialPm && primary.radii) {
     const hasSecondaryMap = Boolean(secondary?.radialPm && secondary?.radii);
     const maxM = Math.max(primary.mmax, hasSecondaryMap ? secondary.mmax : 0);
+    const anyEvenNyquist = hasEvenNyquist(primary) || (hasSecondaryMap && hasEvenNyquist(secondary));
     const cols = hasSecondaryMap ? ["field", "r_over_ro"] : ["r_over_ro"];
+    if (anyEvenNyquist) cols.push("nyquist_convention");
     for (let m = 0; m <= maxM; m++) cols.push(`m_${m}`);
     lines.push(cols.join(","));
     const appendDepthRows = (spec, lbl) => {
       const rOuter = spec.rOuter || 1;
       const mCount = spec.mmax + 1;
+      const nyqTag = hasEvenNyquist(spec) ? spec.nyquistConvention : "";
       for (let s = 0; s < spec.radii.length; s++) {
         const row = hasSecondaryMap ? [lbl, (spec.radii[s] / rOuter).toPrecision(8)] : [(spec.radii[s] / rOuter).toPrecision(8)];
+        if (anyEvenNyquist) row.push(nyqTag);
         for (let m = 0; m <= maxM; m++) {
           row.push(m < mCount ? spec.radialPm[s * mCount + m].toExponential(8) : "");
         }
@@ -2248,17 +2256,22 @@ export function spectrumToCsv(primary, options = {}) {
     return lines.join("\n") + "\n";
   }
 
-  const orderColsFor = (spec, lbl) => (spec.vector
-    ? [
-        `E_m_full(${lbl})`,
-        `E_m_retained_lmax${spec.lmax}(${lbl})`,
-        `E_m_pol_lmax${spec.lmax}(${lbl})`,
-        `E_m_tor_lmax${spec.lmax}(${lbl})`,
-        `E_m_sym_lmax${spec.lmax}(${lbl})`,
-        `E_m_asym_lmax${spec.lmax}(${lbl})`,
-      ]
-    : [`P_m(${lbl})`]);
+  const orderColsFor = (spec, lbl) => {
+    const cols = spec.vector
+      ? [
+          `E_m_full(${lbl})`,
+          `E_m_retained_lmax${spec.lmax}(${lbl})`,
+          `E_m_pol_lmax${spec.lmax}(${lbl})`,
+          `E_m_tor_lmax${spec.lmax}(${lbl})`,
+          `E_m_sym_lmax${spec.lmax}(${lbl})`,
+          `E_m_asym_lmax${spec.lmax}(${lbl})`,
+        ]
+      : [`P_m(${lbl})`];
+    if (hasEvenNyquist(spec)) cols.push(`nyquist_convention(${lbl})`);
+    return cols;
+  };
   const orderValsFor = (spec, m) => {
+    const nyqVal = hasEvenNyquist(spec) ? [m === spec.gridMmax ? spec.nyquistConvention : ""] : [];
     if (spec.vector) {
       const shtLimit = spec.shtMmax ?? spec.lmax;
       const inBand = m <= shtLimit && Boolean(spec.PmPol) && Boolean(spec.PmTor);
@@ -2269,9 +2282,10 @@ export function spectrumToCsv(primary, options = {}) {
         inBand ? spec.PmTor[m].toExponential(8) : "",
         m <= shtLimit && spec.PmSym ? spec.PmSym[m].toExponential(8) : "",
         m <= shtLimit && spec.PmAsym ? spec.PmAsym[m].toExponential(8) : "",
+        ...nyqVal,
       ];
     }
-    return [m <= spec.mmax ? spec.Pm[m].toExponential(8) : ""];
+    return [m <= spec.mmax ? spec.Pm[m].toExponential(8) : "", ...nyqVal];
   };
 
   if (mode === "order" || mode === "pol-tor-m") {

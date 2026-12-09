@@ -13,18 +13,50 @@ const signature = value => {
 };
 const placementKeys = /^(?:(?:primary|secondary)(?:Native|Physical)Radius|placementUnit)$/;
 
+const validateStateBag = (bag, label, maxKeys = 100) => {
+  if (!bag || typeof bag !== 'object' || Array.isArray(bag) || Object.keys(bag).length > maxKeys) {
+    throw new Error(`Invalid view ${label} state.`);
+  }
+  for (const [key, value] of Object.entries(bag)) {
+    if (['__proto__', 'constructor', 'prototype'].includes(key)
+        || !['number', 'string', 'boolean'].includes(typeof value)
+        || (typeof value === 'number' && !Number.isFinite(value))
+        || (typeof value === 'string' && value.length > 4096)) {
+      throw new Error(`Invalid view ${label} parameter.`);
+    }
+  }
+};
+
 export function portableView(snapshot, includeFields = true) {
   const result = clone(snapshot);
   for (const key of Object.keys(result.params || {})) {
     if (placementKeys.test(key) || key.startsWith('sequence') || /dataset/i.test(key)
         || (!includeFields && (key.endsWith('Field') || key.startsWith('phiAvg')))) delete result.params[key];
   }
+  if (!includeFields) {
+    if (result.spectrum && typeof result.spectrum === 'object') {
+      delete result.spectrum.field;
+      delete result.spectrum.compareField;
+    }
+    if (result.radial && typeof result.radial === 'object') {
+      delete result.radial.p1Field;
+      delete result.radial.p2Field;
+      delete result.radial.p3Field;
+    }
+  }
   return result;
 }
 
 export function mergeNamedView(current, saved, includeFields = true) {
   const appearance = portableView(saved, includeFields);
-  return {...clone(current), ...appearance, params:{...current.params, ...appearance.params}};
+  const merged = { ...clone(current), ...appearance, params: { ...current.params, ...appearance.params } };
+  if (current.spectrum || appearance.spectrum) {
+    merged.spectrum = { ...(current.spectrum || {}), ...(appearance.spectrum || {}) };
+  }
+  if (current.radial || appearance.radial) {
+    merged.radial = { ...(current.radial || {}), ...(appearance.radial || {}) };
+  }
+  return merged;
 }
 
 export function validateView(snapshot) {
@@ -36,6 +68,8 @@ export function validateView(snapshot) {
         || (typeof value === 'number' && !Number.isFinite(value))
         || (typeof value === 'string' && value.length > 4096)) throw new Error('Invalid view parameter.');
   }
+  if (snapshot.spectrum !== undefined) validateStateBag(snapshot.spectrum, 'spectrum', 64);
+  if (snapshot.radial !== undefined) validateStateBag(snapshot.radial, 'radial', 96);
   return snapshot;
 }
 

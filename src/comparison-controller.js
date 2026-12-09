@@ -16,7 +16,9 @@ export function parseComparisonQuery(search = '') {
   const linkFrames = framesParam !== null && ['1', 'true', 'yes', 'on'].includes(framesParam.toLowerCase());
   const coloursParam = query.get('colours') ?? query.get('colors');
   const linkColours = coloursParam !== null && ['1', 'true', 'yes', 'on'].includes(coloursParam.toLowerCase());
-  return { a, b, layout, linkCameras, linkFrames, linkColours };
+  const radialParam = query.get('radial');
+  const linkRadial = radialParam !== null && ['1', 'true', 'yes', 'on'].includes(radialParam.toLowerCase());
+  return { a, b, layout, linkCameras, linkFrames, linkColours, linkRadial };
 }
 
 export function mountComparison(document, window) {
@@ -24,6 +26,7 @@ export function mountComparison(document, window) {
   const origin = window.location.origin, status = document.querySelector('#comparison-status');
   const link = document.querySelector('#link-cameras');
   const frameLink = document.querySelector('#link-frames'), colourLink = document.querySelector('#link-colours');
+  const radialLink = document.querySelector('#link-radial');
   const layoutSelect = document.querySelector('#comparison-layout');
   const panesEl = document.querySelector('#comparison-panes');
   const copyLinkButton = document.querySelector('#copy-comparison-link');
@@ -33,6 +36,7 @@ export function mountComparison(document, window) {
   if (link) link.checked = initial.linkCameras;
   if (frameLink) frameLink.checked = initial.linkFrames;
   if (colourLink) colourLink.checked = initial.linkColours;
+  if (radialLink) radialLink.checked = initial.linkRadial;
   if (layoutSelect) layoutSelect.value = initial.layout;
   if (panesEl) panesEl.classList.toggle('rows', initial.layout === 'rows');
 
@@ -75,6 +79,8 @@ export function mountComparison(document, window) {
       send(1 - index, 'frame', { frame: data.frame });
     } else if (data.type === 'colours' && colourLink.checked && ready[1 - index] && data.colours && typeof data.colours === 'object') {
       send(1 - index, 'colours', { colours: data.colours });
+    } else if (data.type === 'radial' && radialLink?.checked && ready[1 - index] && data.radial && typeof data.radial === 'object') {
+      send(1 - index, 'radial', { radial: data.radial });
     } else if (data.type === 'view' && requests.get(data.request)?.from === index) {
       const request = requests.get(data.request); requests.delete(data.request);
       if (typeof data.code !== 'string' || data.code.length > 2_000_000) { notice('Invalid comparison view code.', true); return; }
@@ -83,7 +89,7 @@ export function mountComparison(document, window) {
     } else if (data.type === 'error') {
       notice(`View ${index ? 'B' : 'A'}: ${String(data.message).slice(0, 2000)}`, true);
     } else if (data.type === 'view-applied') {
-      notice(`View code applied to ${index ? 'B' : 'A'}. Fields and colour settings copied; its datasets, frame and radius mapping are unchanged.`);
+      notice(`View code applied to ${index ? 'B' : 'A'}. Fields, colours, Mollweide, spectrum and radial profiles copied; its datasets, frame and radius mapping are unchanged.`);
     } else if (data.type === 'loaded') {
       notice(`View ${index ? 'B' : 'A'} loaded. Fields and grids remain independent.`);
       if (link.checked) send(0, 'request-camera');
@@ -97,10 +103,13 @@ export function mountComparison(document, window) {
   const align = () => { if (ready[0] && ready[1]) { link.checked = true; send(0, 'request-camera'); } };
   document.getElementById('align-a').addEventListener('click', align);
   link.addEventListener('change', () => { if (link.checked) align(); });
-  for (const [checkbox, kind] of [[frameLink, 'frame'], [colourLink, 'colours']]) checkbox.addEventListener('change', () => {
-    if (checkbox.checked && ready[0] && ready[1]) send(0, `request-${kind}`);
-    else for (let i = 0; i < 2; i++) if (ready[i]) send(i, 'unlink', { kind });
-  });
+  for (const [checkbox, kind] of [[frameLink, 'frame'], [colourLink, 'colours'], [radialLink, 'radial']]) {
+    if (!checkbox) continue;
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked && ready[0] && ready[1]) send(0, `request-${kind}`);
+      else for (let i = 0; i < 2; i++) if (ready[i]) send(i, 'unlink', { kind });
+    });
+  }
   layoutSelect.addEventListener('change', event => {
     panesEl.classList.toggle('rows', event.target.value === 'rows');
   });
@@ -119,6 +128,7 @@ export function mountComparison(document, window) {
       linkCameras: Boolean(link?.checked),
       linkFrames: Boolean(frameLink?.checked),
       linkColours: Boolean(colourLink?.checked),
+      linkRadial: Boolean(radialLink?.checked),
     });
     const skippedLocal = (datasetRefs[0] && !shareableA) || (datasetRefs[1] && !shareableB)
       ? ' (local folder pane omitted)' : '';

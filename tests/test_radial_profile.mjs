@@ -443,3 +443,188 @@ test("bundled demo Br_volume.f32 outermost shell matches analytic 2 cos(theta) r
   assert.ok(Math.abs(south.values[last] + 2.0) < 0.05, `south pole CMB Br ≈ -2, got ${south.values[last]}`);
   assert.ok(Math.abs(rms.values[last] - 2 / Math.sqrt(3)) < 1e-4, `CMB Br spherical RMS ≈ 2/sqrt(3), got ${rms.values[last]}`);
 });
+
+test("bc98511 audit finding 1: float32-rounded pi endpoint samples south pole at 180 deg for scalar and vector point/phi-mean modes", () => {
+  const nr = 3;
+  const ntheta = 33;
+  const nphi = 32;
+  const r = Float32Array.from([0.4, 0.7, 1.0]);
+  const thetaF64 = Float64Array.from({ length: ntheta }, (_, i) => (Math.PI * i) / (ntheta - 1));
+  const thetaF32 = Float32Array.from(thetaF64); // last entry rounds up to 3.1415927410125732 > Math.PI
+  assert.ok(thetaF32[ntheta - 1] > Math.PI, "float32 pi exceeds Math.PI");
+  const phiF64 = Float64Array.from({ length: nphi }, (_, j) => (2 * Math.PI * j) / nphi);
+  const phiF32 = Float32Array.from(phiF64);
+  const metadata = { nr, ntheta, nphi, r_inner: 0.4, r_outer: 1.0 };
+
+  for (const [label, theta, phi] of [
+    ["float64", thetaF64, phiF64],
+    ["float32", thetaF32, phiF32],
+  ]) {
+    const tField = new Float32Array(nr * ntheta * nphi);
+    const vr = new Float32Array(nr * ntheta * nphi);
+    const zeros = new Float32Array(nr * ntheta * nphi);
+    for (let ir = 0; ir < nr; ir++) {
+      for (let it = 0; it < ntheta; it++) {
+        const c = Math.cos(theta[it]);
+        for (let ip = 0; ip < nphi; ip++) {
+          const idx = (ir * ntheta + it) * nphi + ip;
+          tField[idx] = c;
+          vr[idx] = 2 + c;
+        }
+      }
+    }
+    for (const mode of ["point", "phi-mean"]) {
+      // Exact south pole (180 deg) must yield T = -1 and raw KE = 0.5*(2-1)^2 = 0.5 (never +1 / 4.5!)
+      const tSouth = computeRadialProfile({ field: tField, metadata, coords: { r, theta, phi }, mode, thetaDeg: 180, phiDeg: 37 });
+      const keSouth = computeVectorRadialProfile({ vr, vt: zeros, vp: zeros, metadata, coords: { r, theta, phi }, mode, thetaDeg: 180, phiDeg: 37, energyKind: "KE" });
+      assert.ok(Math.abs(tSouth.values[2] - (-1)) < 1e-6, `${label} ${mode} T(180°) = ${tSouth.values[2]}`);
+      assert.ok(Math.abs(keSouth.values[2] - 0.5) < 1e-6, `${label} ${mode} KE(180°) = ${keSouth.values[2]}`);
+
+      // Near south pole (179.999 deg)
+      const tNearSouth = computeRadialProfile({ field: tField, metadata, coords: { r, theta, phi }, mode, thetaDeg: 179.999, phiDeg: 37 });
+      const keNearSouth = computeVectorRadialProfile({ vr, vt: zeros, vp: zeros, metadata, coords: { r, theta, phi }, mode, thetaDeg: 179.999, phiDeg: 37, energyKind: "KE" });
+      assert.ok(Math.abs(tNearSouth.values[2] - (-1)) < 1e-4, `${label} ${mode} T(179.999°) = ${tNearSouth.values[2]}`);
+      assert.ok(Math.abs(keNearSouth.values[2] - 0.5) < 1e-4, `${label} ${mode} KE(179.999°) = ${keNearSouth.values[2]}`);
+
+      // Exact north pole (0 deg) and near north pole (0.001 deg)
+      const tNorth = computeRadialProfile({ field: tField, metadata, coords: { r, theta, phi }, mode, thetaDeg: 0, phiDeg: 37 });
+      const keNorth = computeVectorRadialProfile({ vr, vt: zeros, vp: zeros, metadata, coords: { r, theta, phi }, mode, thetaDeg: 0, phiDeg: 37, energyKind: "KE" });
+      assert.ok(Math.abs(tNorth.values[2] - 1) < 1e-6, `${label} ${mode} T(0°) = ${tNorth.values[2]}`);
+      assert.ok(Math.abs(keNorth.values[2] - 4.5) < 1e-6, `${label} ${mode} KE(0°) = ${keNorth.values[2]}`);
+
+      const tNearNorth = computeRadialProfile({ field: tField, metadata, coords: { r, theta, phi }, mode, thetaDeg: 0.001, phiDeg: 37 });
+      assert.ok(Math.abs(tNearNorth.values[2] - 1) < 1e-4, `${label} ${mode} T(0.001°) = ${tNearNorth.values[2]}`);
+    }
+  }
+});
+
+test("bc98511 audit finding 3: nonuniform shell KE/ME matches spectrum harmonic-fit by default, with explicit sampled option and CSV/summary tags", async () => {
+  const { computeVectorVolumeSpectrum } = await import("../src/spherical-spectrum.js");
+  const nr = 2;
+  const ntheta = 144;
+  const nphi = 520;
+  const r = Float64Array.from([0.5, 1.0]);
+  const { nodes } = gaussLegendreNodesWeights(ntheta);
+  const theta = Float64Array.from(nodes, x => Math.acos(x));
+  const phi = Float64Array.from({ length: nphi }, (_, j) => (2 * Math.PI * j) / nphi + (j % 2 === 0 ? 0.0015 : -0.0015));
+  const metadata = { nr, ntheta, nphi, r_inner: 0.5, r_outer: 1.0 };
+
+  const vr = new Float32Array(nr * ntheta * nphi);
+  const zeros = new Float32Array(nr * ntheta * nphi);
+  const sinPow = new Float64Array(ntheta);
+  for (let it = 0; it < ntheta; it++) sinPow[it] = Math.sin(theta[it]) ** 130;
+  const cosPhi = new Float64Array(nphi);
+  for (let ip = 0; ip < nphi; ip++) cosPhi[ip] = Math.cos(130 * phi[ip] + Math.PI / 4);
+  for (let ir = 0; ir < nr; ir++) {
+    const base = ir * ntheta * nphi;
+    for (let it = 0; it < ntheta; it++) {
+      const sp = sinPow[it];
+      const row = base + it * nphi;
+      for (let ip = 0; ip < nphi; ip++) vr[row + ip] = sp * cosPhi[ip];
+    }
+  }
+
+  // Exact analytical spherical mean of 0.5 * [sin^130(theta) cos(130 phi + pi/4)]^2
+  let wallis = 1;
+  for (let k = 1; k <= 130; k++) wallis *= (2 * k) / (2 * k + 1);
+  const analyticRawE = 0.25 * wallis; // ≈ 0.01937598117
+
+  const spec = computeVectorVolumeSpectrum({
+    vr, vt: zeros, vp: zeros, metadata, coords: { r, theta, phi }, energyKind: "ME", lmax: 1,
+  });
+  const profAuto = computeVectorRadialProfile({
+    vr, vt: zeros, vp: zeros, metadata, coords: { r, theta, phi }, mode: "spherical-mean", energyKind: "ME",
+  });
+  const profSampled = computeVectorRadialProfile({
+    vr, vt: zeros, vp: zeros, metadata, coords: { r, theta, phi }, mode: "spherical-mean", energyKind: "ME", estimator: "sampled",
+  });
+
+  assert.equal(profAuto.phiUniform, false);
+  assert.equal(profAuto.estimator, "harmonic-fit");
+  assert.ok(Math.abs(profAuto.values[0] - analyticRawE) / analyticRawE < 1e-5, `auto harmonic-fit=${profAuto.values[0]} vs ${analyticRawE}`);
+  assert.ok(Math.abs(profAuto.values[0] - spec.spatialMeanSq) / analyticRawE < 1e-6, "auto radial profile matches spectrum spatialMeanSq");
+  assert.equal(profSampled.estimator, "sampled-estimate");
+  assert.ok(Math.abs(profSampled.values[0] - profAuto.sampledValues[0]) < 1e-12);
+  assert.ok(Math.abs(profSampled.values[0] - 0.012009457) < 1e-5, `sampled=${profSampled.values[0]}`);
+
+  const csvAuto = radialProfilesToCsv([{ result: profAuto, label: "½|B|²", displayUnit: "" }]);
+  const csvSampled = radialProfilesToCsv([{ result: profSampled, label: "½|B|²", displayUnit: "" }]);
+  assert.match(csvAuto.split("\n")[0], /\(harmonic-fit\)/);
+  assert.match(csvSampled.split("\n")[0], /\(sampled-estimate\)/);
+  assert.match(formatRadialSummary({ entries: [{ result: profAuto, label: "½|B|²", displayUnit: "" }] }), /harmonic-fit/);
+  assert.match(formatRadialSummary({ entries: [{ result: profSampled, label: "½|B|²", displayUnit: "" }] }), /sampled-estimate/);
+});
+
+test("bc98511 audit finding 4 & manual axes: summary labels distinguish ray/latitude/volume means and volume RMS, and manual X/Y bounds work cleanly", () => {
+  const { metadata, coords } = buildGrid("gauss-legendre", 6, 12, 16, 0.35, 1.0);
+  const { nr, ntheta, nphi } = metadata;
+  const tField = new Float64Array(nr * ntheta * nphi);
+  for (let ir = 0; ir < nr; ir++) {
+    const rv = coords.r[ir];
+    for (let it = 0; it < ntheta; it++) {
+      const c = Math.cos(coords.theta[it]);
+      for (let ip = 0; ip < nphi; ip++) {
+        // Pure cos(theta) * r -> zero spherical mean, nonzero north-pole ray mean, nonzero volume RMS
+        tField[(ir * ntheta + it) * nphi + ip] = rv * c;
+      }
+    }
+  }
+  const pRay = computeRadialProfile({ field: tField, metadata, coords, mode: "point", thetaDeg: 0, phiDeg: 0 });
+  const pPhi = computeRadialProfile({ field: tField, metadata, coords, mode: "phi-mean", thetaDeg: 0 });
+  const pSph = computeRadialProfile({ field: tField, metadata, coords, mode: "spherical-mean" });
+  const pRms = computeRadialProfile({ field: tField, metadata, coords, mode: "spherical-rms" });
+
+  const sumRay = formatRadialSummary({ entries: [{ result: pRay, label: "T", displayUnit: "K" }] });
+  const sumPhi = formatRadialSummary({ entries: [{ result: pPhi, label: "T", displayUnit: "K" }] });
+  const sumSph = formatRadialSummary({ entries: [{ result: pSph, label: "T", displayUnit: "K" }] });
+  const sumRms = formatRadialSummary({ entries: [{ result: pRms, label: "T", displayUnit: "K" }] });
+
+  assert.match(sumRay, /r²-mean along ray /);
+  assert.doesNotMatch(sumRay, /vol mean /);
+  assert.match(sumPhi, /r²-mean at θ /);
+  assert.doesNotMatch(sumPhi, /vol mean /);
+  assert.match(sumSph, /vol mean /);
+  assert.match(sumRms, /vol RMS /);
+  assert.doesNotMatch(sumRms, /vol mean /);
+
+  // Manual X and Y bounds on both r-x and r-y, linear and log-abs, plus onAutoBounds and invalid bound errors
+  const entry = { slotIndex: 0, color: "#2563eb", label: "T", displayUnit: "K", result: pRms };
+  for (const orientation of ["r-x", "r-y"]) {
+    let reportedBounds = null;
+    const cAuto = makeRecordingCanvas();
+    paintRadialCanvas(cAuto, {
+      entries: [entry], orientation, scale: "linear", width: 540, height: 320,
+      onAutoBounds: b => { reportedBounds = b; },
+    });
+    assert.ok(reportedBounds && reportedBounds.xMax > reportedBounds.xMin && reportedBounds.yMax > reportedBounds.yMin);
+
+    const cManual = makeRecordingCanvas();
+    paintRadialCanvas(cManual, {
+      entries: [entry], orientation, scale: "linear", width: 540, height: 320,
+      autoX: false, xMin: orientation === "r-x" ? 0.5 : 0.1, xMax: orientation === "r-x" ? 0.9 : 0.6,
+      autoY: false, yMin: orientation === "r-x" ? 0.1 : 0.5, yMax: orientation === "r-x" ? 0.6 : 0.9,
+    });
+    assert.ok(!cManual.texts.some(t => /Manual .* axis bounds/i.test(t.text)), `${orientation} valid manual bounds must render plot`);
+
+    // Invalid min >= max renders friendly error
+    const cBad = makeRecordingCanvas();
+    paintRadialCanvas(cBad, {
+      entries: [entry], orientation, scale: "linear", width: 540, height: 320,
+      autoX: false, xMin: 1.0, xMax: 0.5,
+    });
+    assert.ok(cBad.texts.some(t => /Manual X axis bounds/i.test(t.text)));
+
+    // Invalid log-abs min <= 0 renders friendly error
+    const cBadLog = makeRecordingCanvas();
+    paintRadialCanvas(cBadLog, {
+      entries: [entry], orientation, scale: "log-abs", width: 540, height: 320,
+      autoX: orientation === "r-x",
+      xMin: orientation === "r-y" ? 0 : 0.4,
+      xMax: 1.0,
+      autoY: orientation === "r-y",
+      yMin: orientation === "r-x" ? 0 : 0.4,
+      yMax: 1.0,
+    });
+    assert.match(cBadLog.texts.map(t => t.text).join(" "), /0 < min < max/i);
+  }
+});

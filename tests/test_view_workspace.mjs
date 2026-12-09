@@ -292,3 +292,155 @@ test('comparison URL query pre-loads panes, honours link/layout options, and cop
   assert.equal(copiedText, '');
   assert.match(dom.document.querySelector('#comparison-status').textContent, /Load at least one remote/i);
 });
+
+test('portableView, mergeNamedView, and validateView handle spectrum and radial states cleanly', async () => {
+  const { validateView } = await import('../src/view-workspace.js');
+  const baseCurrent = view();
+  const current = {
+    ...baseCurrent,
+    params: { ...baseCurrent.params, showMollweide: false, mollweideField: 'Br' },
+    spectrum: { show: false, field: 'T', compareField: '', scope: 'surface', plotMode: 'degree' },
+    radial: { show: false, syncField: true, p1Field: 'T', p1Mode: 'point', p1Theta: 90, p1Phi: 0 },
+  };
+  const baseSaved = view();
+  const saved = {
+    ...baseSaved,
+    params: { ...baseSaved.params, showMollweide: true, mollweideField: 'C' },
+    spectrum: { show: true, field: 'VEC:ME', compareField: 'Br', scope: 'volume', plotMode: 'both' },
+    radial: { show: true, syncField: false, p1Field: 'Br', p2Field: 'C', p1Mode: 'point', p1Theta: 45, p1Phi: 120, autoX: false, xMin: 0.4, xMax: 0.9 },
+  };
+  assert.equal(validateView(saved), saved);
+
+  // Full view transfer (includeFields=true) copies spectrum & radial fields and settings
+  const full = mergeNamedView(current, saved, true);
+  assert.equal(full.params.showMollweide, true);
+  assert.equal(full.params.mollweideField, 'C');
+  assert.equal(full.spectrum.show, true);
+  assert.equal(full.spectrum.field, 'VEC:ME');
+  assert.equal(full.spectrum.compareField, 'Br');
+  assert.equal(full.radial.show, true);
+  assert.equal(full.radial.p1Field, 'Br');
+  assert.equal(full.radial.p1Theta, 45);
+  assert.equal(full.radial.xMin, 0.4);
+
+  // Appearance-only transfer (includeFields=false) preserves destination fields while copying geometry/display
+  const appOnly = mergeNamedView(current, saved, false);
+  assert.equal(appOnly.spectrum.show, true);
+  assert.equal(appOnly.spectrum.field, 'T');
+  assert.equal(appOnly.spectrum.plotMode, 'both');
+  assert.equal(appOnly.radial.show, true);
+  assert.equal(appOnly.radial.p1Field, 'T');
+  assert.equal(appOnly.radial.p1Theta, 45);
+
+  // Invalid spectrum/radial payloads are rejected by validateView
+  assert.throws(() => validateView({ ...saved, spectrum: { bad: NaN } }), /Invalid view spectrum parameter/);
+  assert.throws(() => validateView({ ...saved, radial: [] }), /Invalid view radial state/);
+});
+
+test('comparison bridge and host synchronize radial profiles live with echo suppression and radial=1 links', async t => {
+  // 1. Bridge live radial sync (immediate, no 400ms wait, echo-suppressed)
+  const listeners = {}, sent = [], errors = [];
+  const parent = { postMessage: msg => sent.push(msg) };
+  let poll;
+  globalThis.window = {
+    parent,
+    location: { origin: 'https://viewer.test' },
+    addEventListener: (name, fn) => { listeners[name] = fn; },
+    setInterval: fn => { poll = fn; },
+    clearInterval() {},
+  };
+  let radial = { show: true, p1Theta: 90, p1Phi: 0 };
+  createComparisonBridge({
+    captureCamera: () => pose, applyCamera: () => {},
+    captureDataset: () => ({}), applyDataset: async () => {},
+    captureView: () => 'DTV2:ok', applyView: async () => {},
+    captureRadial: () => ({ ...radial }),
+    applyRadial: value => { radial = { ...radial, ...value }; },
+    ready: () => true,
+    onError: msg => errors.push(msg),
+  });
+  const sendFromHost = (type, payload = {}) => listeners.message({
+    source: parent, origin: 'https://viewer.test',
+    data: { channel: COMPARISON_CHANNEL, type, ...payload },
+  });
+
+  // Incoming radial update applies immediately and does NOT echo back on next poll
+  const beforeCount = sent.length;
+  await sendFromHost('radial', { radial: { show: true, p1Theta: 32.5, p1Phi: 215 } });
+  assert.equal(radial.p1Theta, 32.5);
+  assert.equal(radial.p1Phi, 215);
+  await poll();
+  assert.equal(sent.length, beforeCount, 'incoming radial update must not echo back');
+
+  // Local drag change emits immediately on next poll
+  radial = { show: true, p1Theta: 60, p1Phi: 145.5 };
+  await poll();
+  assert.equal(sent.at(-1).type, 'radial');
+  assert.equal(sent.at(-1).radial.p1Theta, 60);
+  assert.equal(sent.at(-1).radial.p1Phi, 145.5);
+
+  // request-radial responds with current state
+  await sendFromHost('request-radial');
+  assert.equal(sent.at(-1).type, 'radial');
+  assert.equal(sent.at(-1).radial.p1Phi, 145.5);
+  assert.equal(errors.length, 0);
+
+  // 2. Host controller: parseComparisonQuery radial=1, checkbox relay A<->B, and Copy link includes radial=1
+  const parsed = parseComparisonQuery('?a=figshare:34718586&b=figshare:34718742&radial=1');
+  assert.equal(parsed.linkRadial, true);
+
+  const dom = new Window();
+  t.after(() => dom.happyDOM.close());
+  const html = fs.readFileSync(new URL('../compare.html', import.meta.url), 'utf8').replace(/src="\.\/\?comparison[^"]*"/g, '');
+  dom.document.body.innerHTML = html;
+  const frames = [...dom.document.querySelectorAll('iframe')];
+  const hostSent = [[], []];
+  const hostListeners = {};
+  frames.forEach((frame, i) => {
+    Object.defineProperty(frame, 'contentWindow', { value: { postMessage: msg => hostSent[i].push(msg) } });
+  });
+  let copiedUrl = '';
+  const win = {
+    location: {
+      origin: 'https://viewer.test',
+      href: 'https://viewer.test/DEEP/compare.html?a=figshare:34718586&b=figshare:34718742&radial=1',
+      search: '?a=figshare:34718586&b=figshare:34718742&radial=1',
+    },
+    navigator: { clipboard: { writeText: async text => { copiedUrl = text; } } },
+    addEventListener: (name, fn) => { hostListeners[name] = fn; },
+  };
+  mountComparison(dom.document, win);
+  const linkRadialEl = dom.document.querySelector('#link-radial');
+  assert.equal(linkRadialEl.checked, true);
+  const emit = (source, type, payload = {}) => hostListeners.message({
+    source, origin: win.location.origin, data: { channel: COMPARISON_CHANNEL, type, ...payload },
+  });
+  emit(frames[0].contentWindow, 'viewer-ready');
+  emit(frames[1].contentWindow, 'viewer-ready');
+
+  // Pane A radial move forwards to Pane B, and Pane B radial move forwards to Pane A
+  emit(frames[0].contentWindow, 'radial', { radial: { show: true, p1Theta: 40, p1Phi: 100 } });
+  assert.equal(hostSent[1].at(-1).type, 'radial');
+  assert.equal(hostSent[1].at(-1).radial.p1Theta, 40);
+  emit(frames[1].contentWindow, 'radial', { radial: { show: true, p1Theta: 115, p1Phi: 270 } });
+  assert.equal(hostSent[0].at(-1).type, 'radial');
+  assert.equal(hostSent[0].at(-1).radial.p1Phi, 270);
+
+  // Unchecking stops forwarding; re-checking requests sync from Pane A
+  linkRadialEl.checked = false;
+  linkRadialEl.dispatchEvent(new dom.Event('change'));
+  const beforeB = hostSent[1].length;
+  emit(frames[0].contentWindow, 'radial', { radial: { show: true, p1Theta: 10, p1Phi: 10 } });
+  assert.equal(hostSent[1].length, beforeB, 'unlinked radial moves must not forward');
+
+  linkRadialEl.checked = true;
+  linkRadialEl.dispatchEvent(new dom.Event('change'));
+  assert.equal(hostSent[0].at(-1).type, 'request-radial');
+
+  dom.document.querySelector('#copy-comparison-link').click();
+  await tick();
+  assert.equal(
+    copiedUrl,
+    'https://viewer.test/DEEP/compare.html?a=figshare%3A34718586&b=figshare%3A34718742&radial=1',
+  );
+});

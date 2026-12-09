@@ -929,7 +929,7 @@ test("asymmetric non-folded vector grid, KE/ME series normalizations, CSV export
     assert.ok(degCsv.startsWith("l,E_l(KE),E_l_pol(KE),E_l_tor(KE),E_l_sym(KE),E_l_asym(KE)\n"));
     const ordCsv = spectrumToCsv(res, { mode: "pol-tor-m", label1: "KE" });
     assert.ok(ordCsv.startsWith(
-      `m,E_m_full(KE),E_m_retained_lmax${res.lmax}(KE),E_m_pol_lmax${res.lmax}(KE),E_m_tor_lmax${res.lmax}(KE),E_m_sym_lmax${res.lmax}(KE),E_m_asym_lmax${res.lmax}(KE)\n`
+      `m,E_m_full(KE),E_m_retained_lmax${res.lmax}(KE),E_m_pol_lmax${res.lmax}(KE),E_m_tor_lmax${res.lmax}(KE),E_m_sym_lmax${res.lmax}(KE),E_m_asym_lmax${res.lmax}(KE),nyquist_convention(KE)\n`
     ));
   } finally {
     client.cancelAll();
@@ -1062,7 +1062,7 @@ test("review regressions: fraction invariance across axes/cutoffs, lmax quadratu
   const truncVec = computeVectorSurfaceSpectrum({ vr: zeros, vt: zeros, vp: truncUp, theta: thetaGL, phi: phiGL, lmax: 1, energyKind: "KE" });
   const truncCsv = spectrumToCsv(truncVec, { mode: "pol-tor-m", label1: "u" });
   const truncLines = truncCsv.trim().split("\n");
-  assert.equal(truncLines[0], "m,E_m_full(u),E_m_retained_lmax1(u),E_m_pol_lmax1(u),E_m_tor_lmax1(u),E_m_sym_lmax1(u),E_m_asym_lmax1(u)");
+  assert.equal(truncLines[0], "m,E_m_full(u),E_m_retained_lmax1(u),E_m_pol_lmax1(u),E_m_tor_lmax1(u),E_m_sym_lmax1(u),E_m_asym_lmax1(u),nyquist_convention(u)");
   const m0Row = truncLines[1].split(",").map(Number);
   assert.ok(Math.abs(m0Row[1] - 5 / 6) < 1e-7, `E_m_full(0) = ${m0Row[1]} vs 5/6`);
   assert.ok(Math.abs(m0Row[2] - 1 / 3) < 1e-7, `E_m_retained_lmax1(0) = ${m0Row[2]} vs 1/3`);
@@ -1091,7 +1091,7 @@ test("review regressions: fraction invariance across axes/cutoffs, lmax quadratu
   const bothCsv = spectrumToCsv(cut4, { mode: "both", secondary: cut1, label1: "F1", label2: "F2" });
   const bothRows = bothCsv.trim().split("\n");
   assert.ok(bothRows[0].includes("P_l(F1)") && bothRows[0].includes("P_l(F2)")
-    && bothRows[0].includes(",m,P_m(F1),P_m(F2)"));
+    && bothRows[0].includes(",m,P_m(F1),nyquist_convention(F1),P_m(F2),nyquist_convention(F2)"));
   assert.equal(bothRows.length, Math.max(cut4.lmax, cut4.mmax) + 2);
 
   const nr = 3;
@@ -1762,4 +1762,68 @@ test("ccb7627 audit regressions: nonuniform even-grid Nyquist mode uses continuo
     const r = computeSurfaceSpectrum({ values: tinyVals, theta: theta16, phi: phiF32, lmax: 1 });
     assert.equal(r.phiUniform, true, `${tag} must stay uniform`);
   }
+});
+
+test("bc98511 export caveat: even-grid order & depth-order CSV export nyquist_convention and summary flags convention mismatch", async () => {
+  const { formatSpectrumSummary } = await import("../src/spectrum-overlay.js");
+  const TAU = 2 * Math.PI;
+  const nt = 32;
+  const np = 96;
+  const { nodes } = gaussLegendreNodesWeights(nt);
+  const theta = Float64Array.from(nodes, x => Math.acos(x));
+  const phiUnif = Float64Array.from({ length: np }, (_, j) => (TAU * j) / np);
+  const phiWarp = Float64Array.from({ length: np }, (_, j) => (TAU * j) / np + 1.5e-8 * Math.sin((TAU * j) / np));
+
+  const buildM48 = (phi) => {
+    const out = new Float64Array(nt * np);
+    for (let it = 0; it < nt; it++) {
+      const sp = Math.sin(theta[it]) ** 48;
+      for (let ip = 0; ip < np; ip++) out[it * np + ip] = sp * Math.cos(48 * phi[ip]);
+    }
+    return out;
+  };
+
+  const resUnif = computeSurfaceSpectrum({ values: buildM48(phiUnif), theta, phi: phiUnif, lmax: 1 });
+  const resWarp = computeSurfaceSpectrum({ values: buildM48(phiWarp), theta, phi: phiWarp, lmax: 1 });
+  assert.equal(resUnif.nyquistConvention, "discrete-uniform");
+  assert.equal(resWarp.nyquistConvention, "continuous-cosine");
+
+  const csvUnif = spectrumToCsv(resUnif, { mode: "order", label1: "U" }).trim().split("\n");
+  const csvWarp = spectrumToCsv(resWarp, { mode: "order", label1: "W" }).trim().split("\n");
+  assert.equal(csvUnif[0], "m,P_m(U),nyquist_convention(U)");
+  assert.equal(csvWarp[0], "m,P_m(W),nyquist_convention(W)");
+  assert.ok(csvUnif[1].endsWith(","), "non-Nyquist rows leave nyquist_convention empty");
+  assert.ok(csvUnif[49].endsWith(",discrete-uniform"), `Nyquist row: ${csvUnif[49]}`);
+  assert.ok(csvWarp[49].endsWith(",continuous-cosine"), `Nyquist row: ${csvWarp[49]}`);
+
+  const csvDual = spectrumToCsv(resUnif, { mode: "order", secondary: resWarp, label1: "U", label2: "W" }).trim().split("\n");
+  assert.equal(csvDual[0], "m,P_m(U),nyquist_convention(U),P_m(W),nyquist_convention(W)");
+  const nyqCols = csvDual[49].split(",");
+  assert.equal(nyqCols[0], "48");
+  assert.equal(nyqCols[2], "discrete-uniform");
+  assert.equal(nyqCols[4], "continuous-cosine");
+
+  // Depth-order CSV also includes nyquist_convention column on even grids
+  const r = [0.5, 1.0];
+  const volVals = new Float32Array(2 * nt * np);
+  const surf = buildM48(phiUnif);
+  volVals.set(surf, 0);
+  volVals.set(surf, nt * np);
+  const volRes = computeVolumeSpectrum({
+    field: volVals,
+    metadata: { nr: 2, ntheta: nt, nphi: np, r_inner: 0.5, r_outer: 1.0 },
+    coords: { r, theta, phi: phiUnif },
+    lmax: 1,
+  });
+  const depthOrdCsv = spectrumToCsv(volRes, { mode: "depth-order", label1: "U" }).trim().split("\n");
+  assert.ok(depthOrdCsv[0].startsWith("r_over_ro,nyquist_convention,m_0,"));
+  assert.ok(depthOrdCsv[1].includes(",discrete-uniform,"));
+
+  // Summary reports Nyquist convention when Nyquist carries power and warns on mismatch in order comparisons
+  const sumUnif = formatSpectrumSummary({ primary: resUnif, plotMode: "order" });
+  const sumWarp = formatSpectrumSummary({ primary: resWarp, plotMode: "order" });
+  const sumMix = formatSpectrumSummary({ primary: resUnif, secondary: resWarp, plotMode: "order", label1: "U", label2: "W" });
+  assert.match(sumUnif, /Nyquist m=48: discrete A²/);
+  assert.match(sumWarp, /Nyquist m=48: continuous A²\/2/);
+  assert.match(sumMix, /Nyquist m=N\/2 convention differs/);
 });

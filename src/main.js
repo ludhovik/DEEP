@@ -293,16 +293,24 @@ const radialCache = new Map();
 let radialRequestVersion = 0;
 let radialShowController = null;
 let radialRaysGroup = null;
+let radialSlotAngleControllers = null;
+let syncRadialGuiControllers = null;
+let radialDragState = null;
+let radialDragRafId = 0;
+const radialRaycaster = new THREE.Raycaster();
+const radialPointerNdc = new THREE.Vector2();
 const radialOverlay = createRadialOverlay({
   onClose: () => {
     radialState.show = false;
     radialShowController?.updateDisplay();
+    if (typeof endRadialTipDrag === "function") endRadialTipDrag(false);
     if (typeof disposeRadialGuideRays === "function") disposeRadialGuideRays();
   },
 });
 function clearRadialCache() {
   radialCache.clear();
   radialOverlay.clear();
+  if (typeof endRadialTipDrag === "function") endRadialTipDrag(false);
   if (typeof disposeRadialGuideRays === "function") disposeRadialGuideRays();
 }
 const timeFloater = createOverlayFloater({ label: "Simulation time", getSize: () => params.simulationTimeSize,
@@ -2817,7 +2825,11 @@ function renderDataProbeTooltip(readout, clientX, clientY) {
 function bindDataProbe() {
   if (!renderer?.domElement) return;
   renderer.domElement.addEventListener("pointermove", (event) => {
-    if (videoState.active || controlsInteracting || event.buttons || !(params.showDataProbe || event.shiftKey)) {
+    if (radialDragState || videoState.active || controlsInteracting || event.buttons || !(params.showDataProbe || event.shiftKey)) {
+      if (lastProbeReadout) hideDataProbe();
+      return;
+    }
+    if (event.shiftKey && typeof pickRadialTipHandle === "function" && pickRadialTipHandle(event.clientX, event.clientY)) {
       if (lastProbeReadout) hideDataProbe();
       return;
     }
@@ -2828,7 +2840,11 @@ function bindDataProbe() {
     renderDataProbeTooltip(readout, event.clientX, event.clientY);
   }, { passive: true });
   renderer.domElement.addEventListener("pointerdown", (event) => {
-    if (videoState.active || event.button !== 0 || !(params.showDataProbe || event.shiftKey)) {
+    if (radialDragState || videoState.active || event.button !== 0 || !(params.showDataProbe || event.shiftKey)) {
+      hideDataProbe();
+      return;
+    }
+    if (event.shiftKey && typeof pickRadialTipHandle === "function" && pickRadialTipHandle(event.clientX, event.clientY)) {
       hideDataProbe();
       return;
     }
@@ -3756,7 +3772,7 @@ async function refreshDeferredSequenceObjects() {
   updateVisibility();
 }
 
-function assertVisibleFrameFields(frameNumber) {
+function assertVisibleFrameFields(frameNumber, overrides = null) {
   const selected = [
     [params.showCMB, "cmbField", "CMB"],
     [params.showICB && metadata.has_inner_core !== false, "icbField", "ICB"],
@@ -3777,23 +3793,31 @@ function assertVisibleFrameFields(frameNumber) {
       const source = calculator ? ` (${params[`phiAvg${calculator[1]}Field`]})` : "";
       return `${label}: ${value}${source}`;
     });
-  if (typeof spectrumState !== "undefined" && spectrumState.show) {
+  const spec = overrides?.spectrum && typeof overrides.spectrum === "object"
+    ? overrides.spectrum
+    : (typeof spectrumState !== "undefined" ? spectrumState : null);
+  if (spec && spec.show && typeof getSpectrumFieldOptions === "function") {
     const specAvailable = Object.values(getSpectrumFieldOptions());
-    for (const [label, value] of [
-      ["Spectrum", spectrumState.field],
-      ["Spectrum compare", spectrumState.compareField],
+    for (const [label, rawValue] of [
+      ["Spectrum", spec.field],
+      ["Spectrum compare", spec.compareField],
     ]) {
+      const value = rawValue ? canonicalScalarFieldName(rawValue) : "";
       if (!value || specAvailable.includes(value)) continue;
       const calculator = /^PHI:([1-4])$/.exec(value);
       const source = calculator ? ` (${params[`phiAvg${calculator[1]}Field`]})` : "";
       missing.push(`${label}: ${value}${source}`);
     }
   }
-  if (typeof radialState !== "undefined" && radialState.show) {
+  const rad = overrides?.radial && typeof overrides.radial === "object"
+    ? overrides.radial
+    : (typeof radialState !== "undefined" ? radialState : null);
+  if (rad && rad.show && typeof getRadialFieldOptions === "function") {
     const radAvailable = Object.values(getRadialFieldOptions());
     for (const num of [1, 2, 3]) {
-      if (!radialState[`p${num}Enabled`]) continue;
-      const value = radialState.syncField ? radialState.p1Field : radialState[`p${num}Field`];
+      if (!rad[`p${num}Enabled`]) continue;
+      const rawValue = rad.syncField ? rad.p1Field : rad[`p${num}Field`];
+      const value = rawValue ? canonicalScalarFieldName(rawValue) : "";
       if (!value || radAvailable.includes(value)) continue;
       const calculator = /^PHI:([1-4])$/.exec(value);
       const source = calculator ? ` (${params[`phiAvg${calculator[1]}Field`]})` : "";
@@ -7074,6 +7098,7 @@ function snapshotRadialRequest() {
   const rawHi = Number(radialState.rMaxRo);
   const lo = Number.isFinite(rawLo) ? rawLo : 0;
   const hi = Number.isFinite(rawHi) ? rawHi : 1;
+  const sphericalEstimator = radialState.sphericalEstimator === "sampled" ? "sampled" : "auto";
   const clampTheta = v => {
     const n = Number(v);
     return Number.isFinite(n) ? Math.max(0, Math.min(180, n)) : 90;
@@ -7090,22 +7115,31 @@ function snapshotRadialRequest() {
     mode: radialState[`p${num}Mode`] || "point",
     thetaDeg: clampTheta(radialState[`p${num}Theta`]),
     phiDeg: wrapPhi(radialState[`p${num}Phi`]),
+    estimator: sphericalEstimator,
     color: PROFILE_COLORS[idx],
   }));
   return {
     showRays: Boolean(radialState.showRays),
     syncField: Boolean(radialState.syncField),
+    sphericalEstimator,
     rLoFrac: Math.min(lo, hi),
     rHiFrac: Math.max(lo, hi),
     orientation: radialState.orientation === "r-y" ? "r-y" : "r-x",
     scale: radialState.scale === "log-abs" ? "log-abs" : "linear",
     normalize: radialState.normalize === "max-abs" ? "max-abs" : "none",
+    autoX: radialState.autoX !== false,
+    xMin: Number(radialState.xMin),
+    xMax: Number(radialState.xMax),
+    autoY: radialState.autoY !== false,
+    yMin: Number(radialState.yMin),
+    yMax: Number(radialState.yMax),
     slots,
   };
 }
 
 async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
   const settings = context.params;
+  const estimator = slotReq.estimator === "sampled" ? "sampled" : "auto";
   const formatSquaredUnit = (unitText) => {
     const u = unitText ? String(unitText).trim() : "";
     if (!u) return "";
@@ -7157,7 +7191,7 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
       vecSpec.rawComponents.map(n => ref.meta.field_domains?.[n] || null),
       ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
       ref.meta.r_icb ?? ref.meta.r_fluid_inner ?? null,
-      slotReq.mode, angleKey,
+      slotReq.mode, estimator, angleKey,
       roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac),
       settings.magneticVolumeDomain,
     ]);
@@ -7208,6 +7242,7 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
       thetaDeg: slotReq.thetaDeg,
       phiDeg: slotReq.phiDeg,
       energyKind: vecSpec.kind,
+      estimator,
       indexStart: selected.start,
       indexEnd: selected.end,
     });
@@ -7227,6 +7262,9 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
       label: vecSpec.label,
       unit: rawUnit,
       displayUnit,
+      source: ref.source,
+      meta: ref.meta,
+      primaryMeta: ref.primaryMeta || metadata,
     };
     if (radialCache.size >= 24) {
       const oldest = radialCache.keys().next().value;
@@ -7244,7 +7282,7 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
     ref.meta.field_domains?.[ref.rawName] || null,
     ref.meta.nr, ref.meta.ntheta, ref.meta.nphi, ref.meta.r_inner, ref.meta.r_outer,
     ref.meta.r_icb ?? ref.meta.r_fluid_inner ?? null,
-    slotReq.mode, angleKey,
+    slotReq.mode, estimator, angleKey,
     roundedCacheNumber(rLoFrac), roundedCacheNumber(rHiFrac),
     settings.magneticVolumeDomain,
   ]);
@@ -7286,6 +7324,7 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
     thetaDeg: slotReq.thetaDeg,
     phiDeg: slotReq.phiDeg,
     rawFieldName: ref.rawName,
+    estimator,
     indexStart: selected.start,
     indexEnd: selected.end,
   });
@@ -7297,6 +7336,9 @@ async function computeSingleRadialProfile(slotReq, context, rLoFrac, rHiFrac) {
     label: fieldLabel,
     unit: unitText,
     displayUnit: unitText,
+    source: ref.source,
+    meta: ref.meta,
+    primaryMeta: ref.primaryMeta || metadata,
   };
   if (radialCache.size >= 24) {
     const oldest = radialCache.keys().next().value;
@@ -7331,12 +7373,71 @@ function disposeRadialGuideRays() {
   if (typeof requestRender === "function") requestRender();
 }
 
+function projectRayToSphericalAngles(origin, dir, radius, fallbackPhiDeg = 0, useFarHemisphere = false) {
+  if (!(radius > 0)) return null;
+  const dx = Number(dir?.x);
+  const dy = Number(dir?.y);
+  const dz = Number(dir?.z);
+  const dLen = Math.hypot(dx, dy, dz);
+  if (!(dLen > 0)) return null;
+  const ux = dx / dLen;
+  const uy = dy / dLen;
+  const uz = dz / dLen;
+  const ox = Number(origin?.x) || 0;
+  const oy = Number(origin?.y) || 0;
+  const oz = Number(origin?.z) || 0;
+  const b = ox * ux + oy * uy + oz * uz;
+  const c = ox * ox + oy * oy + oz * oz - radius * radius;
+  const disc = b * b - c;
+  let px, py, pz;
+  if (disc >= 0) {
+    const sqrtDisc = Math.sqrt(disc);
+    const tNear = -b - sqrtDisc;
+    const tFar = -b + sqrtDisc;
+    const t = useFarHemisphere && tFar >= 0
+      ? tFar
+      : (tNear >= 0 ? tNear : (tFar >= 0 ? tFar : null));
+    if (t === null) return null;
+    px = ox + t * ux;
+    py = oy + t * uy;
+    pz = oz + t * uz;
+  } else {
+    // Pointer dragged beyond sphere silhouette: project closest ray point onto the limb.
+    const tClosest = Math.max(0, -b);
+    const qx = ox + tClosest * ux;
+    const qy = oy + tClosest * uy;
+    const qz = oz + tClosest * uz;
+    const qLen = Math.hypot(qx, qy, qz);
+    if (!(qLen > 1e-12)) return null;
+    const s = radius / qLen;
+    px = qx * s;
+    py = qy * s;
+    pz = qz * s;
+  }
+  const len = Math.hypot(px, py, pz);
+  if (!(len > 0)) return null;
+  const cosTheta = Math.max(-1, Math.min(1, pz / len));
+  let thetaDeg = Math.round((Math.acos(cosTheta) * (180 / Math.PI)) * 10) / 10;
+  thetaDeg = Math.max(0, Math.min(180, thetaDeg));
+  const xyLen = Math.hypot(px, py);
+  let phiDeg;
+  if (xyLen <= 1e-12 * len) {
+    phiDeg = Number.isFinite(fallbackPhiDeg) ? (((fallbackPhiDeg % 360) + 360) % 360) : 0;
+  } else {
+    phiDeg = Math.atan2(py, px) * (180 / Math.PI);
+    if (phiDeg < 0) phiDeg += 360;
+    phiDeg = Math.round(phiDeg * 10) / 10;
+    phiDeg = ((phiDeg % 360) + 360) % 360;
+  }
+  return { thetaDeg, phiDeg };
+}
+
 function updateRadialGuideRays(entries = [], showRays = true) {
   disposeRadialGuideRays();
   if (!showRays || !radialState.show || !entries.length || typeof datasetGroup === "undefined" || !datasetGroup) {
     return;
   }
-  const scaleR = typeof datasetLengthScale === "function" ? datasetLengthScale() : (Number(metadata?.r_outer) || 1);
+  const baseScale = typeof datasetLengthScale === "function" ? datasetLengthScale() : (Number(metadata?.r_outer) || 1);
   const group = new THREE.Group();
   group.name = "RadialProfileGuideRays";
   group.userData.isRadialProfileRaysGroup = true;
@@ -7345,11 +7446,31 @@ function updateRadialGuideRays(entries = [], showRays = true) {
   for (const entry of entries) {
     const res = entry?.result;
     if (!res?.rNorm?.length) continue;
-    const r0 = res.rNorm[0] * scaleR;
-    const r1 = res.rNorm[res.rNorm.length - 1] * scaleR;
+    const isSecondary = entry.source === "secondary";
+    const secMeta = entry.meta || (typeof secondaryDataset !== "undefined" ? secondaryDataset?.metadata : null);
+    const primMeta = entry.primaryMeta || (typeof metadata !== "undefined" ? metadata : null);
+    const placementScale = isSecondary && secMeta && primMeta && typeof datasetPlacement === "function"
+      ? datasetPlacement(primMeta, secMeta, params).secondaryScale
+      : 1;
+    const rOuterNative = Number(entry.meta?.r_outer) || Number(res.rOuter) || baseScale;
+    const r0 = res.radii?.length ? Number(res.radii[0]) : res.rNorm[0] * rOuterNative;
+    const r1 = res.radii?.length ? Number(res.radii[res.radii.length - 1]) : res.rNorm[res.rNorm.length - 1] * rOuterNative;
+    const rScale = Math.max(1e-12, Math.abs(rOuterNative));
+    const visualScale = Math.max(baseScale, Math.abs(r1) * placementScale);
+    const tipR = (0.02 * visualScale) / placementScale;
+    const innerTipR = (0.012 * visualScale) / placementScale;
+    const poleDotR = (0.018 * visualScale) / placementScale;
     const thetaRad = (res.thetaDeg * Math.PI) / 180;
     const phiRad = (res.phiDeg * Math.PI) / 180;
-    const color = new THREE.Color(entry.color || PROFILE_COLORS[(entry.slotIndex ?? 0) % PROFILE_COLORS.length]);
+    const slotIndex = entry.slotIndex ?? 0;
+    const slotNumber = slotIndex + 1;
+    const color = new THREE.Color(entry.color || PROFILE_COLORS[slotIndex % PROFILE_COLORS.length]);
+
+    const slotGroup = new THREE.Group();
+    slotGroup.name = `RadialProfileGuide_${slotNumber}`;
+    slotGroup.scale.setScalar(placementScale);
+    slotGroup.userData.source = isSecondary ? "secondary" : "primary";
+    slotGroup.userData.placementScale = placementScale;
 
     if (res.mode === "point") {
       const sinT = Math.sin(thetaRad);
@@ -7358,44 +7479,64 @@ function updateRadialGuideRays(entries = [], showRays = true) {
       const dy = sinT * Math.sin(phiRad);
       const dz = cosT;
 
-      if (Math.abs(r1 - r0) > 1e-9 * scaleR) {
+      if (Math.abs(r1 - r0) > 1e-9 * rScale) {
         const rayGeom = new THREE.BufferGeometry().setFromPoints([
           new THREE.Vector3(r0 * dx, r0 * dy, r0 * dz),
           new THREE.Vector3(r1 * dx, r1 * dy, r1 * dz),
         ]);
         const rayMat = new THREE.LineBasicMaterial({ color });
-        group.add(new THREE.Line(rayGeom, rayMat));
+        slotGroup.add(new THREE.Line(rayGeom, rayMat));
       }
+      const dragHandle = {
+        slotNumber,
+        slotIndex,
+        rNative: r1,
+        placementScale,
+      };
       const outerTip = new THREE.Mesh(
-        new THREE.SphereGeometry(0.02 * scaleR, 14, 10),
+        new THREE.SphereGeometry(tipR, 14, 10),
         new THREE.MeshBasicMaterial({ color }),
       );
+      outerTip.name = `RadialTip_${slotNumber}`;
       outerTip.position.set(r1 * dx, r1 * dy, r1 * dz);
-      group.add(outerTip);
-      if (Math.abs(r1 - r0) > 1e-9 * scaleR) {
+      outerTip.userData.radialDragHandle = dragHandle;
+      slotGroup.add(outerTip);
+
+      // Larger invisible hit sphere around the outer tip so Shift+drag selection is effortless.
+      const hitSphere = new THREE.Mesh(
+        new THREE.SphereGeometry(tipR * 2.4, 12, 8),
+        new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }),
+      );
+      hitSphere.name = `RadialTipHit_${slotNumber}`;
+      hitSphere.position.set(r1 * dx, r1 * dy, r1 * dz);
+      hitSphere.userData.radialDragHandle = dragHandle;
+      slotGroup.add(hitSphere);
+
+      if (Math.abs(r1 - r0) > 1e-9 * rScale) {
         const innerTip = new THREE.Mesh(
-          new THREE.SphereGeometry(0.012 * scaleR, 12, 8),
+          new THREE.SphereGeometry(innerTipR, 12, 8),
           new THREE.MeshBasicMaterial({ color }),
         );
         innerTip.position.set(r0 * dx, r0 * dy, r0 * dz);
-        group.add(innerTip);
+        slotGroup.add(innerTip);
       }
+      group.add(slotGroup);
       added++;
     } else if (res.mode === "phi-mean") {
       const sinT = Math.sin(thetaRad);
       const cosT = Math.cos(thetaRad);
-      const ringRadii = Math.abs(r1 - r0) > 1e-9 * scaleR ? [r0, r1] : [r1];
+      const ringRadii = Math.abs(r1 - r0) > 1e-9 * rScale ? [r0, r1] : [r1];
       const segs = 64;
       for (const rr of ringRadii) {
         const ringRad = rr * sinT;
         const zPos = rr * cosT;
-        if (ringRad <= 1e-6 * scaleR) {
+        if (ringRad <= 1e-6 * rScale) {
           const poleDot = new THREE.Mesh(
-            new THREE.SphereGeometry(0.018 * scaleR, 12, 8),
+            new THREE.SphereGeometry(poleDotR, 12, 8),
             new THREE.MeshBasicMaterial({ color }),
           );
           poleDot.position.set(0, 0, zPos);
-          group.add(poleDot);
+          slotGroup.add(poleDot);
         } else {
           const pts = [];
           for (let i = 0; i < segs; i++) {
@@ -7404,9 +7545,10 @@ function updateRadialGuideRays(entries = [], showRays = true) {
           }
           const ringGeom = new THREE.BufferGeometry().setFromPoints(pts);
           const ringMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: rr === r1 ? 0.9 : 0.55 });
-          group.add(new THREE.LineLoop(ringGeom, ringMat));
+          slotGroup.add(new THREE.LineLoop(ringGeom, ringMat));
         }
       }
+      group.add(slotGroup);
       added++;
     }
   }
@@ -7418,10 +7560,159 @@ function updateRadialGuideRays(entries = [], showRays = true) {
   }
 }
 
-async function rebuildRadialProfiles() {
+function pickRadialTipHandle(clientX, clientY) {
+  if (!radialState.show || !radialState.showRays || !radialRaysGroup || !renderer?.domElement || !camera) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  const targets = [];
+  radialRaysGroup.traverse?.(obj => {
+    if (obj?.userData?.radialDragHandle) targets.push(obj);
+  });
+  if (!targets.length) return null;
+  radialPointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  radialPointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  radialRaycaster.setFromCamera(radialPointerNdc, camera);
+  const hits = radialRaycaster.intersectObjects(targets, false);
+  for (const hit of hits) {
+    const handle = hit.object?.userData?.radialDragHandle;
+    if (handle) return { hit, handle };
+  }
+  return null;
+}
+
+function endRadialTipDrag(commit = true) {
+  if (!radialDragState) return;
+  const state = radialDragState;
+  radialDragState = null;
+  if (radialDragRafId) {
+    cancelAnimationFrame(radialDragRafId);
+    radialDragRafId = 0;
+  }
+  try {
+    if (renderer?.domElement?.hasPointerCapture?.(state.pointerId)) {
+      renderer.domElement.releasePointerCapture(state.pointerId);
+    }
+  } catch { /* ignore */ }
+  if (renderer?.domElement) renderer.domElement.style.cursor = "";
+  if (typeof controls !== "undefined" && controls) {
+    if (!datasetLoadInProgress && !videoState.active && !sequencePngExportActive) {
+      controls.enabled = state.previousControlsEnabled;
+    }
+  }
+  if (commit && radialState.show) {
+    void rebuildRadialProfiles({ silentLoading: true });
+  }
+}
+
+function bindRadialTipDrag() {
+  if (!renderer?.domElement) return;
+  const dom = renderer.domElement;
+
+  dom.addEventListener("pointerdown", (event) => {
+    if (videoState.active || datasetLoadInProgress || event.button !== 0 || !event.shiftKey) return;
+    const picked = pickRadialTipHandle(event.clientX, event.clientY);
+    if (!picked) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    hideDataProbe();
+    const { hit, handle } = picked;
+    const radiusInDataset = handle.rNative * handle.placementScale;
+    let useFarHemisphere = false;
+    if (datasetGroup && radiusInDataset > 0) {
+      datasetGroup.updateWorldMatrix?.(true, false);
+      const invMat = datasetGroup.matrixWorld.clone().invert();
+      const localRay = radialRaycaster.ray.clone().applyMatrix4(invMat);
+      const tipLocal = hit.object.position.clone().multiplyScalar(handle.placementScale);
+      useFarHemisphere = (
+        tipLocal.x * localRay.direction.x
+        + tipLocal.y * localRay.direction.y
+        + tipLocal.z * localRay.direction.z
+      ) > 0;
+    }
+    const previousControlsEnabled = Boolean(controls?.enabled);
+    if (controls) controls.enabled = false;
+    radialDragState = {
+      pointerId: event.pointerId,
+      slotNumber: handle.slotNumber,
+      radiusInDataset,
+      useFarHemisphere,
+      previousControlsEnabled,
+    };
+    try { dom.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+    dom.style.cursor = "grabbing";
+  }, { capture: true });
+
+  window.addEventListener("pointermove", (event) => {
+    if (!radialDragState || event.pointerId !== radialDragState.pointerId) return;
+    if (!datasetGroup || !camera || !renderer?.domElement) return;
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    radialPointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    radialPointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    radialRaycaster.setFromCamera(radialPointerNdc, camera);
+    datasetGroup.updateWorldMatrix?.(true, false);
+    const invMat = datasetGroup.matrixWorld.clone().invert();
+    const localRay = radialRaycaster.ray.clone().applyMatrix4(invMat);
+    const slot = radialDragState.slotNumber;
+    const angles = projectRayToSphericalAngles(
+      localRay.origin,
+      localRay.direction,
+      radialDragState.radiusInDataset,
+      radialState[`p${slot}Phi`],
+      radialDragState.useFarHemisphere,
+    );
+    if (!angles) return;
+    radialState[`p${slot}Theta`] = angles.thetaDeg;
+    radialState[`p${slot}Phi`] = angles.phiDeg;
+    const ctrls = radialSlotAngleControllers?.[slot - 1];
+    ctrls?.thetaCtrl?.updateDisplay?.();
+    ctrls?.phiCtrl?.updateDisplay?.();
+    setStatus(`Profile ${slot}: θ = ${angles.thetaDeg.toFixed(1)}°, φ = ${angles.phiDeg.toFixed(1)}°`);
+    if (!radialDragRafId) {
+      radialDragRafId = requestAnimationFrame(() => {
+        radialDragRafId = 0;
+        if (radialState.show) void rebuildRadialProfiles({ silentLoading: true });
+      });
+    }
+  });
+
+  dom.addEventListener("pointermove", (event) => {
+    if (radialDragState) return;
+    if (!videoState.active && !controlsInteracting && !event.buttons && event.shiftKey
+      && pickRadialTipHandle(event.clientX, event.clientY)) {
+      dom.style.cursor = "grab";
+    } else if (dom.style.cursor === "grab") {
+      dom.style.cursor = "";
+    }
+  }, { passive: true });
+
+  dom.addEventListener("pointerleave", () => {
+    if (!radialDragState && dom.style.cursor === "grab") dom.style.cursor = "";
+  }, { passive: true });
+
+  const finishDrag = (event) => {
+    if (radialDragState && (!event || event.pointerId === radialDragState.pointerId)) {
+      endRadialTipDrag(true);
+    }
+  };
+  window.addEventListener("pointerup", finishDrag);
+  window.addEventListener("pointercancel", finishDrag);
+  window.addEventListener("blur", () => endRadialTipDrag(false));
+  window.addEventListener("keyup", (event) => {
+    if (event.key === "Shift" && !radialDragState && dom.style.cursor === "grab") {
+      dom.style.cursor = "";
+    }
+    if (event.key === "Escape" && radialDragState) {
+      endRadialTipDrag(true);
+    }
+  });
+}
+
+async function rebuildRadialProfiles(options = {}) {
   const myVersion = ++radialRequestVersion;
   if (!radialState.show || !metadata) {
     radialOverlay.setVisible(false);
+    endRadialTipDrag(false);
     disposeRadialGuideRays();
     return;
   }
@@ -7450,7 +7741,9 @@ async function rebuildRadialProfiles() {
   }
 
   const context = captureRenderContext();
-  radialOverlay.update({ loadingMessage: "Computing radial profiles…" });
+  if (!options.silentLoading) {
+    radialOverlay.update({ loadingMessage: "Computing radial profiles…" });
+  }
   try {
     const entries = await Promise.all(
       activeSlots.map(slot => computeSingleRadialProfile(slot, context, req.rLoFrac, req.rHiFrac)),
@@ -7461,6 +7754,12 @@ async function rebuildRadialProfiles() {
       orientation: req.orientation,
       scale: req.scale,
       normalize: req.normalize,
+      autoX: req.autoX,
+      xMin: req.xMin,
+      xMax: req.xMax,
+      autoY: req.autoY,
+      yMin: req.yMin,
+      yMax: req.yMax,
     });
     updateRadialGuideRays(entries, req.showRays);
   } catch (err) {
@@ -7490,12 +7789,19 @@ function buildRadialControls(gui) {
   radialShowController = folder.add(radialState, "show").name("Show radial profiles").onChange(() => {
     radialOverlay.setVisible(radialState.show);
     if (radialState.show) refresh();
-    else disposeRadialGuideRays();
+    else {
+      endRadialTipDrag(false);
+      disposeRadialGuideRays();
+    }
   });
-  folder.add(radialState, "showRays").name("Show 3-D rays").onChange(() => {
+  const showRaysCtrl = folder.add(radialState, "showRays").name("Show 3-D rays").onChange(() => {
     if (radialState.show) refresh();
-    else disposeRadialGuideRays();
+    else {
+      endRadialTipDrag(false);
+      disposeRadialGuideRays();
+    }
   });
+  showRaysCtrl.domElement.title = "Draw 3-D guide rays/rings. Hold Shift and drag the outer tip of any point ray to move it in (θ, φ).";
   const syncFieldCtrl = folder.add(radialState, "syncField").name("Same field for all 3").onChange(() => {
     if (radialState.syncField) {
       radialState.p2Field = radialState.p1Field;
@@ -7504,24 +7810,101 @@ function buildRadialControls(gui) {
     syncControls();
     if (radialState.show) refresh();
   });
-  folder.add(radialState, "rMinRo", 0, 1, 0.01).name("r min / r_o").onFinishChange(() => {
+  const rMinCtrl = folder.add(radialState, "rMinRo", 0, 1, 0.01).name("r min / r_o").onFinishChange(() => {
     if (radialState.show) refresh();
   });
-  folder.add(radialState, "rMaxRo", 0, 1, 0.01).name("r max / r_o").onFinishChange(() => {
+  const rMaxCtrl = folder.add(radialState, "rMaxRo", 0, 1, 0.01).name("r max / r_o").onFinishChange(() => {
     if (radialState.show) refresh();
   });
-  folder.add(radialState, "orientation", {
+  const orientationCtrl = folder.add(radialState, "orientation", {
     "Radius on X": "r-x",
     "Depth profile (r on Y)": "r-y",
-  }).name("Orientation").onChange(() => { if (radialState.show) refresh(); });
-  folder.add(radialState, "scale", {
+  }).name("Orientation").onChange(() => {
+    if (!radialState.autoX || !radialState.autoY) {
+      const prevAutoX = radialState.autoX;
+      const prevXMin = radialState.xMin;
+      const prevXMax = radialState.xMax;
+      radialState.autoX = radialState.autoY;
+      radialState.xMin = radialState.yMin;
+      radialState.xMax = radialState.yMax;
+      radialState.autoY = prevAutoX;
+      radialState.yMin = prevXMin;
+      radialState.yMax = prevXMax;
+      syncAxisControls();
+    }
+    if (radialState.show) refresh();
+  });
+  const scaleCtrl = folder.add(radialState, "scale", {
     "Linear": "linear",
     "Log₁₀ |f|": "log-abs",
   }).name("Value scale").onChange(() => { if (radialState.show) refresh(); });
-  folder.add(radialState, "normalize", {
+  const normalizeCtrl = folder.add(radialState, "normalize", {
     "Native values": "none",
     "Normalize by max |f|": "max-abs",
   }).name("Normalize").onChange(() => { if (radialState.show) refresh(); });
+  const estimatorCtrl = folder.add(radialState, "sphericalEstimator", {
+    "Auto (harmonic fit on nonuniform φ)": "auto",
+    "Sampled longitudes": "sampled",
+  }).name("Spherical estimator").onChange(() => { if (radialState.show) refresh(); });
+
+  const axesFolder = folder.addFolder("Axes range");
+  const autoXCtrl = axesFolder.add(radialState, "autoX").name("Auto X axis").onChange(() => {
+    if (!radialState.autoX) {
+      const bounds = radialOverlay.getLastAutoBounds?.();
+      if (bounds && Number.isFinite(bounds.xMin) && Number.isFinite(bounds.xMax) && bounds.xMax > bounds.xMin) {
+        radialState.xMin = Number(bounds.xMin.toPrecision(4));
+        radialState.xMax = Number(bounds.xMax.toPrecision(4));
+      }
+    }
+    syncAxisControls();
+    if (radialState.show) refresh();
+  });
+  const xMinCtrl = axesFolder.add(radialState, "xMin").name("X min").onFinishChange(() => {
+    if (radialState.show && !radialState.autoX) refresh();
+  });
+  const xMaxCtrl = axesFolder.add(radialState, "xMax").name("X max").onFinishChange(() => {
+    if (radialState.show && !radialState.autoX) refresh();
+  });
+  const autoYCtrl = axesFolder.add(radialState, "autoY").name("Auto Y axis").onChange(() => {
+    if (!radialState.autoY) {
+      const bounds = radialOverlay.getLastAutoBounds?.();
+      if (bounds && Number.isFinite(bounds.yMin) && Number.isFinite(bounds.yMax) && bounds.yMax > bounds.yMin) {
+        radialState.yMin = Number(bounds.yMin.toPrecision(4));
+        radialState.yMax = Number(bounds.yMax.toPrecision(4));
+      }
+    }
+    syncAxisControls();
+    if (radialState.show) refresh();
+  });
+  const yMinCtrl = axesFolder.add(radialState, "yMin").name("Y min").onFinishChange(() => {
+    if (radialState.show && !radialState.autoY) refresh();
+  });
+  const yMaxCtrl = axesFolder.add(radialState, "yMax").name("Y max").onFinishChange(() => {
+    if (radialState.show && !radialState.autoY) refresh();
+  });
+  const resetAxesAction = {
+    resetAxes() {
+      radialState.autoX = true;
+      radialState.autoY = true;
+      syncAxisControls();
+      if (radialState.show) refresh();
+    },
+  };
+  axesFolder.add(resetAxesAction, "resetAxes").name("Reset axes to auto");
+  closeGuiFolder(axesFolder);
+
+  function syncAxisControls() {
+    autoXCtrl.updateDisplay();
+    autoYCtrl.updateDisplay();
+    xMinCtrl.updateDisplay();
+    xMaxCtrl.updateDisplay();
+    yMinCtrl.updateDisplay();
+    yMaxCtrl.updateDisplay();
+    xMinCtrl.disable(Boolean(radialState.autoX));
+    xMaxCtrl.disable(Boolean(radialState.autoX));
+    yMinCtrl.disable(Boolean(radialState.autoY));
+    yMaxCtrl.disable(Boolean(radialState.autoY));
+  }
 
   const radialFieldOpts = () => {
     const opts = getRadialFieldOptions();
@@ -7537,7 +7920,7 @@ function buildRadialControls(gui) {
     const thetaKey = `p${num}Theta`;
     const phiKey = `p${num}Phi`;
 
-    slotFolder.add(radialState, enabledKey).name("Enable").onChange(() => {
+    const enabledCtrl = slotFolder.add(radialState, enabledKey).name("Enable").onChange(() => {
       syncControls();
       if (radialState.show) refresh();
     });
@@ -7558,10 +7941,10 @@ function buildRadialControls(gui) {
       syncControls();
       if (radialState.show) refresh();
     });
-    const thetaCtrl = slotFolder.add(radialState, thetaKey, 0, 180, 0.5).name("Colatitude θ (°)").onChange(() => {
+    const thetaCtrl = slotFolder.add(radialState, thetaKey, 0, 180, 0.1).name("Colatitude θ (°)").onChange(() => {
       if (radialState.show) refresh();
     });
-    const phiCtrl = slotFolder.add(radialState, phiKey, 0, 360, 0.5).name("Longitude φ (°)").onChange(() => {
+    const phiCtrl = slotFolder.add(radialState, phiKey, 0, 360, 0.1).name("Longitude φ (°)").onChange(() => {
       if (radialState.show) refresh();
     });
     enhanceChoice(fieldCtrl);
@@ -7570,9 +7953,10 @@ function buildRadialControls(gui) {
       getOptions: radialFieldOpts,
       onRefresh: syncControls,
     });
-    slotControls.push({ num, enabledKey, fieldKey, modeKey, fieldCtrl, modeCtrl, thetaCtrl, phiCtrl });
+    slotControls.push({ num, enabledKey, fieldKey, modeKey, enabledCtrl, fieldCtrl, modeCtrl, thetaCtrl, phiCtrl });
     if (num > 1) closeGuiFolder(slotFolder);
   }
+  radialSlotAngleControllers = slotControls.map(s => ({ thetaCtrl: s.thetaCtrl, phiCtrl: s.phiCtrl }));
 
   function syncControls() {
     const valid = Object.values(getRadialFieldOptions());
@@ -7589,8 +7973,20 @@ function buildRadialControls(gui) {
       radialState.p2Field = radialState.p1Field;
       radialState.p3Field = radialState.p1Field;
     }
+    radialShowController?.updateDisplay();
+    showRaysCtrl.updateDisplay();
+    rMinCtrl.updateDisplay();
+    rMaxCtrl.updateDisplay();
+    orientationCtrl.updateDisplay();
+    scaleCtrl.updateDisplay();
+    normalizeCtrl.updateDisplay();
+    estimatorCtrl.updateDisplay();
     for (const s of slotControls) {
+      s.enabledCtrl.updateDisplay();
       s.fieldCtrl.updateDisplay();
+      s.modeCtrl.updateDisplay();
+      s.thetaCtrl.updateDisplay();
+      s.phiCtrl.updateDisplay();
       const enabled = Boolean(radialState[s.enabledKey]);
       const mode = radialState[s.modeKey];
       s.fieldCtrl.disable(!enabled || (s.num > 1 && radialState.syncField));
@@ -7599,7 +7995,9 @@ function buildRadialControls(gui) {
       s.phiCtrl.disable(!enabled || mode !== "point");
     }
     syncFieldCtrl.updateDisplay();
+    syncAxisControls();
   }
+  syncRadialGuiControllers = syncControls;
 
   syncControls();
   closeGuiFolder(folder);
@@ -7619,7 +8017,7 @@ async function rebuildAllMeshes(options = {}) {
   const reuseGeometry = Boolean(options.reuseGeometry);
   const includeHeavy = options.includeHeavy !== false;
   const skipEarthUpdate = Boolean(options.skipEarthUpdate);
-  if (params.showMollweide) await rebuildMollweide();
+  await rebuildMollweide();
   if (!renderContextIsCurrent(context)) return;
   setStatus(reuseGeometry ? "Updating visible fields..." : "Loading selected fields...");
 
@@ -7644,11 +8042,17 @@ async function rebuildAllMeshes(options = {}) {
   if (!renderContextIsCurrent(context)) return;
   if (includeHeavy && (!visibleOnly || params.showIsosurfaces)) await rebuildIsosurfaces();
   if (!renderContextIsCurrent(context)) return;
-  if (typeof rebuildSpectrum === "function" && typeof spectrumState !== "undefined" && spectrumState.show) {
-    void rebuildSpectrum();
+  if (typeof rebuildSpectrum === "function" && typeof spectrumState !== "undefined") {
+    if (spectrumState.show) void rebuildSpectrum();
+    else spectrumOverlay?.setVisible?.(false);
   }
-  if (typeof rebuildRadialProfiles === "function" && typeof radialState !== "undefined" && radialState.show) {
-    void rebuildRadialProfiles();
+  if (typeof rebuildRadialProfiles === "function" && typeof radialState !== "undefined") {
+    if (radialState.show) void rebuildRadialProfiles();
+    else {
+      radialOverlay?.setVisible?.(false);
+      if (typeof endRadialTipDrag === "function") endRadialTipDrag(false);
+      if (typeof disposeRadialGuideRays === "function") disposeRadialGuideRays();
+    }
   }
 
   updateVisibility();
@@ -8447,6 +8851,12 @@ function getAvailableColormapNames() {
 
 function applyDefaultDatasetView() {
   Object.assign(params, DEFAULT_VIEW_PARAMS);
+  if (typeof spectrumState !== "undefined" && typeof createSpectrumState === "function") {
+    Object.assign(spectrumState, createSpectrumState());
+  }
+  if (typeof radialState !== "undefined" && typeof createRadialState === "function") {
+    Object.assign(radialState, createRadialState());
+  }
   applyDefaultFields();
 }
 
@@ -8465,6 +8875,12 @@ function collectViewState(syncCamera = true) {
     if (typeof value !== "function" && !VIEW_STATE_EXCLUDED_PARAMS.has(key)) {
       snapshot.params[key] = value;
     }
+  }
+  if (typeof spectrumState !== "undefined" && spectrumState) {
+    snapshot.spectrum = { ...spectrumState };
+  }
+  if (typeof radialState !== "undefined" && radialState) {
+    snapshot.radial = { ...radialState };
   }
   return snapshot;
 }
@@ -8533,6 +8949,151 @@ function applySnapshotParam(key, value) {
   return true;
 }
 
+function applySnapshotSpectrum(specSnap, failedPhiSlots = new Set(), skippedFields = [], migrateLegacy = false) {
+  if (typeof spectrumState === "undefined" || !spectrumState
+    || !specSnap || typeof specSnap !== "object" || Array.isArray(specSnap)) return;
+  const available = typeof getSpectrumFieldOptions === "function" ? Object.values(getSpectrumFieldOptions()) : [];
+  const willShow = typeof specSnap.show === "boolean" ? specSnap.show : Boolean(spectrumState.show);
+  if (typeof specSnap.show === "boolean") spectrumState.show = specSnap.show;
+  if (typeof specSnap.scope === "string" && ["surface", "volume"].includes(specSnap.scope)) {
+    spectrumState.scope = specSnap.scope;
+  }
+  for (const key of ["radiusRo", "rMinRo", "rMaxRo"]) {
+    const v = specSnap[key];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) spectrumState[key] = v;
+  }
+  if (typeof specSnap.plotMode === "string"
+    && ["degree", "order", "both", "symmetry", "depth-degree", "depth-order"].includes(specSnap.plotMode)) {
+    spectrumState.plotMode = specSnap.plotMode;
+  }
+  if (typeof specSnap.normalization === "string"
+    && ["power", "rms", "fraction", "lowes"].includes(specSnap.normalization)) {
+    spectrumState.normalization = specSnap.normalization;
+  }
+  if (typeof specSnap.scale === "string" && ["log-log", "semilog-y", "linear"].includes(specSnap.scale)) {
+    spectrumState.scale = specSnap.scale;
+  }
+  if (typeof specSnap.excludeZero === "boolean") spectrumState.excludeZero = specSnap.excludeZero;
+  if (typeof specSnap.maxDegree === "number" && Number.isInteger(specSnap.maxDegree)
+    && specSnap.maxDegree >= 0 && specSnap.maxDegree <= 4096) {
+    spectrumState.maxDegree = specSnap.maxDegree;
+  }
+  for (const key of ["field", "compareField"]) {
+    if (!Object.prototype.hasOwnProperty.call(specSnap, key) || typeof specSnap[key] !== "string") continue;
+    let val = specSnap[key];
+    if (key === "compareField" && val === "") {
+      spectrumState.compareField = "";
+      continue;
+    }
+    if (migrateLegacy) val = migrateLegacyScalarFieldName(val);
+    val = canonicalScalarFieldName(val);
+    const phiMatch = /^PHI:([1-4])$/.exec(val);
+    if (phiMatch && failedPhiSlots.has(Number(phiMatch[1]))) {
+      if (willShow) skippedFields.push(val);
+      continue;
+    }
+    if (available.includes(val)) spectrumState[key] = val;
+    else if (willShow) skippedFields.push(val);
+  }
+}
+
+const LINKED_RADIAL_KEYS = [
+  "show", "showRays", "sphericalEstimator", "rMinRo", "rMaxRo",
+  "orientation", "scale", "normalize",
+  "autoX", "xMin", "xMax", "autoY", "yMin", "yMax",
+  "p1Enabled", "p1Mode", "p1Theta", "p1Phi",
+  "p2Enabled", "p2Mode", "p2Theta", "p2Phi",
+  "p3Enabled", "p3Mode", "p3Theta", "p3Phi",
+];
+
+function applySnapshotRadial(radSnap, failedPhiSlots = new Set(), skippedFields = [], migrateLegacy = false, includeFields = true) {
+  if (typeof radialState === "undefined" || !radialState
+    || !radSnap || typeof radSnap !== "object" || Array.isArray(radSnap)) return;
+  const willShow = typeof radSnap.show === "boolean" ? radSnap.show : Boolean(radialState.show);
+  for (const key of ["show", "showRays", "autoX", "autoY", "p1Enabled", "p2Enabled", "p3Enabled"]) {
+    if (typeof radSnap[key] === "boolean") radialState[key] = radSnap[key];
+  }
+  if (includeFields && typeof radSnap.syncField === "boolean") radialState.syncField = radSnap.syncField;
+  if (typeof radSnap.sphericalEstimator === "string" && ["auto", "sampled"].includes(radSnap.sphericalEstimator)) {
+    radialState.sphericalEstimator = radSnap.sphericalEstimator;
+  }
+  for (const key of ["rMinRo", "rMaxRo"]) {
+    const v = radSnap[key];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) radialState[key] = v;
+  }
+  if (typeof radSnap.orientation === "string" && ["r-x", "r-y"].includes(radSnap.orientation)) {
+    radialState.orientation = radSnap.orientation;
+  }
+  if (typeof radSnap.scale === "string" && ["linear", "log-abs"].includes(radSnap.scale)) {
+    radialState.scale = radSnap.scale;
+  }
+  if (typeof radSnap.normalize === "string" && ["none", "max-abs"].includes(radSnap.normalize)) {
+    radialState.normalize = radSnap.normalize;
+  }
+  for (const key of ["xMin", "xMax", "yMin", "yMax"]) {
+    const v = radSnap[key];
+    if (typeof v === "number" && Number.isFinite(v)) radialState[key] = v;
+  }
+  for (const num of [1, 2, 3]) {
+    const modeKey = `p${num}Mode`;
+    const thetaKey = `p${num}Theta`;
+    const phiKey = `p${num}Phi`;
+    if (typeof radSnap[modeKey] === "string"
+      && ["point", "phi-mean", "spherical-mean", "spherical-rms"].includes(radSnap[modeKey])) {
+      radialState[modeKey] = radSnap[modeKey];
+    }
+    const th = radSnap[thetaKey];
+    if (typeof th === "number" && Number.isFinite(th) && th >= 0 && th <= 180) {
+      radialState[thetaKey] = th;
+    }
+    const ph = radSnap[phiKey];
+    if (typeof ph === "number" && Number.isFinite(ph) && ph >= 0 && ph <= 360) {
+      radialState[phiKey] = ph === 360 ? 0 : ph;
+    }
+  }
+  if (!includeFields) return;
+  const available = typeof getRadialFieldOptions === "function" ? Object.values(getRadialFieldOptions()) : [];
+  for (const num of [1, 2, 3]) {
+    const fKey = `p${num}Field`;
+    if (!Object.prototype.hasOwnProperty.call(radSnap, fKey) || typeof radSnap[fKey] !== "string") continue;
+    let val = radSnap[fKey];
+    if (migrateLegacy) val = migrateLegacyScalarFieldName(val);
+    val = canonicalScalarFieldName(val);
+    const active = willShow && Boolean(radialState[`p${num}Enabled`]);
+    const phiMatch = /^PHI:([1-4])$/.exec(val);
+    if (phiMatch && failedPhiSlots.has(Number(phiMatch[1]))) {
+      if (active) skippedFields.push(val);
+      continue;
+    }
+    if (available.includes(val)) radialState[fKey] = val;
+    else if (active) skippedFields.push(val);
+  }
+  if (radialState.syncField && available.includes(radialState.p1Field)) {
+    radialState.p2Field = radialState.p1Field;
+    radialState.p3Field = radialState.p1Field;
+  }
+}
+
+function captureLinkedRadialState() {
+  if (typeof radialState === "undefined" || !radialState) return null;
+  return Object.fromEntries(LINKED_RADIAL_KEYS.map(key => [key, radialState[key]]));
+}
+
+function applyLinkedRadialState(patch) {
+  if (typeof radialState === "undefined" || !radialState || !patch || typeof patch !== "object") return;
+  applySnapshotRadial(patch, new Set(), [], false, false);
+  if (typeof syncRadialGuiControllers === "function") syncRadialGuiControllers();
+  if (typeof radialOverlay !== "undefined" && radialOverlay) {
+    radialOverlay.setVisible(Boolean(radialState.show));
+  }
+  if (radialState.show) {
+    if (typeof rebuildRadialProfiles === "function") void rebuildRadialProfiles({ silentLoading: true });
+  } else {
+    if (typeof endRadialTipDrag === "function") endRadialTipDrag(false);
+    if (typeof disposeRadialGuideRays === "function") disposeRadialGuideRays();
+  }
+}
+
 function applyViewStateParams(snapshot) {
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)
     || (snapshot.params !== undefined && (!snapshot.params || typeof snapshot.params !== "object" || Array.isArray(snapshot.params)))) {
@@ -8548,7 +9109,8 @@ function applyViewStateParams(snapshot) {
     }
     snap = { ...snap, cameraLengthUnit: "r_outer", params: migrated };
   }
-  if (Number(snap.scalarNamingVersion || 1) < 2 && Number(metadata?.scalar_naming_version) >= 2) {
+  const migrateLegacy = Number(snap.scalarNamingVersion || 1) < 2 && Number(metadata?.scalar_naming_version) >= 2;
+  if (migrateLegacy) {
     const migrated = { ...snap.params };
     for (const [key, value] of Object.entries(migrated)) {
       if (key.endsWith("Field") && typeof value === "string") {
@@ -8634,6 +9196,12 @@ function applyViewStateParams(snapshot) {
         applySnapshotParam(newKey, snap.params[oldKey]);
       }
     }
+  }
+  if (snap.spectrum !== undefined) {
+    applySnapshotSpectrum(snap.spectrum, failedPhiSlots, skippedFields, migrateLegacy);
+  }
+  if (snap.radial !== undefined) {
+    applySnapshotRadial(snap.radial, failedPhiSlots, skippedFields, migrateLegacy, true);
   }
   refreshPhiAverageSelections();
   syncLinkedMeridianSide("meridian");
@@ -10978,7 +11546,10 @@ async function restoreWorkspaceView(snapshot) {
   // requested diagnostic with another variable when transferring named views.
   const context = captureRenderContext();
   context.params = { ...params, ...snapshot.params };
-  withCapturedRenderContext(context, () => assertVisibleFrameFields(params.sequenceFrame + 1));
+  withCapturedRenderContext(context, () => assertVisibleFrameFields(params.sequenceFrame + 1, {
+    spectrum: snapshot.spectrum,
+    radial: snapshot.radial,
+  }));
   datasetPlacement(metadata, secondaryDataset?.metadata, context.params);
   if (["primaryNativeRadius", "primaryPhysicalRadius", "secondaryNativeRadius", "secondaryPhysicalRadius"]
     .some(key => context.params[key] !== params[key])) disposeHeavyPlaybackCaches();
@@ -11097,6 +11668,8 @@ function bindViewWorkspace() {
       const allowed = comparisonColourSettings(), selected = Object.fromEntries(Object.entries(values).filter(([key]) => Object.hasOwn(allowed, key)));
       await restoreWorkspaceView({...captureWorkspaceView(),params:{...params,...selected}});
     },
+    captureRadial: captureLinkedRadialState,
+    applyRadial: applyLinkedRadialState,
     onError: message => setStatus(message, {level:"error", scope:"Comparison"}),
   });
 }
@@ -11163,6 +11736,7 @@ async function init() {
   bindDatasetLauncher();
   bindPanelLayoutControls();
   bindDataProbe();
+  bindRadialTipDrag();
   updateLighting();
   updateBackgroundColor();
   applyTitleLayout();

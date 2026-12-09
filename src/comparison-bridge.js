@@ -2,15 +2,21 @@ import { validCameraPose } from './view-workspace.js';
 export const COMPARISON_CHANNEL = 'deepscope-comparison-v1';
 const cameraSignature = pose => JSON.stringify(pose, (_, value) => typeof value === 'number' ? Math.round(value * 1e7) / 1e7 : value);
 
+const radialSignature = radial => radial && typeof radial === 'object'
+  ? JSON.stringify(radial, (_, value) => typeof value === 'number' ? Math.round(value * 1e6) / 1e6 : value)
+  : 'null';
+
 // Same-origin, explicitly known window peers only. Never accept arbitrary URLs
 // or messages from other tabs/sites. Files/handles stay in the browser.
 export function createComparisonBridge({captureCamera, applyCamera, captureDataset, applyDataset, ready, onError,
   captureView, applyView, captureFrame = () => null, applyFrame = async () => {}, captureColours = () => null, applyColours = async () => {},
+  captureRadial = () => null, applyRadial = () => {},
   captureDatasetRef = () => null}) {
   const origin = window.location.origin, embedded = window.parent !== window;
   const opened = new Map();
   let lastCamera = cameraSignature(captureCamera()), applying = false, applyingView = false;
   let lastFrame = captureFrame(), lastColours = JSON.stringify(captureColours()), colourCandidate = lastColours, colourSince = 0;
+  let lastRadial = radialSignature(captureRadial());
   let lastDatasetRef = captureDatasetRef();
   const pending = new Map();
   const send = (target, type, payload = {}) => target.postMessage({channel:COMPARISON_CHANNEL,type,...payload}, origin);
@@ -37,12 +43,18 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
       } else if (message.type === 'camera' && validCameraPose(message.pose) && ready() && !applying && !applyingView) {
         applyCamera(message.pose);
         lastCamera = cameraSignature(captureCamera()); // suppress echo to peer
+      } else if (message.type === 'radial' && message.radial && typeof message.radial === 'object' && ready() && !applying && !applyingView) {
+        applyRadial(message.radial);
+        lastRadial = radialSignature(captureRadial()); // suppress echo to peer
       } else if (message.type === 'request-camera' && ready()) {
         send(window.parent, 'camera', {pose:captureCamera()});
       } else if (message.type === 'request-frame' && ready()) {
         if (captureFrame() !== null) send(window.parent,'frame',{frame:captureFrame()});
       } else if (message.type === 'request-colours' && ready()) {
         send(window.parent,'colours',{colours:captureColours()});
+      } else if (message.type === 'request-radial' && ready()) {
+        const radial = captureRadial();
+        if (radial && typeof radial === 'object') send(window.parent, 'radial', {radial});
       } else if (message.type === 'frame' && Number.isInteger(message.frame) && message.frame >= 0) {
         pending.set('frame',message.frame);
       } else if (message.type === 'colours' && message.colours && typeof message.colours === 'object') {
@@ -62,6 +74,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
           await applyView(message.code);
           lastCamera = cameraSignature(captureCamera());
           lastFrame = captureFrame(); lastColours = colourCandidate = JSON.stringify(captureColours());
+          lastRadial = radialSignature(captureRadial());
           send(window.parent, 'view-applied');
         } finally { applyingView = false; }
       } else if (message.type === 'load-dataset') {
@@ -71,6 +84,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
           await applyDataset(message.bundle);
           lastCamera = cameraSignature(captureCamera());
           lastFrame = captureFrame(); lastColours = colourCandidate = JSON.stringify(captureColours());
+          lastRadial = radialSignature(captureRadial());
           reportDatasetRef(true);
           send(window.parent, 'loaded');
         } finally { applying = false; }
@@ -97,6 +111,8 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
       reportDatasetRef(false);
       const pose = captureCamera(), key = cameraSignature(pose);
       if (key !== lastCamera) { lastCamera = key; send(window.parent, 'camera', {pose}); }
+      const radial = captureRadial(), radialKey = radialSignature(radial);
+      if (radialKey !== lastRadial) { lastRadial = radialKey; if (radial && typeof radial === 'object') send(window.parent, 'radial', {radial}); }
       const frame = captureFrame();
       if (frame !== lastFrame) { lastFrame = frame; if (frame !== null) send(window.parent,'frame',{frame}); }
       const colours = captureColours(), colourKey = JSON.stringify(colours), now = Date.now();
