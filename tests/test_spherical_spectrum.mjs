@@ -1326,10 +1326,12 @@ test("c67adc7 audit regressions: large perturbed longitude preserves high orders
   const res520 = computeSurfaceSpectrum({ values: vals520, theta: thetaSmall, phi: phi520, lmax: 8 });
   assert.equal(res520.mmax, 260);
   assert.equal(res520.ordersTruncated, false);
+  assert.equal(res520.nyquistConvention, "continuous-cosine");
   assert.ok(Math.abs(res520.Pm[0] - 0.49) < 1e-12);
   assert.ok(Math.abs(res520.Pm[200] - 0.5) < 1e-12);
   assert.ok(Math.abs(res520.Pm[259] - 0.08) < 1e-12);
-  assert.ok(Math.abs(res520.Pm[260] - 0.25) < 1e-12);
+  assert.ok(Math.abs(res520.Pm[260] - 0.125) < 1e-12, "nonuniform even-grid Nyquist cosine 0.5*cos(260*psi) has continuous mean square 0.5^2/2 = 0.125");
+  assert.ok(Math.abs(res520.spatialMeanSq - (0.49 + 0.5 + 0.08 + 0.125)) < 1e-12);
 
   // 2. Ill-conditioned clustered longitude grid where WLS steps down:
   //    fitted cutoff must propagate to mmax, Pm, completeLmax, CSV, summary, badge, and plot hover (never fake zeros).
@@ -1607,4 +1609,157 @@ test("c0531ad audit regressions: smooth longitude drift is detected and solved a
   const fracFitted = buildSpectrumSeries(synthIncomplete, { axis: "degree", normalization: "fraction", fractionBasis: "fitted" });
   assert.equal(fracSampled.find(p => p.x === 1).y, 1.5, "incomplete-fit fraction against sampled estimate must not be clipped to 1.0");
   assert.equal(fracFitted.find(p => p.x === 1).y, 0.75, "explicit fractionBasis='fitted' divides by fittedMeanSq");
+});
+
+test("ccb7627 audit regressions: nonuniform even-grid Nyquist mode uses continuous cosine A^2/2 across scalar, vector, volume, fractions, and CSV; coherent small drift (1.9e-6 rad) is distinguished from float32 regular grids so weak spectral tails stay uncontaminated", async () => {
+  const { buildSpectrumSeries } = await import("../src/spectrum-overlay.js");
+  const TAU = 2 * Math.PI;
+
+  // 1. Nonuniform even-grid Nyquist cosine A*cos(M*phi): 96 vs 97 longitudes on 64 GL latitudes.
+  const nt64 = 64;
+  const { nodes: mu64, weights: w64 } = gaussLegendreNodesWeights(nt64);
+  const theta64 = Float64Array.from(mu64, Math.acos);
+  let int48 = 0;
+  let int1 = 0;
+  for (let i = 0; i < nt64; i++) {
+    const s2 = 1 - mu64[i] * mu64[i];
+    int48 += w64[i] * Math.pow(s2, 48);
+    int1 += w64[i] * s2;
+  }
+  const refScalar48 = 0.25 * int48;   // (1/4) int_{-1}^1 (1 - x^2)^48 dx ~= 0.06346361
+  const refVec48 = 0.125 * int48;     // (1/2) * refScalar48 ~= 0.03173181
+  const amp1 = Math.sqrt(int48 / int1);
+
+  for (const np of [96, 97]) {
+    const phi = Float64Array.from({ length: np }, (_, j) => (TAU * j) / np + 0.002 * Math.sin((TAU * j) / np));
+    const f48 = new Float64Array(nt64 * np);
+    const fMix = new Float64Array(nt64 * np);
+    const zero = new Float64Array(nt64 * np);
+    for (let it = 0; it < nt64; it++) {
+      const s48 = Math.pow(Math.sin(theta64[it]), 48);
+      const s1 = Math.sin(theta64[it]);
+      for (let ip = 0; ip < np; ip++) {
+        const v48 = s48 * Math.cos(48 * phi[ip]);
+        f48[it * np + ip] = v48;
+        fMix[it * np + ip] = amp1 * s1 * Math.cos(phi[ip]) + v48;
+      }
+    }
+
+    const sc = computeSurfaceSpectrum({ values: f48, theta: theta64, phi, ntheta: nt64, nphi: np });
+    assert.equal(sc.phiUniform, false);
+    assert.equal(sc.nyquistConvention, "continuous-cosine");
+    assert.ok(Math.abs(sc.spatialMeanSq - refScalar48) < 1e-12, `N=${np} scalar total: ${sc.spatialMeanSq} vs ${refScalar48}`);
+    assert.ok(Math.abs(sc.Pm[48] - refScalar48) < 1e-12, `N=${np} scalar Pm[48]: ${sc.Pm[48]} vs ${refScalar48}`);
+    assert.ok(Math.abs(sc.parsevalRatioM - 1) < 1e-12);
+
+    const vc = computeVectorSurfaceSpectrum({ vr: f48, vt: zero, vp: zero, theta: theta64, phi, ntheta: nt64, nphi: np, energyKind: "ME" });
+    assert.equal(vc.nyquistConvention, "continuous-cosine");
+    assert.ok(Math.abs(vc.spatialMeanSq - refVec48) < 1e-12, `N=${np} raw ME total: ${vc.spatialMeanSq} vs ${refVec48}`);
+    assert.ok(Math.abs(vc.Pm[48] - refVec48) < 1e-12);
+
+    // Equal-power m = 1 and m = 48 mixture: total = 2*refVec48, 50% each, and CSV matches
+    const mix = computeVectorSurfaceSpectrum({ vr: fMix, vt: zero, vp: zero, theta: theta64, phi, ntheta: nt64, nphi: np, energyKind: "KE" });
+    assert.ok(Math.abs(mix.spatialMeanSq - 2 * refVec48) < 1e-12, `N=${np} equal-power mix total`);
+    const mixOrdFrac = buildSpectrumSeries(mix, { axis: "order", normalization: "fraction" });
+    assert.ok(Math.abs(mixOrdFrac.find(p => p.x === 1).y - 0.5) < 1e-12, `N=${np} m=1 fraction must be 50%`);
+    assert.ok(Math.abs(mixOrdFrac.find(p => p.x === 48).y - 0.5) < 1e-12, `N=${np} m=48 fraction must be 50%`);
+    const mixCsv = spectrumToCsv(mix, { mode: "order", label1: "KE" }).trim().split("\n");
+    assert.ok(Math.abs(Number(mixCsv[1 + 48].split(",")[1]) - refVec48) < 1e-7);
+
+    // 3-shell constant-in-r volume keeps exact continuous energy on every shell
+    const r3 = Float64Array.from([0.4, 0.7, 1.0]);
+    const volMix = new Float64Array(3 * nt64 * np);
+    const volZero = new Float64Array(3 * nt64 * np);
+    for (let ir = 0; ir < 3; ir++) volMix.set(fMix, ir * nt64 * np);
+    const volRes = computeVectorVolumeSpectrum({
+      vr: volMix, vt: volZero, vp: volZero,
+      metadata: { nr: 3, ntheta: nt64, nphi: np, r_inner: 0.4, r_outer: 1.0 },
+      coords: { r: r3, theta: theta64, phi }, energyKind: "ME",
+    });
+    assert.ok(Math.abs(volRes.spatialMeanSq - 2 * refVec48) < 1e-12);
+    for (let s = 0; s < 3; s++) {
+      assert.ok(Math.abs(volRes.radialMeanSq[s] - 2 * refVec48) < 1e-12, `N=${np} shell ${s} energy`);
+    }
+  }
+
+  // Dense Tier-2 small even nonuniform grid (N=32, m=16) also uses continuous cosine A^2/2,
+  // while uniform even grid (N=32, A=0) preserves discrete uniform Parseval (A^2).
+  const theta16 = Array.from(gaussLegendreNodesWeights(16).nodes, Math.acos);
+  const phi32Nonunif = Float64Array.from({ length: 32 }, (_, j) => (TAU * j) / 32 + 0.01 * Math.sin((TAU * j) / 32));
+  const phi32Unif = Float64Array.from({ length: 32 }, (_, j) => (TAU * j) / 32);
+  const cos16Nonunif = Float64Array.from(theta16.flatMap(() => Array.from(phi32Nonunif, p => Math.cos(16 * p))));
+  const cos16Unif = Float64Array.from(theta16.flatMap(() => Array.from(phi32Unif, p => Math.cos(16 * p))));
+  const r32Nonunif = computeSurfaceSpectrum({ values: cos16Nonunif, theta: theta16, phi: phi32Nonunif, lmax: 4 });
+  const r32Unif = computeSurfaceSpectrum({ values: cos16Unif, theta: theta16, phi: phi32Unif, lmax: 4 });
+  assert.equal(r32Nonunif.nyquistConvention, "continuous-cosine");
+  assert.ok(Math.abs(r32Nonunif.Pm[16] - 0.5) < 1e-12);
+  assert.ok(Math.abs(r32Nonunif.spatialMeanSq - 0.5) < 1e-12);
+  assert.equal(r32Unif.nyquistConvention, "discrete-uniform");
+  assert.ok(Math.abs(r32Unif.Pm[16] - 1.0) < 1e-12);
+  assert.ok(Math.abs(r32Unif.spatialMeanSq - 1.0) < 1e-12);
+
+  // 2. Weak spectral tail (512 x 205 GL, m=200 amp 1 + m=201 amp -0.0002, float32 values):
+  //    coherent warp A = 1.9e-6 rad (float64 or float32) must NOT take the FFT shortcut.
+  const nt205 = 205;
+  const np512 = 512;
+  const { nodes: mu205, weights: w205 } = gaussLegendreNodesWeights(nt205);
+  const theta205 = Float64Array.from(mu205, Math.acos);
+  let int200 = 0;
+  let int201 = 0;
+  for (let i = 0; i < nt205; i++) {
+    const s2 = 1 - mu205[i] * mu205[i];
+    int200 += w205[i] * Math.pow(s2, 200);
+    int201 += w205[i] * Math.pow(s2, 201);
+  }
+  const refP200 = 0.25 * int200;
+  const refP201 = 0.25 * 4e-8 * int201; // ~= 1.24787e-9
+
+  const evalWeakTail = (phi) => {
+    const vals = new Float32Array(nt205 * np512);
+    for (let it = 0; it < nt205; it++) {
+      const s200 = Math.pow(Math.sin(theta205[it]), 200);
+      const s201 = s200 * Math.sin(theta205[it]);
+      for (let ip = 0; ip < np512; ip++) {
+        vals[it * np512 + ip] = s200 * Math.cos(200 * phi[ip]) - 0.0002 * s201 * Math.cos(201 * phi[ip]);
+      }
+    }
+    return computeSurfaceSpectrum({ values: vals, theta: theta205, phi, ntheta: nt205, nphi: np512, lmax: 1 });
+  };
+
+  const phi512Unif64 = Float64Array.from({ length: np512 }, (_, j) => (TAU * j) / np512);
+  const phi512Warp19_64 = Float64Array.from({ length: np512 }, (_, j) => (TAU * j) / np512 + 1.9e-6 * Math.sin((TAU * j) / np512));
+  const phi512Warp19_32 = Float32Array.from(phi512Warp19_64);
+  const phi512Warp21_64 = Float64Array.from({ length: np512 }, (_, j) => (TAU * j) / np512 + 2.1e-6 * Math.sin((TAU * j) / np512));
+
+  const resUnif = evalWeakTail(phi512Unif64);
+  assert.equal(resUnif.phiUniform, true);
+  assert.ok(Math.abs(resUnif.Pm[200] - refP200) / refP200 < 1e-6);
+  assert.ok(Math.abs(resUnif.Pm[201] - refP201) / refP201 < 1e-4);
+  assert.ok(resUnif.Pm[199] < 1e-18);
+
+  for (const [tag, phiW] of [
+    ["f64 warp 1.9e-6", phi512Warp19_64],
+    ["f32 warp 1.9e-6", phi512Warp19_32],
+    ["f64 warp 2.1e-6", phi512Warp21_64],
+  ]) {
+    const resW = evalWeakTail(phiW);
+    assert.equal(resW.phiUniform, false, `${tag} must be classified nonuniform`);
+    assert.ok(Math.abs(resW.Pm[200] - refP200) / refP200 < 1e-6, `${tag} P(200)`);
+    assert.ok(Math.abs(resW.Pm[201] - refP201) / refP201 < 1e-4, `${tag} P(201) = ${resW.Pm[201]} vs ${refP201}`);
+    assert.ok(resW.Pm[199] < 1e-18, `${tag} spurious P(199) = ${resW.Pm[199]}`);
+  }
+
+  // Genuine float32-rounded regular longitude grids remain classified as Uniform (fast FFT path).
+  const tinyVals = new Float64Array(16 * np512);
+  const step512 = TAU / np512;
+  for (const [tag, phiF32] of [
+    ["f32 [0,2pi)", Float32Array.from({ length: np512 }, (_, k) => k * step512)],
+    ["f32 half-step", Float32Array.from({ length: np512 }, (_, k) => (k + 0.5) * step512)],
+    ["f32 [-pi,pi)", Float32Array.from({ length: np512 }, (_, k) => -Math.PI + k * step512)],
+    ["f32 offset 0.37", Float32Array.from({ length: np512 }, (_, k) => 0.37 + k * step512)],
+    ["f32 k*f32(step)", Float32Array.from({ length: np512 }, (_, k) => k * Math.fround(step512))],
+  ]) {
+    const r = computeSurfaceSpectrum({ values: tinyVals, theta: theta16, phi: phiF32, lmax: 1 });
+    assert.equal(r.phiUniform, true, `${tag} must stay uniform`);
+  }
 });

@@ -750,6 +750,64 @@ function verifyNufftCglsPlan(plan, nphi, maxAmp) {
   return Math.sqrt(stB.cNorm2 / stB.bNorm2) <= maxAmp;
 }
 
+const _f32UlpBuf = new Float32Array(1);
+const _u32UlpBuf = new Uint32Array(_f32UlpBuf.buffer);
+
+function float32Ulp(x) {
+  const ax = Math.abs(x);
+  if (!Number.isFinite(ax) || ax === 0) return 1.401298464324817e-45;
+  _f32UlpBuf[0] = ax;
+  const f0 = _f32UlpBuf[0];
+  _u32UlpBuf[0] += 1;
+  return _f32UlpBuf[0] - f0;
+}
+
+function isFloat32RoundedRegularGrid(phiArr, step, phiMean, phiMid, maxDelta) {
+  const n = phiArr.length;
+  // Genuine float32 rounding of a uniform grid on [-2*pi, 2*pi] has <= 0.5 ulp(2*pi) ~= 2.38e-7 rad
+  // (or <= ~3.5e-7 rad for float32-stepped k * f32(step)).
+  if (!(maxDelta <= 5e-7)) return false;
+  for (let k = 0; k < n; k++) {
+    if (Math.fround(phiArr[k]) !== phiArr[k]) return false;
+  }
+  const exactOrigins = [phiArr[0]];
+  for (const base of [0, 0.5 * step, -Math.PI, -Math.PI + 0.5 * step]) {
+    if (Math.abs(wrapAnglePi(phiMid - base)) <= 1e-5 && !exactOrigins.includes(base)) {
+      exactOrigins.push(base);
+    }
+  }
+  const stepF32 = Math.fround(step);
+  // Exact bit-for-bit float32 match against regular origins (exact step or float32 step).
+  for (const origin of exactOrigins) {
+    for (const s of [step, stepF32]) {
+      let allExact = true;
+      for (let k = 0; k < n; k++) {
+        const uk = phiArr[k] - wrapAnglePi(phiArr[k] - (origin + s * k));
+        if (phiArr[k] !== Math.fround(uk)) {
+          allExact = false;
+          break;
+        }
+      }
+      if (allExact) return true;
+    }
+  }
+  // Arbitrary constant offset rounded to float32: every node stays within float32 rounding error
+  // (0.55 ULP + small origin-estimation slack) and within 1 ULP of Math.fround(uk).
+  for (const origin of [phiMid, phiMean]) {
+    let withinRounding = true;
+    for (let k = 0; k < n; k++) {
+      const uk = phiArr[k] - wrapAnglePi(phiArr[k] - (origin + step * k));
+      const u = float32Ulp(uk);
+      if (Math.abs(phiArr[k] - uk) > 0.55 * u + 2e-8 || Math.abs(phiArr[k] - Math.fround(uk)) > 1.0001 * u) {
+        withinRounding = false;
+        break;
+      }
+    }
+    if (withinRounding) return true;
+  }
+  return false;
+}
+
 function createAzimuthalPlan(phi, nphi) {
   const weights = longitudeWeights(phi, nphi);
   const maxM = Math.floor(nphi / 2);
@@ -774,8 +832,10 @@ function createAzimuthalPlan(phi, nphi) {
   }
 
   // Global uniformity check: remove the best-fitting constant longitude offset (circular mean
-  // plus minimax centering) and test both absolute node displacement and worst-case phase error
-  // maxM * maxDelta so smooth coordinate drifts cannot bypass the nonuniform transform.
+  // plus minimax centering), then accept the ordinary FFT ONLY for genuinely uniform float64
+  // grids (maxDelta <= 1e-12 rad) or coordinates matching a float32-rounded regular grid.
+  // Any distinguishable coherent drift is routed through the nonuniform harmonic solver so weak
+  // spectral tails are not contaminated by FFT phase leakage.
   let sumCos = 0;
   let sumSin = 0;
   for (let k = 0; k < nphi; k++) {
@@ -792,11 +852,14 @@ function createAzimuthalPlan(phi, nphi) {
     if (d > maxRes) maxRes = d;
   }
   const phiRef = phiMean;
+  const phiMid = phiMean + 0.5 * (minRes + maxRes);
   const maxDelta = 0.5 * (maxRes - minRes);
 
-  // Truly uniform grids (including float32 coordinates up to nphi = 8192) satisfy both
-  // maxDelta <= 2e-6 rad and maxM * maxDelta <= 1e-3 rad (<= 1e-6 relative power error).
-  if (minGap > 0 && maxDelta <= 2e-6 && maxM * maxDelta <= 1e-3) {
+  const isUniform = minGap > 0 && (
+    maxDelta <= 1e-12
+    || isFloat32RoundedRegularGrid(phiArr, step, phiMean, phiMid, maxDelta)
+  );
+  if (isUniform) {
     const fft = createRealFftPlan(nphi);
     return {
       uniform: true,
@@ -1176,6 +1239,10 @@ function computeShellsSpectrum({
   const cReChunk = new Float64Array(CHUNK * lCount);
   const cImChunk = new Float64Array(CHUNK * lCount);
   const phiWeights = azPlan.weights;
+  // On uniform even-N grids, the Nyquist mode cos(M*phi_k) = (-1)^k has discrete mean square A^2
+  // (mu = 1, matching discrete Parseval). On nonuniform even-N grids, the harmonic fit represents
+  // the continuous cosine A*cos(M*psi), whose continuous longitude mean square is A^2 / 2 (mu = 0.5).
+  const nyquistMu = azPlan.uniform ? 1 : 0.5;
 
   const totalSteps = Math.ceil(shellCount / CHUNK) * shtMCount;
   let completedSteps = 0;
@@ -1206,7 +1273,7 @@ function computeShellsSpectrum({
         azPlan.transform(rowBuf, fftRe, fftIm, pmCount);
 
         for (let m = 0; m < pmCount; m++) {
-          const mu = m === 0 || (nphi % 2 === 0 && m === gridMmax) ? 1 : 2;
+          const mu = m === 0 ? 1 : (nphi % 2 === 0 && m === gridMmax ? nyquistMu : 2);
           const p = mu * wLatHalf * (fftRe[m] * fftRe[m] + fftIm[m] * fftIm[m]);
           shellFittedMeanSq += p;
           Pm[m] += rw * p;
@@ -1386,6 +1453,7 @@ function computeShellsSpectrum({
     phiUniform: azPlan.uniform,
     approximate,
     totalEnergyBasis,
+    nyquistConvention: azPlan.uniform ? "discrete-uniform" : "continuous-cosine",
     ntheta,
     nphi,
     Pl,
@@ -1514,6 +1582,9 @@ function computeVectorShellsSpectrum({
   const tReChunk = new Float64Array(CHUNK * lCount);
   const tImChunk = new Float64Array(CHUNK * lCount);
   const phiWeights = azPlan.weights;
+  // Continuous cosine A*cos(M*psi) on nonuniform even-N grids has mean square A^2 / 2 (mu = 0.5);
+  // discrete uniform-grid Parseval retains mu = 1.
+  const nyquistMu = azPlan.uniform ? 1 : 0.5;
 
   const totalSteps = Math.ceil(shellCount / CHUNK) * shtMCount;
   let completedSteps = 0;
@@ -1550,7 +1621,7 @@ function computeVectorShellsSpectrum({
         azPlan.transform(rowP, fftPRe, fftPIm, pmCount);
 
         for (let m = 0; m < pmCount; m++) {
-          const mu = m === 0 || (nphi % 2 === 0 && m === gridMmax) ? 1 : 2;
+          const mu = m === 0 ? 1 : (nphi % 2 === 0 && m === gridMmax ? nyquistMu : 2);
           const e = 0.5 * mu * wLatHalf * (
             fftRRe[m] * fftRRe[m] + fftRIm[m] * fftRIm[m]
             + fftTRe[m] * fftTRe[m] + fftTIm[m] * fftTIm[m]
@@ -1859,6 +1930,7 @@ function computeVectorShellsSpectrum({
     phiUniform: azPlan.uniform,
     approximate,
     totalEnergyBasis,
+    nyquistConvention: azPlan.uniform ? "discrete-uniform" : "continuous-cosine",
     ntheta,
     nphi,
     Pl,
