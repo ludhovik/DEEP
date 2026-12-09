@@ -47,14 +47,26 @@ export function portableView(snapshot, includeFields = true) {
   return result;
 }
 
+function mergeAnalyzerState(currentBag, savedBag) {
+  const merged = { ...(currentBag || {}), ...(savedBag || {}) };
+  if (savedBag && typeof savedBag === 'object' && savedBag.panelLayoutVersion === undefined) {
+    if (savedBag.panelCustomPos === true || typeof savedBag.panelY === 'number') {
+      merged.panelLayoutVersion = 1;
+    } else if (savedBag.panelCustomPos === false) {
+      merged.panelLayoutVersion = 2;
+    }
+  }
+  return merged;
+}
+
 export function mergeNamedView(current, saved, includeFields = true) {
   const appearance = portableView(saved, includeFields);
   const merged = { ...clone(current), ...appearance, params: { ...current.params, ...appearance.params } };
   if (current.spectrum || appearance.spectrum) {
-    merged.spectrum = { ...(current.spectrum || {}), ...(appearance.spectrum || {}) };
+    merged.spectrum = mergeAnalyzerState(current.spectrum, appearance.spectrum);
   }
   if (current.radial || appearance.radial) {
-    merged.radial = { ...(current.radial || {}), ...(appearance.radial || {}) };
+    merged.radial = mergeAnalyzerState(current.radial, appearance.radial);
   }
   return merged;
 }

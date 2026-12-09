@@ -5440,8 +5440,8 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
   function makeViewerEnv() {
     const specState = createSpectrumState();
     const radState = createRadialState();
-    let specLiveLayout = { panelCustomPos: false, panelX: 0, panelY: 0, panelWidth: 0, panelPlotHeight: 0, panelCollapsed: false };
-    let radLiveLayout = { panelCustomPos: false, panelX: 0, panelY: 0, panelWidth: 0, panelPlotHeight: 0, panelCollapsed: false };
+    let specLiveLayout = { panelLayoutVersion: 2, panelCustomPos: false, panelX: 0, panelY: 0, panelWidth: 0, panelPlotHeight: 0, panelCollapsed: false };
+    let radLiveLayout = { panelLayoutVersion: 2, panelCustomPos: false, panelX: 0, panelY: 0, panelWidth: 0, panelPlotHeight: 0, panelCollapsed: false };
     const appliedSpecLayouts = [];
     const appliedRadLayouts = [];
     const restoredPoses = [];
@@ -5470,6 +5470,7 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
         getLayout: () => ({ ...specLiveLayout }),
         setLayout: next => {
           specLiveLayout = {
+            panelLayoutVersion: next.panelLayoutVersion ?? (next.panelCustomPos ? 1 : 2),
             panelCustomPos: Boolean(next.panelCustomPos),
             panelX: next.panelX ?? 0,
             panelY: next.panelY ?? 0,
@@ -5485,6 +5486,7 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
         getLayout: () => ({ ...radLiveLayout }),
         setLayout: next => {
           radLiveLayout = {
+            panelLayoutVersion: next.panelLayoutVersion ?? (next.panelCustomPos ? 1 : 2),
             panelCustomPos: Boolean(next.panelCustomPos),
             panelX: next.panelX ?? 0,
             panelY: next.panelY ?? 0,
@@ -5557,9 +5559,9 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
     mollweidePosition: "custom", mollweideX: 0.12, mollweideY: 0.84, mollweideWidth: 0.42,
   });
   Object.assign(src.ctx.spectrumState, { show: true, field: "VEC:ME", plotMode: "both" });
-  src.setSpecLiveLayout({ panelCustomPos: true, panelX: 0.18, panelY: 0.62, panelWidth: 640, panelPlotHeight: 410, panelCollapsed: true });
+  src.setSpecLiveLayout({ panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.18, panelY: 0.62, panelWidth: 640, panelPlotHeight: 410, panelCollapsed: true });
   Object.assign(src.ctx.radialState, { show: true, p1Enabled: true, p1Field: "T", p1Theta: 65, p1Phi: 120 });
-  src.setRadLiveLayout({ panelCustomPos: true, panelX: 0.77, panelY: 0.15, panelWidth: 590, panelPlotHeight: 360, panelCollapsed: false });
+  src.setRadLiveLayout({ panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.77, panelY: 0.15, panelWidth: 590, panelPlotHeight: 360, panelCollapsed: false });
 
   const viewCode = src.ctx.encodeViewState(src.ctx.collectViewState());
   const decoded = validateView(dst.ctx.decodeViewState(viewCode));
@@ -5579,6 +5581,7 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
   assert.equal(dst.ctx.params.mollweideWidth, 0.42);
 
   // Spectrum and Radial live DOM layouts captured in view code and applied via setLayout
+  assert.equal(dst.ctx.spectrumState.panelLayoutVersion, 2);
   assert.equal(dst.ctx.spectrumState.panelCustomPos, true);
   assert.equal(dst.ctx.spectrumState.panelX, 0.18);
   assert.equal(dst.ctx.spectrumState.panelY, 0.62);
@@ -5586,8 +5589,9 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
   assert.equal(dst.ctx.spectrumState.panelPlotHeight, 410);
   assert.equal(dst.ctx.spectrumState.panelCollapsed, true);
   assert.deepEqual(dst.info().appliedSpecLayouts.at(-1), {
-    panelCustomPos: true, panelX: 0.18, panelY: 0.62, panelWidth: 640, panelPlotHeight: 410, panelCollapsed: true,
+    panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.18, panelY: 0.62, panelWidth: 640, panelPlotHeight: 410, panelCollapsed: true,
   });
+  assert.equal(dst.ctx.radialState.panelLayoutVersion, 2);
   assert.equal(dst.ctx.radialState.panelCustomPos, true);
   assert.equal(dst.ctx.radialState.panelX, 0.77);
   assert.equal(dst.ctx.radialState.panelY, 0.15);
@@ -5595,8 +5599,24 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
   assert.equal(dst.ctx.radialState.panelPlotHeight, 360);
   assert.equal(dst.ctx.radialState.panelCollapsed, false);
   assert.deepEqual(dst.info().appliedRadLayouts.at(-1), {
-    panelCustomPos: true, panelX: 0.77, panelY: 0.15, panelWidth: 590, panelPlotHeight: 360, panelCollapsed: false,
+    panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.77, panelY: 0.15, panelWidth: 590, panelPlotHeight: 360, panelCollapsed: false,
   });
+
+  // Pre-f022ef0 view code (omits panelLayoutVersion) restores with panelLayoutVersion: 1 even after a v2 view
+  const legacyCode = src.ctx.encodeViewState({
+    version: 2,
+    params: { showCMB: true },
+    spectrum: { show: true, field: "T", panelCustomPos: true, panelX: 0.5, panelY: 0.755102, panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false },
+    radial: { show: true, p1Enabled: true, p1Field: "T", panelCustomPos: true, panelX: 0.5, panelY: 0.755102, panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false },
+  });
+  await dst.ctx.applyViewState(validateView(dst.ctx.decodeViewState(legacyCode)));
+  assert.equal(dst.ctx.spectrumState.panelLayoutVersion, 1);
+  assert.equal(dst.ctx.radialState.panelLayoutVersion, 1);
+  assert.equal(dst.info().appliedSpecLayouts.at(-1).panelLayoutVersion, 1);
+  assert.equal(dst.info().appliedRadLayouts.at(-1).panelLayoutVersion, 1);
+
+  // Restore back to v2 view before checking linked radial sync
+  await dst.ctx.applyViewState(decoded);
 
   // Live linked radial sync must not overwrite destination panel position/size
   src.ctx.radialState.p1Theta = 95;
@@ -5607,7 +5627,7 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
 
   // Invalid cameraPose safely falls back to applyCameraViewFromParams without throwing
   await dst.ctx.applyViewState({ ...decoded, cameraPose: { ...rolledPose, fov: 0 } });
-  assert.equal(dst.info().paramCameraCalls, 1);
+  assert.equal(dst.info().paramCameraCalls, 2);
 
   // Partial parameter patch leaves analyzer states and layouts intact
   dst.ctx.applyViewStateParams({ backgroundColor: "#112233" });
@@ -5622,7 +5642,9 @@ test("view codes save and restore exact cameraPose, Mollweide, Spectrum, and Rad
     radial: { show: true, p1Enabled: true, p1Field: "T" },
   });
   assert.equal(dst.ctx.spectrumState.panelCustomPos, false);
+  assert.equal(dst.ctx.spectrumState.panelLayoutVersion, 2);
   assert.equal(dst.ctx.radialState.panelCustomPos, false);
+  assert.equal(dst.ctx.radialState.panelLayoutVersion, 2);
 
   // Older full view code without spectrum/radial blocks cleanly resets them to default hidden state
   dst.ctx.applyViewStateParams({ version: 2, params: { showCMB: true } });

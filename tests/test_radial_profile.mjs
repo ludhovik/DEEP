@@ -652,6 +652,7 @@ test("spectrum and radial overlays capture and restore position, size, and colla
 
       // Default layout state
       assert.deepEqual(overlay.getLayout(), {
+        panelLayoutVersion: 2,
         panelCustomPos: false,
         panelX: 0,
         panelY: 0,
@@ -662,6 +663,7 @@ test("spectrum and radial overlays capture and restore position, size, and colla
 
       // Applying a custom layout while hidden defers left/top until setVisible(true)
       overlay.setLayout({
+        panelLayoutVersion: 2,
         panelCustomPos: true,
         panelX: 0.4,
         panelY: 0.25,
@@ -997,4 +999,107 @@ test("Spectrum, Radial, and Mollweide overlays can shrink down to 10% of viewpor
   assert.equal(shrunk.size, 0.1);
   const mollLayout = overlayLayout(1200, 800, 1200 * shrunk.size, 1200 * shrunk.size * 0.5, "custom", shrunk.x, shrunk.y);
   assert.equal(mollLayout.width, 120);
+});
+
+test("f022ef0 audit finding 1: pre-f022ef0 saved panel layouts restore at exact pixel top without shifting", async () => {
+  const win = new Window({ width: 1200, height: 800 });
+  try {
+    const doc = win.document;
+    const attachDynamicHeight = (panel, body) => {
+      Object.defineProperty(panel, "offsetWidth", { configurable: true, get: () => parseFloat(panel.style.width) || 540 });
+      Object.defineProperty(panel, "offsetHeight", { configurable: true, get: () => (body.hidden ? 36 : 400) });
+      panel.getBoundingClientRect = () => ({
+        left: parseFloat(panel.style.left) || 330,
+        top: parseFloat(panel.style.top) || 100,
+        width: panel.offsetWidth,
+        height: panel.offsetHeight,
+      });
+    };
+
+    // Exact pre-f022ef0 saved coordinates on 1200x800 for a 400 px expanded panel at top = 300 px
+    const legacyExpandedY = Math.round(((300 - 4) / (800 - 400 - 8)) * 1e6) / 1e6;
+    const legacyExpandedLayout = {
+      panelCustomPos: true,
+      panelX: 0.5,
+      panelY: legacyExpandedY,
+      panelWidth: 540,
+      panelPlotHeight: 320,
+      panelCollapsed: false,
+    };
+    // Exact pre-f022ef0 saved coordinates on 1200x800 for a 36 px collapsed panel at top = 298 px
+    const legacyCollapsedY = Math.round(((298 - 4) / (800 - 40 - 8)) * 1e6) / 1e6;
+    const legacyCollapsedLayout = {
+      panelCustomPos: true,
+      panelX: 0.5,
+      panelY: legacyCollapsedY,
+      panelWidth: 540,
+      panelPlotHeight: 320,
+      panelCollapsed: true,
+    };
+
+    for (const kind of ["spectrum", "radial"]) {
+      const make = () => {
+        const overlay = kind === "spectrum"
+          ? createSpectrumOverlay({ document: doc })
+          : createRadialOverlay({ document: doc });
+        const panel = doc.querySelector(kind === "spectrum" ? ".spectrum-panel:last-of-type" : ".radial-panel:last-of-type");
+        const body = panel.querySelector(kind === "spectrum" ? ".spectrum-panel-body" : ".radial-panel-body");
+        const collapseBtn = [...panel.querySelectorAll("button")].find(btn => btn.title === "Collapse / expand");
+        attachDynamicHeight(panel, body);
+        return { overlay, panel, collapseBtn };
+      };
+
+      // 1) Pre-f022ef0 expanded layout restores at 300 px (not 575 px)
+      const first = make();
+      first.overlay.setLayout(legacyExpandedLayout);
+      first.overlay.setVisible(true);
+      assert.equal(parseInt(first.panel.style.top, 10), 300, `${kind} pre-f022ef0 expanded layout must restore at y=300 px`);
+      assert.equal(first.overlay.getLayout().panelLayoutVersion, 1);
+
+      // Re-saving untouched restored legacy layout preserves v1 and still restores at 300 px
+      const resavedLegacy = first.overlay.getLayout();
+      const second = make();
+      second.overlay.setLayout(resavedLegacy);
+      second.overlay.setVisible(true);
+      assert.equal(parseInt(second.panel.style.top, 10), 300, `${kind} re-saved legacy layout must stay at y=300 px`);
+
+      // Collapsing upgrades to v2 while keeping header anchored at 300 px across save/restore
+      second.collapseBtn.click();
+      const upgraded = second.overlay.getLayout();
+      assert.equal(upgraded.panelLayoutVersion, 2);
+      const third = make();
+      third.overlay.setLayout(upgraded);
+      third.overlay.setVisible(true);
+      assert.equal(parseInt(third.panel.style.top, 10), 300, `${kind} v2 upgraded collapsed layout must keep header at y=300 px`);
+
+      // 2) Pre-f022ef0 collapsed layout restores at 298 px
+      const fourth = make();
+      fourth.overlay.setLayout(legacyCollapsedLayout);
+      fourth.overlay.setVisible(true);
+      assert.equal(parseInt(fourth.panel.style.top, 10), 298, `${kind} pre-f022ef0 collapsed layout must restore at y=298 px`);
+
+      // 3) New v2 layout parked at 650 px continues to restore at 650 px
+      const v2Parked = {
+        panelLayoutVersion: 2,
+        panelCustomPos: true,
+        panelX: 0.5,
+        panelY: Math.round(((650 - 4) / (800 - 44)) * 1e6) / 1e6,
+        panelWidth: 540,
+        panelPlotHeight: 320,
+        panelCollapsed: false,
+      };
+      const fifth = make();
+      fifth.overlay.setLayout(v2Parked);
+      fifth.overlay.setVisible(true);
+      assert.equal(parseInt(fifth.panel.style.top, 10), 650, `${kind} v2 parked layout must restore at y=650 px`);
+
+      first.overlay.dispose();
+      second.overlay.dispose();
+      third.overlay.dispose();
+      fourth.overlay.dispose();
+      fifth.overlay.dispose();
+    }
+  } finally {
+    await win.close();
+  }
 });

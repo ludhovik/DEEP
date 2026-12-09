@@ -9086,12 +9086,22 @@ function applySnapshotParam(key, value) {
 function applySnapshotPanelLayout(target, snap, resetMissing = false) {
   if (!target || !snap || typeof snap !== "object") return;
   if (resetMissing && typeof snap.panelCustomPos !== "boolean") {
+    target.panelLayoutVersion = 2;
     target.panelCustomPos = false;
     target.panelX = 0;
     target.panelY = 0;
     target.panelWidth = 0;
     target.panelPlotHeight = 0;
     target.panelCollapsed = false;
+  }
+  if (typeof snap.panelLayoutVersion === "number" && Number.isInteger(snap.panelLayoutVersion) && snap.panelLayoutVersion >= 1) {
+    target.panelLayoutVersion = snap.panelLayoutVersion >= 2 ? 2 : 1;
+  } else if (snap.panelCustomPos === true) {
+    target.panelLayoutVersion = 1;
+  } else if (snap.panelCustomPos === false) {
+    target.panelLayoutVersion = 2;
+  } else if (typeof snap.panelY === "number" && Number.isFinite(snap.panelY)) {
+    target.panelLayoutVersion = 1;
   }
   if (typeof snap.panelCustomPos === "boolean") target.panelCustomPos = snap.panelCustomPos;
   if (typeof snap.panelCollapsed === "boolean") target.panelCollapsed = snap.panelCollapsed;

@@ -59,11 +59,19 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
       if (message.type === 'hello') {
         send(win.parent, 'viewer-ready');
         reportDatasetRef(true);
-      } else if (message.type === 'camera' && validCameraPose(message.pose) && ready() && !applying && !applyingView) {
-        applyCamera(message.pose);
-        lastCamera = cameraSignature(captureCamera()); // suppress echo to peer
+      } else if (message.type === 'camera' && validCameraPose(message.pose)) {
+        if (applyingView) {
+          // Block overlapping link messages during an explicit view-code transfer.
+        } else if (ready() && !applying && !pending.has('frame') && !pending.has('camera')) {
+          applyCamera(message.pose);
+          lastCamera = cameraSignature(captureCamera()); // suppress echo to peer
+        } else {
+          pending.set('camera', message.pose);
+        }
       } else if (message.type === 'radial' && message.radial && typeof message.radial === 'object') {
-        if (ready() && !applying && !applyingView && !pending.has('frame') && !pending.has('radial')) {
+        if (applyingView) {
+          // Block overlapping link messages during an explicit view-code transfer.
+        } else if (ready() && !applying && !pending.has('frame') && !pending.has('radial')) {
           applyRadial(message.radial);
           lastRadial = radialSignature(captureRadial()); // suppress echo to peer
         } else {
@@ -89,6 +97,7 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
         if (typeof message.code !== 'string' || message.code.length > 2_000_000) throw new Error('Invalid comparison view code.');
         // The workspace journal owns the view transaction and its undo/rollback.
         // Keep link events out, without blocking that journal's readiness check.
+        pending.delete('camera');
         pending.delete('radial');
         applyingView = true;
         try {
@@ -122,7 +131,8 @@ export function createComparisonBridge({captureCamera, applyCamera, captureDatas
       if (pending.size) {
         const [kind,value] = pending.entries().next().value; pending.delete(kind); applying = true;
         try {
-          if (kind === 'frame') { await applyFrame(value); lastFrame = captureFrame(); }
+          if (kind === 'camera') { await applyCamera(value); }
+          else if (kind === 'frame') { await applyFrame(value); lastFrame = captureFrame(); }
           else if (kind === 'radial') { await applyRadial(value); lastRadial = radialSignature(captureRadial()); }
           else { await applyColours(value); lastColours = colourCandidate = JSON.stringify(captureColours()); }
           lastCamera = cameraSignature(captureCamera());

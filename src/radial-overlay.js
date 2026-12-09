@@ -4,6 +4,7 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 export const PROFILE_COLORS = ["#2563eb", "#dc2626", "#059669"];
 export const PROFILE_SLOT_NAMES = ["Blue", "Red", "Green"];
+export const PANEL_LAYOUT_VERSION = 2;
 
 export function createRadialState() {
   return {
@@ -37,6 +38,7 @@ export function createRadialState() {
     p3Mode: "point",
     p3Theta: 15,
     p3Phi: 0,
+    panelLayoutVersion: PANEL_LAYOUT_VERSION,
     panelCustomPos: false,
     panelX: 0,
     panelY: 0,
@@ -938,6 +940,7 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
   let collapsed = false;
   let needsPositionApply = false;
   const layoutState = {
+    panelLayoutVersion: PANEL_LAYOUT_VERSION,
     panelCustomPos: false,
     panelX: 0,
     panelY: 0,
@@ -981,6 +984,7 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
     const bounds = positionBounds(widthPx);
     const spanX = Math.max(1, bounds.maxLeft - bounds.minLeft);
     const spanY = Math.max(1, bounds.maxTop - bounds.minTop);
+    layoutState.panelLayoutVersion = PANEL_LAYOUT_VERSION;
     layoutState.panelCustomPos = true;
     layoutState.panelX = Math.round(clamp((leftPx - bounds.minLeft) / spanX, 0, 1) * 1e6) / 1e6;
     layoutState.panelY = Math.round(clamp((topPx - bounds.minTop) / spanY, 0, 1) * 1e6) / 1e6;
@@ -995,7 +999,15 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
       const w = panel.offsetWidth || (layoutState.panelWidth > 0 ? layoutState.panelWidth : DEFAULT_WIDTH);
       const bounds = positionBounds(w);
       const left = Math.round(bounds.minLeft + clamp(layoutState.panelX, 0, 1) * Math.max(0, bounds.maxLeft - bounds.minLeft));
-      const top = Math.round(bounds.minTop + clamp(layoutState.panelY, 0, 1) * Math.max(0, bounds.maxTop - bounds.minTop));
+      let top;
+      if (layoutState.panelLayoutVersion < 2) {
+        // Legacy pre-v2 layout scaled panelY against the full panel height.
+        const vh = win.innerHeight || 800;
+        const h = panel.offsetHeight || (collapsed ? 36 : plotHeight + 92);
+        top = Math.round(4 + clamp(layoutState.panelY, 0, 1) * Math.max(0, vh - Math.max(40, h) - 8));
+      } else {
+        top = Math.round(bounds.minTop + clamp(layoutState.panelY, 0, 1) * Math.max(0, bounds.maxTop - bounds.minTop));
+      }
       panel.style.left = `${left}px`;
       panel.style.top = `${top}px`;
       panel.style.right = "";
@@ -1011,6 +1023,15 @@ export function createRadialOverlay({ onClose, onLayoutChange, document: doc = d
   }
 
   function applyLayout(next = {}) {
+    if (typeof next.panelLayoutVersion === "number" && Number.isInteger(next.panelLayoutVersion) && next.panelLayoutVersion >= 1) {
+      layoutState.panelLayoutVersion = next.panelLayoutVersion >= PANEL_LAYOUT_VERSION ? PANEL_LAYOUT_VERSION : 1;
+    } else if (next.panelCustomPos === true) {
+      layoutState.panelLayoutVersion = 1;
+    } else if (next.panelCustomPos === false) {
+      layoutState.panelLayoutVersion = PANEL_LAYOUT_VERSION;
+    } else if (typeof next.panelY === "number" && Number.isFinite(next.panelY)) {
+      layoutState.panelLayoutVersion = 1;
+    }
     if (typeof next.panelCustomPos === "boolean") layoutState.panelCustomPos = next.panelCustomPos;
     if (typeof next.panelX === "number" && Number.isFinite(next.panelX)) layoutState.panelX = clamp(next.panelX, 0, 1);
     if (typeof next.panelY === "number" && Number.isFinite(next.panelY)) layoutState.panelY = clamp(next.panelY, 0, 1);

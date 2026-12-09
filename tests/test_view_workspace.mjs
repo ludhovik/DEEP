@@ -611,3 +611,135 @@ test('5295d20 audit finding 1: busy source bridge queues initial request-radial,
   await panePolls[0]();
   assert.equal(paneRadials[1].p1Theta, 30, 'unlinking before A becomes ready must cancel the queued request-radial');
 });
+
+test('f022ef0 audit finding 2: busy destination bridge queues incoming linked camera pose, applies when ready without echo, and discards on unlink', async t => {
+  const dom = new Window();
+  t.after(() => dom.happyDOM.close());
+  const html = fs.readFileSync(new URL('../compare.html', import.meta.url), 'utf8').replace(/src="\.\/\?comparison[^"]*"/g, '');
+  dom.document.body.innerHTML = html;
+  const frames = [...dom.document.querySelectorAll('iframe')];
+  const hostListeners = {};
+  const hostWin = {
+    location: { origin: 'https://viewer.test', href: 'https://viewer.test/compare.html?link=0', search: '?link=0' },
+    addEventListener: (name, fn) => { hostListeners[name] = fn; },
+  };
+  const paneHandlers = [{}, {}];
+  const panePolls = [null, null];
+  const paneReady = [true, false];
+  const pose75 = { position: [0, -3.5, 0.8], target: [0, 0, 0], up: [0, 0, 1], fov: 75 };
+  const pose30 = { position: [0, -3.5, 0.8], target: [0, 0, 0], up: [0, 0, 1], fov: 30 };
+  const panePoses = [structuredClone(pose75), structuredClone(pose30)];
+  const sentToHost = [[], []];
+  const paneWindows = [null, null];
+  const createPaneWin = idx => ({
+    parent: {
+      postMessage: data => {
+        sentToHost[idx].push(data);
+        hostListeners.message?.({
+          source: paneWindows[idx],
+          origin: 'https://viewer.test',
+          data,
+        });
+      },
+    },
+    location: { origin: 'https://viewer.test' },
+    addEventListener: (name, fn) => { paneHandlers[idx][name] = fn; },
+    setInterval: fn => { panePolls[idx] = fn; },
+    clearInterval() {},
+    postMessage: data => paneHandlers[idx].message?.({
+      source: paneWindows[idx].parent,
+      origin: 'https://viewer.test',
+      data,
+    }),
+  });
+  paneWindows[0] = createPaneWin(0);
+  paneWindows[1] = createPaneWin(1);
+  frames.forEach((frame, i) => {
+    Object.defineProperty(frame, 'contentWindow', { value: paneWindows[i] });
+  });
+  mountComparison(dom.document, hostWin);
+
+  const prevWindow = globalThis.window;
+  t.after(() => { globalThis.window = prevWindow; });
+  for (const idx of [0, 1]) {
+    globalThis.window = paneWindows[idx];
+    createComparisonBridge({
+      captureCamera: () => structuredClone(panePoses[idx]),
+      applyCamera: value => { panePoses[idx] = structuredClone(value); },
+      captureDataset: () => ({}), applyDataset: async () => {},
+      captureView: () => 'DTV2:ok', applyView: async () => {},
+      ready: () => paneReady[idx],
+      onError: msg => assert.fail(msg),
+    });
+  }
+
+  // Enable Link cameras while B is busy loading (A at 75° FOV, B at 30° FOV)
+  const linkCamerasEl = dom.document.querySelector('#link-cameras');
+  assert.equal(linkCamerasEl.checked, false);
+  linkCamerasEl.checked = true;
+  linkCamerasEl.dispatchEvent(new dom.Event('change'));
+  assert.equal(panePoses[1].fov, 30, 'busy pane B must defer camera apply while loading');
+
+  // Once B finishes loading and polls three times, B syncs to 75° FOV without echoing back
+  paneReady[1] = true;
+  const bSentBefore = sentToHost[1].length;
+  await panePolls[1]();
+  await panePolls[1]();
+  await panePolls[1]();
+  assert.equal(panePoses[0].fov, 75);
+  assert.equal(panePoses[1].fov, 75, 'pane B must apply queued camera pose as soon as it becomes ready');
+  assert.equal(sentToHost[1].length, bSentBefore, 'flushed camera pose must not echo back to pane A');
+
+  // Multiple moves in A while B is busy coalesce to the latest pose
+  paneReady[1] = false;
+  panePoses[0] = { ...pose75, fov: 60 };
+  await panePolls[0]();
+  panePoses[0] = { ...pose75, fov: 52 };
+  await panePolls[0]();
+  assert.equal(panePoses[1].fov, 75);
+  paneReady[1] = true;
+  await panePolls[1]();
+  assert.equal(panePoses[1].fov, 52, 'pane B must apply the latest queued camera pose');
+
+  // Unlinking cameras while B is busy discards any queued camera pose
+  paneReady[1] = false;
+  panePoses[0] = { ...pose75, fov: 85 };
+  await panePolls[0]();
+  linkCamerasEl.checked = false;
+  linkCamerasEl.dispatchEvent(new dom.Event('change'));
+  paneReady[1] = true;
+  await panePolls[1]();
+  await panePolls[1]();
+  assert.equal(panePoses[1].fov, 52, 'unlinking while busy must discard the queued camera pose');
+});
+
+test('f022ef0 audit finding 1: mergeNamedView preserves legacy panelLayoutVersion=1 for pre-f022ef0 saved named views', () => {
+  const current = {
+    version: 2,
+    params: { showCMB: true },
+    spectrum: { show: true, field: 'Br', panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.2, panelY: 0.8 },
+    radial: { show: true, p1Field: 'Br', panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.2, panelY: 0.8 },
+  };
+  const legacySaved = {
+    version: 2,
+    params: { showCMB: true },
+    spectrum: { show: true, field: 'T', panelCustomPos: true, panelX: 0.5, panelY: 0.755102, panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false },
+    radial: { show: true, p1Field: 'T', panelCustomPos: true, panelX: 0.5, panelY: 0.755102, panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false },
+  };
+  const merged = mergeNamedView(current, legacySaved, true);
+  assert.equal(merged.spectrum.panelLayoutVersion, 1);
+  assert.equal(merged.spectrum.panelY, 0.755102);
+  assert.equal(merged.radial.panelLayoutVersion, 1);
+  assert.equal(merged.radial.panelY, 0.755102);
+
+  // New v2 saved named view keeps panelLayoutVersion: 2
+  const modernSaved = {
+    version: 2,
+    params: { showCMB: true },
+    spectrum: { show: true, field: 'T', panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.5, panelY: 0.854497, panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false },
+    radial: { show: true, p1Field: 'T', panelLayoutVersion: 2, panelCustomPos: true, panelX: 0.5, panelY: 0.854497, panelWidth: 540, panelPlotHeight: 320, panelCollapsed: false },
+  };
+  const mergedModern = mergeNamedView(current, modernSaved, true);
+  assert.equal(mergedModern.spectrum.panelLayoutVersion, 2);
+  assert.equal(mergedModern.radial.panelLayoutVersion, 2);
+});
